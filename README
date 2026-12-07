@@ -1,0 +1,7 @@
+Envoy little language
+=====================
+
+Envoy configuration is extremely verbose (xDS).
+
+Envoy little language is a little language that enables Envoy configuration to
+be read/written. Translation should be automatic (e.g. via a tool) and bidirectional.
