@@ -1,0 +1,43 @@
+{
+  "name": "ell-lang",
+  "displayName": "Envoy Little Language (ELL)",
+  "description": "Syntax highlighting and language configuration for Envoy Little Language (.ell) files.",
+  "version": "0.1.0",
+  "publisher": "envoy-little-lang",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "keywords": [
+    "ell",
+    "envoy",
+    "xds",
+    "proxy",
+    "config"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "ell",
+        "aliases": [
+          "ELL",
+          "Envoy Little Language",
+          "ell"
+        ],
+        "extensions": [
+          ".ell"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "ell",
+        "scopeName": "source.ell",
+        "path": "./syntaxes/ell.tmLanguage.json"
+      }
+    ]
+  }
+}

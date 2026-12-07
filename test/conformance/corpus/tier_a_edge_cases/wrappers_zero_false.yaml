@@ -1,0 +1,65 @@
+node:
+  id: wrapper-node
+  cluster: wrapper-cluster
+static_resources:
+  listeners:
+    - name: wrapper_listener
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8080
+      per_connection_buffer_limit_bytes: 0
+      enable_reuse_port: false
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: wrapper_http
+                use_remote_address: false
+                generate_request_id: false
+                normalize_path: false
+                merge_slashes: false
+                max_request_headers_kb: 0
+                route_config:
+                  name: wrapper_routes
+                  virtual_hosts:
+                    - name: vh
+                      domains:
+                        - "*"
+                      routes:
+                        - match:
+                            prefix: "/"
+                          route:
+                            cluster: wrapper_cluster
+                            retry_policy:
+                              retry_on: "5xx"
+                              num_retries: 0
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: wrapper_cluster
+      type: STATIC
+      connect_timeout: 1s
+      per_connection_buffer_limit_bytes: 0
+      circuit_breakers:
+        thresholds:
+          - max_connections: 0
+            max_pending_requests: 0
+            max_requests: 0
+            max_retries: 0
+      outlier_detection:
+        consecutive_5xx: 0
+        max_ejection_percent: 0
+      load_assignment:
+        cluster_name: wrapper_cluster
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 127.0.0.1
+                      port_value: 9000
+                load_balancing_weight: 1

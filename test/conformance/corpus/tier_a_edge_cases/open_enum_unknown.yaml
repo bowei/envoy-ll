@@ -1,0 +1,16 @@
+static_resources:
+  clusters:
+    - name: open_enum_cluster
+      type: STATIC
+      connect_timeout: 2s
+      lb_policy: 99
+      load_assignment:
+        cluster_name: open_enum_cluster
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 10.0.0.5
+                      port_value: 8080
+                health_status: 99

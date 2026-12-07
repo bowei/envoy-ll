@@ -1,0 +1,77 @@
+static_resources:
+  clusters:
+    - name: resilient_h2_service
+      type: STRICT_DNS
+      connect_timeout: 1.5s
+      lb_policy: RING_HASH
+      per_connection_buffer_limit_bytes: 131072
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http2_protocol_options:
+              max_concurrent_streams: 256
+              initial_stream_window_size: 65536
+              initial_connection_window_size: 1048576
+      circuit_breakers:
+        thresholds:
+          - priority: DEFAULT
+            max_connections: 1024
+            max_pending_requests: 512
+            max_requests: 2048
+            max_retries: 32
+          - priority: HIGH
+            max_connections: 2048
+            max_pending_requests: 1024
+            max_requests: 4096
+            max_retries: 64
+      outlier_detection:
+        consecutive_5xx: 5
+        interval: 10s
+        base_ejection_time: 30s
+        max_ejection_percent: 50
+        enforcing_consecutive_5xx: 100
+      health_checks:
+        - timeout: 2s
+          interval: 10s
+          unhealthy_threshold: 3
+          healthy_threshold: 2
+          grpc_health_check:
+            service_name: "acme.v1.OrdersService"
+      load_assignment:
+        cluster_name: resilient_h2_service
+        policy:
+          overprovisioning_factor: 140
+        endpoints:
+          - priority: 0
+            locality:
+              region: us-west-2
+              zone: us-west-2a
+              sub_zone: az1
+            lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 10.6.1.10
+                      port_value: 8443
+                health_status: HEALTHY
+                load_balancing_weight: 50
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 10.6.1.11
+                      port_value: 8443
+                health_status: DEGRADED
+                load_balancing_weight: 10
+          - priority: 1
+            locality:
+              region: us-west-2
+              zone: us-west-2b
+            lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 10.6.2.10
+                      port_value: 8443
+                health_status: HEALTHY
+                load_balancing_weight: 100

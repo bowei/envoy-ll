@@ -1,0 +1,6 @@
+/bin/
+/ell
+*.test
+*.out
+
+/.agents

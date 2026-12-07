@@ -1,0 +1,89 @@
+{
+  "node": {
+    "id": "json-bootstrap-1",
+    "cluster": "json-edge"
+  },
+  "admin": {
+    "address": {
+      "socket_address": {
+        "address": "127.0.0.1",
+        "port_value": 9901
+      }
+    }
+  },
+  "static_resources": {
+    "listeners": [
+      {
+        "name": "http_json",
+        "address": {
+          "socket_address": {
+            "address": "0.0.0.0",
+            "port_value": 8080
+          }
+        },
+        "filter_chains": [
+          {
+            "filters": [
+              {
+                "name": "envoy.filters.network.http_connection_manager",
+                "typed_config": {
+                  "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+                  "stat_prefix": "json_http",
+                  "route_config": {
+                    "name": "json_rc",
+                    "virtual_hosts": [
+                      {
+                        "name": "vh",
+                        "domains": ["*"],
+                        "routes": [
+                          {
+                            "match": { "prefix": "/" },
+                            "route": { "cluster": "json_backend" }
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  "http_filters": [
+                    {
+                      "name": "envoy.filters.http.router",
+                      "typed_config": {
+                        "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "clusters": [
+      {
+        "name": "json_backend",
+        "type": "STATIC",
+        "connect_timeout": "2s",
+        "load_assignment": {
+          "cluster_name": "json_backend",
+          "endpoints": [
+            {
+              "lb_endpoints": [
+                {
+                  "endpoint": {
+                    "address": {
+                      "socket_address": {
+                        "address": "10.0.3.10",
+                        "port_value": 8080
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

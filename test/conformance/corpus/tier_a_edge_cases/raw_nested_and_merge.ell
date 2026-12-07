@@ -1,0 +1,98 @@
+# Exercises raw {} at root bootstrap and nested Tier-1 blocks, including
+# recursive non-overlapping submessage merge inside tls.common_tls_context.
+
+envoy_api = "v3"
+
+bootstrap {
+  node {
+    id = "raw-merge-node"
+    cluster = "raw-merge-cluster"
+  }
+
+  raw {
+    stats_flush_interval = 10s
+  }
+}
+
+listener "raw_listener" {
+  address = "0.0.0.0:8443"
+
+  filter_chain {
+    tls {
+      certificate {
+        chain = file("/etc/envoy/certs/server.crt")
+        private_key = file("/etc/envoy/certs/server.key")
+      }
+      alpn_protocols = ["h2"]
+
+      raw {
+        common_tls_context = {
+          tls_params = {
+            cipher_suites = ["ECDHE-ECDSA-AES128-GCM-SHA256"]
+          }
+        }
+      }
+    }
+
+    http_connection_manager {
+      stat_prefix = "raw_http"
+
+      route_config "raw_routes" {
+        virtual_host "vh" {
+          domains = ["*"]
+
+          route {
+            match {
+              prefix = "/"
+            }
+            forward {
+              cluster = "raw_backend"
+            }
+
+            raw {
+              metadata = {
+                filter_metadata = {
+                  "envoy.lb" = {
+                    canary = "true"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      http_filters {
+        router {}
+      }
+
+      raw {
+        server_name = "ell-edge"
+      }
+    }
+
+    raw {
+      name = "chain_with_raw"
+    }
+  }
+
+  raw {
+    stat_prefix = "custom_listener_stat"
+  }
+}
+
+cluster "raw_backend" {
+  type = STRICT_DNS
+  connect_timeout = 3s
+
+  endpoints {
+    locality {
+      endpoint "10.0.2.10:8080" {}
+    }
+  }
+
+  raw {
+    dns_lookup_family = "V4_ONLY"
+    respect_dns_ttl = true
+  }
+}

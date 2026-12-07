@@ -1,0 +1,126 @@
+# Canonical ELL example: HTTPS API gateway exercising Tier-1, Tier-2, and Tier-3 constructs.
+
+envoy_api = "v3"
+
+%type_alias {
+  audit  = "type.googleapis.com/acme.filters.http.audit.v1"
+  buffer = "envoy.extensions.filters.http.buffer.v3"
+}
+
+bootstrap {
+  node {
+    id      = "edge-proxy-1"
+    cluster = "edge-gateway"
+  }
+
+  admin { address = "127.0.0.1:9901" }
+}
+
+listener "https_ingress" {
+  address = "0.0.0.0:8443"
+
+  listener_filter "tls_inspector" {}
+
+  filter_chain {
+    match { server_names = ["api.example.com"] }
+
+    tls {
+      certificate {
+        chain       = file("/etc/envoy/certs/api.crt")
+        private_key = file("/etc/envoy/certs/api.key")
+      }
+      alpn_protocols = ["h2", "http/1.1"]
+      min_version    = TLSv1_2
+    }
+
+    http_connection_manager {
+      stat_prefix         = "ingress_http"
+      use_remote_address  = false
+      stream_idle_timeout = 30s
+
+      access_log "file" { path = "/dev/stdout" }
+
+      route_config "local_routes" {
+        virtual_host "api_vhost" {
+          domains = ["api.example.com"]
+
+          route {
+            match { prefix = "/v1/" }
+            forward {
+              cluster = "backend_api"
+              timeout = 5s
+              retry_policy {
+                retry_on    = ["5xx", "reset"]
+                num_retries = 3
+              }
+            }
+            request_headers {
+              add { "x-gateway" = "ell" }
+            }
+          }
+
+          route {
+            match { exact = "/healthz" }
+            direct_response {
+              status = 200
+              body   = inline("ok\n")
+            }
+          }
+        }
+      }
+
+      http_filters {
+        # Tier-2: Registered Envoy v3 extension rendered via SchemaRegistry
+        filter "envoy.filters.http.buffer" typed buffer.Buffer {
+          max_request_bytes = 1MiB
+        }
+
+        # Tier-3: Unregistered custom extension preserved losslessly via Any escape hatch
+        filter "acme.filters.http.audit" any audit.AuditConfig {
+          mode        = "STRICT"
+          sample_rate = 100
+        }
+
+        # Tier-1: Built-in sugared HTTP filter
+        router {}
+      }
+    }
+  }
+}
+
+cluster "backend_api" {
+  type            = STRICT_DNS
+  connect_timeout = 2s
+  lb_policy       = LEAST_REQUEST
+  per_connection_buffer_limit = 64KiB
+
+  circuit_breakers {
+    default { max_connections = 0 }
+  }
+
+  health_check {
+    interval            = 10s
+    timeout             = 2s
+    unhealthy_threshold = 3
+    healthy_threshold   = 1
+    http { path = "/healthz" }
+  }
+
+  tls {
+    sni = "backend.internal"
+    validation { trusted_ca = file("/etc/ssl/certs/ca.pem") }
+  }
+
+  endpoints {
+    locality {
+      region = "us-west-2"
+      zone   = "us-west-2a"
+
+      endpoint "10.0.1.10:8080" { weight = 1 }
+      endpoint "10.0.1.11:8080" { weight = 2 }
+    }
+  }
+
+  # Tier-2: Schema-native Envoy protobuf field directly on a Tier-1 resource
+  dns_lookup_family = V4_ONLY
+}

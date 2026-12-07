@@ -1,0 +1,2482 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ELL Language Reference — Envoy Little Language (xDS v3)</title>
+<style>
+:root {
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --sidebar-w: 288px;
+  --topbar-h: 54px;
+  --radius: 8px;
+}
+
+/* Themes (aligned with `ell view` token palette) */
+html[data-theme="light"] {
+  --bg: #ffffff; --bg-panel: #f6f8fa; --bg-elev: #eef1f5; --bg-code: #f8fafc;
+  --border: #d0d7de; --border-subtle: #e5e9ef;
+  --fg: #1f2328; --fg-muted: #57606a; --accent: #0969da; --accent-soft: rgba(9,105,218,0.10);
+  --tier1-bg: #dafbe1; --tier1-fg: #116329; --tier1-bd: #82e596;
+  --tier2-bg: #ddf4ff; --tier2-fg: #0550ae; --tier2-bd: #80ccff;
+  --tier3-bg: #fff8c5; --tier3-fg: #7c4d00; --tier3-bd: #e3c258;
+  --warn-bg: #fff8c5; --warn-bd: #d4a72c; --warn-fg: #6b4700;
+  --info-bg: #ddf4ff; --info-bd: #54aeff; --info-fg: #0550ae;
+  --ok-bg: #dafbe1; --ok-bd: #4ac26b; --ok-fg: #116329;
+  --tok-comment: #6e7781; --tok-directive: #8250df; --tok-var: #0e7490;
+  --tok-block: #0550ae; --tok-keyword: #8250df; --tok-label: #953800;
+  --tok-type-alias: #7c4d00; --tok-type: #bc4c00; --tok-key: #0a3069;
+  --tok-fn: #9a6700; --tok-string: #116329; --tok-number: #cf222e;
+  --tok-unit: #953800; --tok-bool: #a40e26; --tok-enum: #6639ba;
+  --tok-punct: #57606a; --tok-error: #cf222e;
+}
+html[data-theme="dark"] {
+  --bg: #0f1419; --bg-panel: #151b23; --bg-elev: #1d2633; --bg-code: #0b1015;
+  --border: #283344; --border-subtle: #1f2937;
+  --fg: #e6edf3; --fg-muted: #8b949e; --accent: #58a6ff; --accent-soft: rgba(88,166,255,0.14);
+  --tier1-bg: rgba(46,160,67,0.18); --tier1-fg: #7ee787; --tier1-bd: rgba(63,185,80,0.45);
+  --tier2-bg: rgba(56,139,253,0.18); --tier2-fg: #79c0ff; --tier2-bd: rgba(88,166,255,0.45);
+  --tier3-bg: rgba(210,153,34,0.18); --tier3-fg: #f2cc60; --tier3-bd: rgba(210,153,34,0.45);
+  --warn-bg: rgba(210,153,34,0.12); --warn-bd: #d29922; --warn-fg: #f2cc60;
+  --info-bg: rgba(56,139,253,0.12); --info-bd: #58a6ff; --info-fg: #79c0ff;
+  --ok-bg: rgba(46,160,67,0.12); --ok-bd: #3fb950; --ok-fg: #7ee787;
+  --tok-comment: #7d8590; --tok-directive: #ff7edb; --tok-var: #56d4dd;
+  --tok-block: #79c0ff; --tok-keyword: #d2a8ff; --tok-label: #f2cc60;
+  --tok-type-alias: #d4a373; --tok-type: #ffa657; --tok-key: #9cdcfe;
+  --tok-fn: #ffd580; --tok-string: #7ee787; --tok-number: #ff9e64;
+  --tok-unit: #ffb86c; --tok-bool: #ff7b72; --tok-enum: #d2a8ff;
+  --tok-punct: #8b949e; --tok-error: #ff5555;
+}
+html[data-theme="nord"] {
+  --bg: #2e3440; --bg-panel: #272c36; --bg-elev: #3b4252; --bg-code: #242933;
+  --border: #434c5e; --border-subtle: #384050;
+  --fg: #eceff4; --fg-muted: #9aa7bd; --accent: #88c0d0; --accent-soft: rgba(136,192,208,0.16);
+  --tier1-bg: rgba(163,190,140,0.18); --tier1-fg: #a3be8c; --tier1-bd: rgba(163,190,140,0.45);
+  --tier2-bg: rgba(136,192,208,0.18); --tier2-fg: #88c0d0; --tier2-bd: rgba(136,192,208,0.45);
+  --tier3-bg: rgba(235,203,139,0.18); --tier3-fg: #ebcb8b; --tier3-bd: rgba(235,203,139,0.45);
+  --warn-bg: rgba(235,203,139,0.12); --warn-bd: #ebcb8b; --warn-fg: #ebcb8b;
+  --info-bg: rgba(136,192,208,0.12); --info-bd: #88c0d0; --info-fg: #88c0d0;
+  --ok-bg: rgba(163,190,140,0.12); --ok-bd: #a3be8c; --ok-fg: #a3be8c;
+  --tok-comment: #7b88a1; --tok-directive: #b48ead; --tok-var: #81a1c1;
+  --tok-block: #88c0d0; --tok-keyword: #81a1c1; --tok-label: #ebcb8b;
+  --tok-type-alias: #88c0d0; --tok-type: #8fbcbb; --tok-key: #d8dee9;
+  --tok-fn: #8fbcbb; --tok-string: #a3be8c; --tok-number: #b48ead;
+  --tok-unit: #d08770; --tok-bool: #bf616a; --tok-enum: #b48ead;
+  --tok-punct: #81a1c1; --tok-error: #bf616a;
+}
+html[data-theme="solarized"] {
+  --bg: #002b36; --bg-panel: #073642; --bg-elev: #0c4452; --bg-code: #00212b;
+  --border: #195363; --border-subtle: #0e4350;
+  --fg: #c2d1d1; --fg-muted: #7c9299; --accent: #268bd2; --accent-soft: rgba(38,139,210,0.2);
+  --tier1-bg: rgba(133,153,0,0.2); --tier1-fg: #b5d334; --tier1-bd: rgba(133,153,0,0.5);
+  --tier2-bg: rgba(38,139,210,0.2); --tier2-fg: #6cb8ef; --tier2-bd: rgba(38,139,210,0.5);
+  --tier3-bg: rgba(181,137,0,0.2); --tier3-fg: #e2b842; --tier3-bd: rgba(181,137,0,0.5);
+  --warn-bg: rgba(181,137,0,0.15); --warn-bd: #b58900; --warn-fg: #e2b842;
+  --info-bg: rgba(38,139,210,0.15); --info-bd: #268bd2; --info-fg: #6cb8ef;
+  --ok-bg: rgba(133,153,0,0.15); --ok-bd: #859900; --ok-fg: #b5d334;
+  --tok-comment: #657b83; --tok-directive: #d33682; --tok-var: #cb4b16;
+  --tok-block: #268bd2; --tok-keyword: #859900; --tok-label: #b58900;
+  --tok-type-alias: #6c71c4; --tok-type: #b58900; --tok-key: #58a6ff;
+  --tok-fn: #2aa198; --tok-string: #2aa198; --tok-number: #d33682;
+  --tok-unit: #cb4b16; --tok-bool: #dc322f; --tok-enum: #6c71c4;
+  --tok-punct: #839496; --tok-error: #dc322f;
+}
+html[data-theme="monokai"] {
+  --bg: #272822; --bg-panel: #1e1f1c; --bg-elev: #383830; --bg-code: #1b1c18;
+  --border: #49483e; --border-subtle: #36352e;
+  --fg: #f8f8f2; --fg-muted: #a6a69c; --accent: #66d9ef; --accent-soft: rgba(102,217,239,0.16);
+  --tier1-bg: rgba(166,226,46,0.16); --tier1-fg: #a6e22e; --tier1-bd: rgba(166,226,46,0.45);
+  --tier2-bg: rgba(102,217,239,0.16); --tier2-fg: #66d9ef; --tier2-bd: rgba(102,217,239,0.45);
+  --tier3-bg: rgba(253,151,31,0.18); --tier3-fg: #fd971f; --tier3-bd: rgba(253,151,31,0.45);
+  --warn-bg: rgba(253,151,31,0.13); --warn-bd: #fd971f; --warn-fg: #fd971f;
+  --info-bg: rgba(102,217,239,0.12); --info-bd: #66d9ef; --info-fg: #66d9ef;
+  --ok-bg: rgba(166,226,46,0.12); --ok-bd: #a6e22e; --ok-fg: #a6e22e;
+  --tok-comment: #88846f; --tok-directive: #f92672; --tok-var: #fd971f;
+  --tok-block: #66d9ef; --tok-keyword: #f92672; --tok-label: #a6e22e;
+  --tok-type-alias: #66d9ef; --tok-type: #66d9ef; --tok-key: #f8f8f2;
+  --tok-fn: #a6e22e; --tok-string: #e6db74; --tok-number: #ae81ff;
+  --tok-unit: #ae81ff; --tok-bool: #ae81ff; --tok-enum: #fd971f;
+  --tok-punct: #a6a69c; --tok-error: #f92672;
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: calc(var(--topbar-h) + 18px); }
+body {
+  margin: 0; padding: 0;
+  background: var(--bg); color: var(--fg);
+  font-family: var(--font-ui); font-size: 15px; line-height: 1.65;
+}
+
+/* Top bar */
+.topbar {
+  position: sticky; top: 0; z-index: 200;
+  height: var(--topbar-h);
+  display: flex; align-items: center; gap: 10px;
+  padding: 0 18px;
+  background: var(--bg-panel); border-bottom: 1px solid var(--border);
+}
+.topbar-toggle {
+  display: none; background: var(--bg-elev); color: var(--fg);
+  border: 1px solid var(--border); border-radius: 6px; padding: 5px 9px;
+  cursor: pointer; font-size: 14px;
+}
+.brand {
+  display: flex; align-items: center; gap: 8px;
+  font-weight: 700; font-size: 15px; color: var(--fg); text-decoration: none;
+  white-space: nowrap;
+}
+.brand-mark {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 2px 7px; border-radius: 5px;
+  background: var(--accent); color: #fff;
+  font-family: var(--font-mono); font-size: 12px; font-weight: 700; letter-spacing: 0.04em;
+}
+.version-pill {
+  font-family: var(--font-mono); font-size: 11px; color: var(--fg-muted);
+  background: var(--bg-elev); border: 1px solid var(--border);
+  border-radius: 999px; padding: 2px 8px; white-space: nowrap;
+}
+.search-wrap {
+  position: relative; flex: 1; max-width: 440px; margin-left: auto;
+}
+.search-wrap input {
+  width: 100%; padding: 6px 34px 6px 12px;
+  border-radius: 6px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--fg);
+  font-family: var(--font-mono); font-size: 12.5px;
+}
+.search-wrap input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.search-kbd {
+  position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
+  font-family: var(--font-mono); font-size: 10.5px; color: var(--fg-muted);
+  border: 1px solid var(--border); border-radius: 4px; padding: 0 5px;
+  pointer-events: none; background: var(--bg-panel);
+}
+.search-results {
+  position: absolute; top: calc(100% + 6px); left: 0; right: 0;
+  max-height: 400px; overflow-y: auto; z-index: 300;
+  background: var(--bg-panel); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: 0 12px 32px rgba(0,0,0,0.22);
+  display: none;
+}
+.search-results.open { display: block; }
+.search-hit {
+  display: block; padding: 8px 12px; text-decoration: none; color: var(--fg);
+  border-bottom: 1px solid var(--border-subtle); font-size: 13px;
+}
+.search-hit:last-child { border-bottom: none; }
+.search-hit:hover, .search-hit.active { background: var(--accent-soft); }
+.search-hit-title { font-weight: 600; color: var(--accent); display: flex; justify-content: space-between; gap: 8px; }
+.search-hit-sec { font-family: var(--font-mono); font-size: 11px; color: var(--fg-muted); }
+.search-hit-snip { font-size: 12px; color: var(--fg-muted); margin-top: 2px; font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.search-empty { padding: 12px; color: var(--fg-muted); font-size: 12.5px; text-align: center; }
+.theme-select {
+  background: var(--bg-elev); color: var(--fg); border: 1px solid var(--border);
+  border-radius: 6px; padding: 5px 8px; font-size: 12px; cursor: pointer;
+}
+
+/* Layout */
+.layout { display: flex; min-height: calc(100vh - var(--topbar-h)); }
+.sidebar {
+  position: sticky; top: var(--topbar-h);
+  width: var(--sidebar-w); height: calc(100vh - var(--topbar-h));
+  flex-shrink: 0; overflow-y: auto;
+  background: var(--bg-panel); border-right: 1px solid var(--border);
+  padding: 14px 10px 36px;
+}
+.toc-section { margin-bottom: 10px; }
+.toc-h1 {
+  display: block; padding: 5px 10px; border-radius: 5px;
+  font-size: 12.5px; font-weight: 700; color: var(--fg); text-decoration: none;
+}
+.toc-h1:hover { background: var(--bg-elev); }
+.toc-h1.active { background: var(--accent-soft); color: var(--accent); }
+.toc-sub { list-style: none; margin: 2px 0 6px; padding: 0 0 0 12px; border-left: 1px solid var(--border); margin-left: 12px; }
+.toc-sub a {
+  display: block; padding: 3px 8px; border-radius: 4px;
+  font-size: 12px; color: var(--fg-muted); text-decoration: none;
+  line-height: 1.4;
+}
+.toc-sub a:hover { color: var(--fg); background: var(--bg-elev); }
+.toc-sub a.active { color: var(--accent); font-weight: 600; background: var(--accent-soft); }
+
+.content {
+  flex: 1; min-width: 0;
+  max-width: 1080px; margin: 0 auto;
+  padding: 32px 38px 96px;
+}
+
+/* Typography & headings */
+.hero {
+  padding-bottom: 24px; margin-bottom: 28px;
+  border-bottom: 1px solid var(--border);
+}
+.hero h1 { margin: 0 0 8px; font-size: 30px; line-height: 1.2; letter-spacing: -0.02em; }
+.hero p.lead { margin: 0 0 14px; font-size: 16px; color: var(--fg-muted); max-width: 78ch; }
+.meta-strip { display: flex; flex-wrap: wrap; gap: 8px; }
+.meta-chip {
+  font-family: var(--font-mono); font-size: 11.5px; padding: 3px 9px;
+  border-radius: 999px; background: var(--bg-panel); border: 1px solid var(--border);
+  color: var(--fg-muted);
+}
+
+h2 {
+  margin: 44px 0 14px; padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+  font-size: 22px; line-height: 1.3; letter-spacing: -0.015em;
+}
+h3 {
+  margin: 28px 0 10px; font-size: 17px; line-height: 1.35;
+}
+h4 {
+  margin: 20px 0 8px; font-size: 14.5px; font-weight: 700;
+  color: var(--fg);
+}
+.sec-num { color: var(--accent); font-family: var(--font-mono); font-weight: 600; margin-right: 6px; }
+a.anchor {
+  color: var(--fg-muted); text-decoration: none; opacity: 0; margin-left: 6px;
+  font-weight: 400; font-family: var(--font-mono); font-size: 0.85em;
+}
+h2:hover a.anchor, h3:hover a.anchor, h4:hover a.anchor { opacity: 0.7; }
+a.anchor:hover { opacity: 1 !important; color: var(--accent); }
+
+p { margin: 0 0 12px; }
+ul, ol { margin: 0 0 14px; padding-left: 22px; }
+li { margin-bottom: 4px; }
+
+code {
+  font-family: var(--font-mono); font-size: 0.87em;
+  background: var(--bg-elev); padding: 1.5px 5px; border-radius: 4px;
+}
+pre {
+  margin: 0; padding: 12px 14px; overflow-x: auto;
+  background: var(--bg-code); font-family: var(--font-mono);
+  font-size: 12.5px; line-height: 1.52; tab-size: 2;
+}
+pre code { background: transparent; padding: 0; font-size: inherit; }
+
+/* Code cards & side-by-side comparisons */
+.code-card {
+  margin: 12px 0 18px; border: 1px solid var(--border);
+  border-radius: var(--radius); overflow: hidden; background: var(--bg-code);
+}
+.code-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 12px; background: var(--bg-panel); border-bottom: 1px solid var(--border);
+  font-family: var(--font-mono); font-size: 11.5px; color: var(--fg-muted); font-weight: 600;
+}
+.copy-btn {
+  background: var(--bg-elev); color: var(--fg-muted); border: 1px solid var(--border);
+  border-radius: 4px; padding: 2px 7px; font-family: var(--font-mono); font-size: 10.5px;
+  cursor: pointer;
+}
+.copy-btn:hover { color: var(--fg); border-color: var(--accent); }
+
+.compare {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 12px;
+  margin: 12px 0 16px;
+}
+.compare .code-card { margin: 0; display: flex; flex-direction: column; }
+.compare .code-card pre { flex: 1; }
+.compare-label-proto { color: var(--tok-type); }
+.compare-label-ell { color: var(--accent); }
+
+/* Badges */
+.badge {
+  display: inline-block; font-family: var(--font-mono); font-size: 11px; font-weight: 600;
+  padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border);
+  background: var(--bg-elev); color: var(--fg-muted); vertical-align: middle;
+}
+.badge-t1 { background: var(--tier1-bg); color: var(--tier1-fg); border-color: var(--tier1-bd); }
+.badge-t2 { background: var(--tier2-bg); color: var(--tier2-fg); border-color: var(--tier2-bd); }
+.badge-t3 { background: var(--tier3-bg); color: var(--tier3-fg); border-color: var(--tier3-bd); }
+.badge-bi { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+
+/* Callouts */
+.callout {
+  margin: 12px 0 18px; padding: 11px 14px; border-radius: var(--radius);
+  border: 1px solid var(--border); border-left-width: 4px; font-size: 13.5px;
+}
+.callout-title { font-weight: 700; margin-bottom: 4px; font-size: 13px; }
+.callout p:last-child, .callout ul:last-child { margin-bottom: 0; }
+.callout-guard { background: var(--warn-bg); border-color: var(--warn-bd); }
+.callout-guard .callout-title { color: var(--warn-fg); }
+.callout-info { background: var(--info-bg); border-color: var(--info-bd); }
+.callout-info .callout-title { color: var(--info-fg); }
+.callout-ok { background: var(--ok-bg); border-color: var(--ok-bd); }
+.callout-ok .callout-title { color: var(--ok-fg); }
+
+/* Rewrite rule cards */
+.rewrite-card {
+  margin: 16px 0 24px; padding: 16px 18px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg-panel);
+}
+.rewrite-head {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px;
+  margin-bottom: 8px;
+}
+.rewrite-head h4 { margin: 0; font-size: 15.5px; }
+.rewrite-proto {
+  font-family: var(--font-mono); font-size: 11.5px; color: var(--fg-muted);
+  word-break: break-all;
+}
+.rewrite-card .code-card { background: var(--bg-code); }
+.rewrite-card .callout { margin-bottom: 0; }
+
+/* Tables */
+.table-wrap { overflow-x: auto; margin: 12px 0 20px; border: 1px solid var(--border); border-radius: var(--radius); }
+table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+th, td { padding: 8px 11px; text-align: left; border-bottom: 1px solid var(--border-subtle); vertical-align: top; }
+tr:last-child td { border-bottom: none; }
+th {
+  background: var(--bg-panel); font-weight: 700; font-size: 12px;
+  text-transform: uppercase; letter-spacing: 0.03em; color: var(--fg-muted);
+  border-bottom: 1px solid var(--border);
+}
+tbody tr:hover { background: var(--accent-soft); }
+td code { font-size: 12px; }
+
+.table-filter-bar {
+  display: flex; align-items: center; gap: 8px; margin: 10px 0 6px;
+}
+.table-filter-bar input {
+  width: 300px; max-width: 100%; padding: 5px 10px;
+  border-radius: 6px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--fg); font-family: var(--font-mono); font-size: 12px;
+}
+.table-filter-bar input:focus { outline: none; border-color: var(--accent); }
+.table-count { font-family: var(--font-mono); font-size: 11.5px; color: var(--fg-muted); }
+
+/* Tier cards */
+.tier-grid {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px;
+  margin: 14px 0 20px;
+}
+.tier-box {
+  padding: 14px 15px; border-radius: var(--radius);
+  border: 1px solid var(--border); background: var(--bg-panel);
+}
+.tier-box h4 { margin: 6px 0 6px; font-size: 14.5px; }
+.tier-box p { font-size: 13px; color: var(--fg-muted); margin-bottom: 6px; }
+
+/* Collapsible details */
+details {
+  margin: 10px 0 16px; border: 1px solid var(--border);
+  border-radius: var(--radius); background: var(--bg-panel);
+}
+summary {
+  padding: 9px 14px; cursor: pointer; font-weight: 600; font-size: 13.5px;
+  list-style: none; display: flex; align-items: center; justify-content: space-between;
+}
+summary::after { content: "▸"; color: var(--fg-muted); transition: transform 0.15s ease; }
+details[open] > summary::after { transform: rotate(90deg); }
+details > .details-body { padding: 0 14px 14px; border-top: 1px solid var(--border-subtle); }
+
+/* Token syntax colors */
+.tok-comment    { color: var(--tok-comment); font-style: italic; }
+.tok-directive  { color: var(--tok-directive); font-weight: 700; }
+.tok-var        { color: var(--tok-var); font-weight: 600; }
+.tok-block      { color: var(--tok-block); font-weight: 700; }
+.tok-keyword    { color: var(--tok-keyword); font-weight: 700; }
+.tok-label      { color: var(--tok-label); }
+.tok-type-alias { color: var(--tok-type-alias); }
+.tok-type       { color: var(--tok-type); }
+.tok-key        { color: var(--tok-key); }
+.tok-fn         { color: var(--tok-fn); }
+.tok-string     { color: var(--tok-string); }
+.tok-number     { color: var(--tok-number); }
+.tok-unit       { color: var(--tok-unit); }
+.tok-bool       { color: var(--tok-bool); font-weight: 700; }
+.tok-enum       { color: var(--tok-enum); }
+.tok-punct      { color: var(--tok-punct); }
+
+/* Architecture pipeline diagram */
+.pipeline {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin: 14px 0 18px; padding: 14px; border-radius: var(--radius);
+  border: 1px solid var(--border); background: var(--bg-panel);
+  font-family: var(--font-mono); font-size: 12px;
+}
+.pipe-node {
+  padding: 6px 10px; border-radius: 6px;
+  background: var(--bg); border: 1px solid var(--border);
+  font-weight: 600;
+}
+.pipe-arrow { color: var(--accent); font-weight: 700; }
+
+/* Responsive */
+@media (max-width: 960px) {
+  .topbar-toggle { display: inline-block; }
+  .sidebar {
+    position: fixed; left: 0; top: var(--topbar-h); z-index: 190;
+    transform: translateX(-100%); transition: transform 0.18s ease;
+    box-shadow: 6px 0 24px rgba(0,0,0,0.2);
+  }
+  .sidebar.open { transform: translateX(0); }
+  .content { padding: 24px 18px 72px; }
+  .compare { grid-template-columns: 1fr; }
+  .tier-grid { grid-template-columns: 1fr; }
+}
+
+@media print {
+  .topbar, .sidebar, .copy-btn, .table-filter-bar { display: none !important; }
+  .layout { display: block; }
+  .content { max-width: 100%; padding: 0; }
+  .rewrite-card, .code-card { break-inside: avoid; }
+}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <button id="btn-sidebar" class="topbar-toggle" type="button" aria-label="Toggle navigation">☰</button>
+  <a class="brand" href="#top"><span class="brand-mark">ELL</span> Language Reference</a>
+  <span class="version-pill">envoy_api = "v3" · Envoy v1.40.0</span>
+  <div class="search-wrap">
+    <input id="global-search" type="search" placeholder="Search blocks, proto fields, rewrites, codes..." autocomplete="off">
+    <span class="search-kbd">/</span>
+    <div id="search-results" class="search-results" role="listbox"></div>
+  </div>
+  <select id="sel-theme" class="theme-select" aria-label="Color theme">
+    <option value="light">light</option>
+    <option value="dark">dark</option>
+    <option value="nord">nord</option>
+    <option value="solarized">solarized</option>
+    <option value="monokai">monokai</option>
+  </select>
+</header>
+
+<div class="layout">
+  <aside id="sidebar" class="sidebar" aria-label="Table of contents">
+    <div class="toc-section">
+      <a class="toc-h1" href="#sec-1">1. Overview &amp; Architecture</a>
+      <ul class="toc-sub">
+        <li><a href="#sec-1-1">Compilation &amp; Decompilation Pipeline</a></li>
+        <li><a href="#sec-1-2">Wire Formats</a></li>
+        <li><a href="#sec-1-3">Three-Tier Coverage Model</a></li>
+      </ul>
+    </div>
+    <div class="toc-section">
+      <a class="toc-h1" href="#sec-2">2. Lexical &amp; Syntactic Grammar</a>
+      <ul class="toc-sub">
+        <li><a href="#sec-2-1">File Structure &amp; Statements</a></li>
+        <li><a href="#sec-2-2">Identifiers, Keys &amp; Comments</a></li>
+        <li><a href="#sec-2-3">Strings, Raw Strings &amp; Concat</a></li>
+        <li><a href="#sec-2-4">Numbers, Durations &amp; Byte Sizes</a></li>
+        <li><a href="#sec-2-5">Composite Exprs &amp; Constructors</a></li>
+        <li><a href="#sec-2-6">Canonical Formatting (ell fmt)</a></li>
+      </ul>
+    </div>
+    <div class="toc-section">
+      <a class="toc-h1" href="#sec-3">3. Directives &amp; Reuse</a>
+      <ul class="toc-sub">
+        <li><a href="#sec-3-1">%type_alias Directive</a></li>
+        <li><a href="#sec-3-2">%let Bindings &amp; $var</a></li>
+      </ul>
+    </div>
+    <div class="toc-section">
+      <a class="toc-h1" href="#sec-4">4. Proto-to-ELL Value Transforms</a>
+      <ul class="toc-sub">
+        <li><a href="#sec-4-1">Well-Known Types &amp; Wrappers</a></li>
+        <li><a href="#sec-4-2">Byte-Size Field Formatting</a></li>
+        <li><a href="#sec-4-3">Enums, Bytes &amp; Maps</a></li>
+        <li><a href="#sec-4-4">Long Strings &amp; YAML Comments</a></li>
+      </ul>
+    </div>
+    <div class="toc-section">
+      <a class="toc-h1" href="#sec-5">5. Nested Structs → Flat Forms</a>
+      <ul class="toc-sub">
+        <li><a href="#sec-5-1">5.1 Generic Structural Flattening</a></li>
+        <li><a href="#rw-dotted">· Dotted-Key Path Folding</a></li>
+        <li><a href="#rw-folded-ext">· Folded Extension Headers</a></li>
+        <li><a href="#rw-extra-fields">· Schema-Native Extra Fields</a></li>
+        <li><a href="#sec-5-2">5.2 Tier-1 Envoy Rewrites</a></li>
+        <li><a href="#rw-static-resources">· Bootstrap static_resources</a></li>
+        <li><a href="#rw-address">· Address &amp; SocketAddress</a></li>
+        <li><a href="#rw-datasource">· DataSource &amp; WatchedDirectory</a></li>
+        <li><a href="#rw-sds">· SDS Secret Configs</a></li>
+        <li><a href="#rw-tls">· TLS Contexts (4-Level Flatten)</a></li>
+        <li><a href="#rw-filters">· Filters &amp; Access Loggers</a></li>
+        <li><a href="#rw-endpoints">· Endpoints &amp; Localities (3-Level)</a></li>
+        <li><a href="#rw-routes">· Routes, Match, Weighted Clusters</a></li>
+        <li><a href="#rw-headers">· Header Mutations</a></li>
+        <li><a href="#rw-retry">· RetryPolicy &amp; Metadata</a></li>
+        <li><a href="#rw-cluster">· CircuitBreakers &amp; Protocol Options</a></li>
+        <li><a href="#rw-tracing-secrets">· HCM Tracing &amp; Secrets</a></li>
+      </ul>
+    </div>
+    <div class="toc-section">
+      <a class="toc-h1" href="#sec-6">6. Tier-1 Block &amp; Mapping Tables</a>
+      <ul class="toc-sub">
+        <li><a href="#sec-6-1">Complete Tier-1 Block Inventory</a></li>
+        <li><a href="#sec-6-2">Canonical Extension Short Names</a></li>
+        <li><a href="#sec-6-3">Reserved Tier-1 Keywords</a></li>
+      </ul>
+    </div>
+    <div class="toc-section">
+      <a class="toc-h1" href="#sec-7">7. Escape Hatches &amp; Losslessness</a>
+      <ul class="toc-sub">
+        <li><a href="#sec-7-1">typed, any &amp; any_raw</a></li>
+        <li><a href="#sec-7-2">raw {} Overlay &amp; Merge Rules</a></li>
+        <li><a href="#sec-7-3">unknown_fields {}</a></li>
+        <li><a href="#sec-7-4">Decompiler Control Flags</a></li>
+      </ul>
+    </div>
+    <div class="toc-section">
+      <a class="toc-h1" href="#sec-8">8. Appendix: Diagnostics</a>
+    </div>
+  </aside>
+
+  <main id="top" class="content">
+    <div class="hero">
+      <h1>ELL Language Reference</h1>
+      <p class="lead">
+        Complete syntax, type-transformation, and structural-flattening reference for
+        <strong>Envoy Little Language (ELL)</strong> — a human-readable, bidirectionally lossless
+        configuration language targeting Envoy xDS v3.
+      </p>
+      <div class="meta-strip">
+        <span class="meta-chip">API: envoy_api = "v3"</span>
+        <span class="meta-chip">go-control-plane/envoy v1.40.0</span>
+        <span class="meta-chip">29 Tier-1 Sugared Types</span>
+        <span class="meta-chip">100% Lossless Round-Trip</span>
+      </div>
+    </div>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 1                                                             -->
+    <!-- ===================================================================== -->
+    <section id="sec-1">
+      <h2><span class="sec-num">1.</span>Overview &amp; Architecture<a class="anchor" href="#sec-1">#</a></h2>
+      <p>
+        ELL eliminates the deep structural boilerplate of raw Envoy xDS v3 YAML/JSON (<code>typed_config</code>
+        <code>Any</code> wrappers, 4-level TLS nesting, 3-level endpoint nesting, protobuf wrapper objects, and
+        repeated verbose type URLs) while preserving <strong>exact protobuf semantic equivalence</strong> across
+        <code>Decompile(Compile(ell))</code> and <code>Compile(Decompile(xds))</code>.
+      </p>
+
+      <h3 id="sec-1-1"><span class="sec-num">1.1</span>Compilation &amp; Decompilation Pipeline<a class="anchor" href="#sec-1-1">#</a></h3>
+      <div class="pipeline" aria-label="Forward and reverse pipelines">
+        <span class="pipe-node">.ell Source</span>
+        <span class="pipe-arrow">→</span>
+        <span class="pipe-node">Lossless CST</span>
+        <span class="pipe-arrow">→</span>
+        <span class="pipe-node">%let &amp; %type_alias Expand</span>
+        <span class="pipe-arrow">→</span>
+        <span class="pipe-node">Typed IR + Sema</span>
+        <span class="pipe-arrow">→</span>
+        <span class="pipe-node">Envoy v3 Protobuf</span>
+        <span class="pipe-arrow">→</span>
+        <span class="pipe-node">YAML / JSON / xDS</span>
+      </div>
+      <div class="pipeline" aria-label="Reverse decompilation pipeline">
+        <span class="pipe-node">YAML / JSON / /config_dump</span>
+        <span class="pipe-arrow">→</span>
+        <span class="pipe-node">Stage 1–2: Ingest &amp; Unwrap</span>
+        <span class="pipe-arrow">→</span>
+        <span class="pipe-node">Stage 3: Field-Accounted Lift → IR</span>
+        <span class="pipe-arrow">→</span>
+        <span class="pipe-node">Stage 4: CST + Dotted/Alias/%let/Split</span>
+        <span class="pipe-arrow">→</span>
+        <span class="pipe-node">ell fmt (.ell)</span>
+      </div>
+
+      <div class="callout callout-ok">
+        <div class="callout-title">Mandatory Field-Accounting Invariant (Zero Silent Data Loss)</div>
+        <p>
+          During decompilation, every lifted protobuf message is guarded by a <code>fieldTracker</code>. Any populated
+          protobuf field not explicitly consumed by a Tier-1 sugar lifter is automatically captured either as a
+          <strong>schema-native Tier-2 field</strong> directly inside the block (<code>ExtraFields</code>), or inside
+          <code>raw { ... }</code> if its field name collides with a Tier-1 keyword. Wire-level unknown fields are
+          captured in <code>unknown_fields { ... }</code>. Any unregistered <code>@type</code> JSON overlay that goes
+          unconsumed triggers a fail-closed internal error (<code>E4099</code>).
+        </p>
+      </div>
+
+      <h3 id="sec-1-2"><span class="sec-num">1.2</span>Supported Wire Formats<a class="anchor" href="#sec-1-2">#</a></h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Format Flag</th><th>Direction</th><th>Structure &amp; Routing Notes</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>bootstrap-yaml</code> / <code>bootstrap-json</code></td>
+              <td>Compile &amp; Decompile</td>
+              <td>Single <code>envoy.config.bootstrap.v3.Bootstrap</code>. Top-level <code>listener</code>, <code>cluster</code>, and <code>secret</code> blocks pack into/promote from <code>static_resources</code>.</td>
+            </tr>
+            <tr>
+              <td><code>resource-yaml</code> / <code>resource-json</code></td>
+              <td>Compile &amp; Decompile</td>
+              <td>Standalone resource(s) with <code>@type</code> (multi-document YAML or JSON array/object). Supports any registered top-level xDS resource.</td>
+            </tr>
+            <tr>
+              <td><code>xds-snapshot-yaml</code> / <code>xds-snapshot-json</code></td>
+              <td>Compile &amp; Decompile</td>
+              <td>Control-plane snapshot object with keys <code>listeners</code>, <code>routes</code>, <code>clusters</code>, <code>endpoints</code>, <code>secrets</code>.</td>
+            </tr>
+            <tr>
+              <td><code>config-dump</code></td>
+              <td>Decompile only</td>
+              <td>Envoy Admin <code>/config_dump</code> JSON (<code>admin.v3.ConfigDump</code>). Extracts static and/or active dynamic resources (controlled via <code>--include-static</code> / <code>--include-dynamic</code>); skips warming/draining with <code>I2002</code>.</td>
+            </tr>
+            <tr>
+              <td><code>auto</code></td>
+              <td>Decompile only</td>
+              <td>Detects Bootstrap, ConfigDump, xDS Snapshot, or standalone resource automatically (<code>E4004</code> if ambiguous).</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3 id="sec-1-3"><span class="sec-num">1.3</span>Three-Tier Coverage Model<a class="anchor" href="#sec-1-3">#</a></h3>
+      <div class="tier-grid">
+        <div class="tier-box">
+          <span class="badge badge-t1">Tier 1 · Sugared</span>
+          <h4>29 Curated Envoy v3 Types</h4>
+          <p>Idiomatic blocks, flattened hierarchies, short extension names, and shorthand literals.</p>
+          <p>Includes Bootstrap, Listener, FilterChain, HCM, TcpProxy, RouteConfiguration, VirtualHost, Route, Cluster, ClusterLoadAssignment, Secret, Downstream/UpstreamTlsContext, 3 listener filters, 3 access loggers, and 11 HTTP filters.</p>
+        </div>
+        <div class="tier-box">
+          <span class="badge badge-t2">Tier 2 · Schema-Driven</span>
+          <h4>All Registered Protobuf Types</h4>
+          <p>Every message compiled into <code>SchemaRegistry</code> or loaded via <code>--descriptor-set</code>, plus explicitly <code>xds.type.v3.TypedStruct</code> and <code>udpa.type.v1.TypedStruct</code>.</p>
+          <p>Rendered via <code>typed &lt;Type&gt; { ... }</code> or directly as schema-native fields inside Tier-1 blocks with full static type, oneof, and enum checking.</p>
+        </div>
+        <div class="tier-box">
+          <span class="badge badge-t3">Tier 3 · Opaque Escape</span>
+          <h4>Unregistered &amp; Wire-Level</h4>
+          <p>Guarantees lossless round-tripping for private/custom extensions and unknown protobuf fields without requiring descriptors.</p>
+          <p>Uses <code>any &lt;TypeURL&gt; { ... }</code> (JSON overlay), <code>any_raw &lt;TypeURL&gt; { value_base64 = "..." }</code> (raw wire bytes), <code>raw { ... }</code>, and <code>unknown_fields { ... }</code>.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 2                                                             -->
+    <!-- ===================================================================== -->
+    <section id="sec-2">
+      <h2><span class="sec-num">2.</span>Lexical &amp; Syntactic Grammar<a class="anchor" href="#sec-2">#</a></h2>
+
+      <h3 id="sec-2-1"><span class="sec-num">2.1</span>File Structure &amp; Statements<a class="anchor" href="#sec-2-1">#</a></h3>
+      <p>
+        An ELL source file is valid UTF-8 (a UTF-8 BOM emits warning <code>W1001</code>) containing a sequence of
+        top-level items. Nesting depth across blocks, lists, objects, and parenthesized concatenations is capped at
+        <strong>128</strong> (<code>E1020</code>).
+      </p>
+      <div class="code-card">
+        <div class="code-head"><span>EBNF Grammar Summary</span><button class="copy-btn" type="button">Copy</button></div>
+        <pre><code class="lang-ebnf">File           = { TopItem } ;
+TopItem        = "envoy_api" "=" String
+               | "%type_alias" "{" { Ident "=" String } "}"
+               | "%let" VarRef "=" ( BlockBody | Expr )
+               | Block ;
+
+Block          = Ident { Label } [ FoldedHeader ] ( "{" { Item } "}" | VarRef ) ;
+FoldedHeader   = ( "typed" | "any" | "any_raw" ) Label ;    # same line as previous label
+Item           = Attribute | Block ;
+Attribute      = ( Ident | DottedIdent | String ) "=" Expr ;
+Label          = String | QualifiedIdent ;                  # QualifiedIdent = alias.Msg(.Nested)*
+
+Expr           = String | RawString | ConcatString
+               | Number | Duration | ByteSize | Bool | "null"
+               | Ident | VarRef | CallExpr | ListExpr | ObjectExpr | InlineBlock ;
+
+ConcatString   = "(" ( String | RawString ) { ( String | RawString ) } ")" ;
+CallExpr       = Ident "(" [ Expr { "," Expr } [ "," ] ] ")" ;
+ListExpr       = "[" [ Expr { "," Expr } [ "," ] ] "]" ;
+ObjectExpr     = "{" [ ObjectEntry { ( "," | Newline ) ObjectEntry } [ "," ] ] "}" ;
+ObjectEntry    = ( Ident | DottedIdent | String ) "=" Expr ;
+InlineBlock    = Ident { Label } ( "{" { Item } "}" | VarRef ) ;</code></pre>
+      </div>
+
+      <p>Permitted top-level blocks:</p>
+      <ul>
+        <li><code>bootstrap { ... }</code> — at most one per compilation (<code>E3001</code>).</li>
+        <li><code>listener "&lt;name&gt;" { ... }</code> — unique per name (<code>E3002</code>).</li>
+        <li><code>route_config "&lt;name&gt;" { ... }</code> — unique per name.</li>
+        <li><code>cluster "&lt;name&gt;" { ... }</code> — unique per name.</li>
+        <li><code>endpoints "&lt;cluster_name&gt;" { ... }</code> — unique per name.</li>
+        <li><code>secret "&lt;name&gt;" { ... }</code> — unique per name.</li>
+        <li><code>typed &lt;TypeLabel&gt; { ... }</code> — any registered top-level xDS message.</li>
+      </ul>
+
+      <h3 id="sec-2-2"><span class="sec-num">2.2</span>Identifiers, Dotted Keys, Labels &amp; Comments<a class="anchor" href="#sec-2-2">#</a></h3>
+      <ul>
+        <li><strong>Bare identifier:</strong> <code>[A-Za-z_][A-Za-z0-9_]*</code>. Used for block types, attribute keys, enum values, booleans (<code>true</code>, <code>false</code>), and <code>null</code>.</li>
+        <li><strong>Quoted attribute/object key:</strong> <code>"x-request-id" = "..."</code>. Required for keys containing hyphens, dots (such as header names or filter map keys), spaces, or starting with digits. Quoted strings cannot start a block header (<code>E1011</code>).</li>
+        <li><strong>Dotted attribute/object key:</strong> <code>a.b.c = value</code>. Every segment must be a valid bare identifier (no quoted segments allowed in dotted attribute keys, <code>E1010</code>). See <a href="#rw-dotted">§5.1.1 Dotted-Key Path Folding</a>.</li>
+        <li><strong>Qualified type label:</strong> <code>alias.Message</code>, <code>alias.Outer.Inner</code>, or <code>alias."quoted"</code>. Valid only on <code>typed</code>, <code>any</code>, <code>any_raw</code>, and <code>protocol_option</code> blocks (and folded headers).</li>
+        <li><strong>Variable reference:</strong> <code>$name</code> where <code>name</code> is a valid identifier.</li>
+        <li><strong>Comments:</strong> Line comments begin with <code>#</code> and run to end-of-line. All comments and whitespace are preserved losslessly as Roslyn-style trivia in the CST.</li>
+      </ul>
+
+      <h3 id="sec-2-3"><span class="sec-num">2.3</span>Strings, Raw Multiline Strings &amp; Concatenation<a class="anchor" href="#sec-2-3">#</a></h3>
+      <ul>
+        <li><strong>Standard strings (<code>"..."</code>):</strong> Single-line double-quoted strings supporting escapes <code>\\</code>, <code>\"</code>, <code>\n</code>, <code>\r</code>, <code>\t</code>, <code>\b</code>, <code>\f</code>, <code>\uXXXX</code> (including UTF-16 surrogate pairs), and <code>\UXXXXXXXX</code>. Unescaped control characters <code>&lt; 0x20</code> are rejected (<code>E1002</code>).</li>
+        <li><strong>Raw multiline strings (<code>"""..."""</code>):</strong>
+          <ul>
+            <li>Opening <code>"""</code> must be followed immediately by optional horizontal whitespace and a newline (<code>E1003</code>).</li>
+            <li>Closing <code>"""</code> must sit on its own line preceded only by horizontal whitespace; that leading whitespace defines the <strong>dedent prefix</strong> stripped from every non-empty body line.</li>
+            <li>Whitespace-only body lines collapse to empty lines, and CRLF normalizes to LF. Escape sequences are <em>not</em> interpreted.</li>
+            <li>Not used by the formatter when the string contains <code>"""</code>, <code>\r</code>, control chars, or non-empty whitespace-only lines.</li>
+          </ul>
+        </li>
+        <li><strong>Parenthesized string concatenation (<code>( "..." "..." )</code>):</strong> Joins one or more string or raw-string literals separated by whitespace/newlines into a single compile-time string. Used heavily for wrapping long regexes, CEL expressions, and access log format strings.</li>
+      </ul>
+      <div class="code-card">
+        <div class="code-head"><span>String Literal Forms</span><button class="copy-btn" type="button">Copy</button></div>
+        <pre><code class="lang-ell">inline_lua = """
+  function envoy_on_request(handle)
+    handle:headers():add("x-ell", "true")
+  end
+  """
+
+format_string.text_format_source.inline_string = (
+  "[%START_TIME%] \"%REQ(:METHOD)% %REQ(X-ENVOY-ORIGINAL-PATH?:PATH)% "
+  "%PROTOCOL%\" %RESPONSE_CODE% %RESPONSE_FLAGS% %DURATION%\n"
+)</code></pre>
+      </div>
+
+      <h3 id="sec-2-4"><span class="sec-num">2.4</span>Numbers, Durations &amp; Byte Sizes<a class="anchor" href="#sec-2-4">#</a></h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Literal Kind</th><th>Syntax &amp; Rules</th><th>Examples</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Integer</strong></td>
+              <td>Optional leading <code>-</code>, no leading zeros (except <code>0</code>). Lowers to <code>int64</code> or <code>uint64</code>; checked against target proto field width (<code>E3007</code>).</td>
+              <td><code>0</code>, <code>8443</code>, <code>-1</code>, <code>4294967295</code></td>
+            </tr>
+            <tr>
+              <td><strong>Float</strong></td>
+              <td>Decimal point and/or exponent (<code>e</code>/<code>E</code>); must be finite IEEE-754 <code>float64</code> (<code>E1004</code>).</td>
+              <td><code>0.5</code>, <code>10.0</code>, <code>1e-3</code></td>
+            </tr>
+            <tr>
+              <td><strong>Duration</strong></td>
+              <td>
+                Optional leading <code>-</code>. Units: <code>h</code>, <code>m</code>, <code>s</code>, <code>ms</code>, <code>us</code> (Unicode <code>µs</code>/<code>μs</code> accepted with <code>W1002</code>), <code>ns</code>.
+                Compound forms must have <strong>strictly descending units</strong> with integer parts (no leading zeros). Fractional values allowed only in single-unit literals. Parsed with exact integer arithmetic (zero float64 loss) within <code>google.protobuf.Duration</code> bounds (±315,576,000,000s = ±10,000 years).
+              </td>
+              <td><code>0s</code>, <code>500ms</code>, <code>1m30s</code>, <code>1.5s</code>, <code>250us</code>, <code>-5s</code></td>
+            </tr>
+            <tr>
+              <td><strong>Byte Size</strong></td>
+              <td>
+                Non-negative integer (no leading zeros, no fractions) + <strong>case-sensitive</strong> unit:<br>
+                SI (1000-based): <code>B</code>, <code>KB</code>, <code>MB</code>, <code>GB</code>, <code>TB</code><br>
+                IEC (1024-based): <code>KiB</code>, <code>MiB</code>, <code>GiB</code>, <code>TiB</code><br>
+                Must not overflow <code>uint64</code> (<code>E1007</code> / <code>E2021</code>).
+              </td>
+              <td><code>512B</code>, <code>64KiB</code>, <code>1MiB</code>, <code>16MiB</code>, <code>10MB</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3 id="sec-2-5"><span class="sec-num">2.5</span>Composite Expressions &amp; Built-In Constructors<a class="anchor" href="#sec-2-5">#</a></h3>
+      <ul>
+        <li><strong>Lists:</strong> <code>[expr, expr, ...]</code> — comma-separated; trailing commas allowed.</li>
+        <li><strong>Objects:</strong> <code>{ key = expr, ... }</code> — entries separated by commas and/or newlines; supports bare, quoted, and dotted keys.</li>
+        <li><strong>Inline blocks:</strong> <code>typed &lt;Type&gt; { ... }</code>, <code>any &lt;TypeURL&gt; { ... }</code>, <code>any_raw &lt;TypeURL&gt; { value_base64 = "..." }</code> (or with a <code>$var</code> body ref). Used in expression positions (e.g., <code>typed_config = typed ... { ... }</code>, <code>typed_per_filter_config</code> maps, <code>sds()</code> second argument).</li>
+        <li><strong>Built-in constructors (call expressions):</strong>
+          <ul>
+            <li><code>file("&lt;path&gt;")</code> → <code>core.v3.DataSource{ filename }</code></li>
+            <li><code>inline("&lt;text&gt;")</code> → <code>core.v3.DataSource{ inline_string }</code></li>
+            <li><code>inline_bytes("&lt;base64&gt;")</code> → <code>core.v3.DataSource{ inline_bytes }</code> (strict RFC 4648 base64)</li>
+            <li><code>env("&lt;VAR&gt;")</code> → <code>core.v3.DataSource{ environment_variable }</code></li>
+            <li><code>sds("&lt;name&gt;")</code> / <code>sds("&lt;name&gt;", typed core.ConfigSource { ... })</code> → <code>tls.v3.SdsSecretConfig</code></li>
+            <li><code>enum(&lt;int32&gt;)</code> → explicit numeric value for unknown open protobuf enums</li>
+          </ul>
+        </li>
+      </ul>
+
+      <h3 id="sec-2-6"><span class="sec-num">2.6</span>Canonical Formatting Rules (<code>ell fmt</code>)<a class="anchor" href="#sec-2-6">#</a></h3>
+      <ul>
+        <li><strong>Indentation:</strong> 2 spaces per nesting level, LF line endings, single trailing newline.</li>
+        <li><strong><code>=</code> alignment:</strong> Contiguous runs of single-line attributes or object entries align their <code>=</code> signs when key lengths fall within <strong>20 columns</strong> of the shortest key in the run (longer outlier keys receive 0 extra padding).</li>
+        <li><strong>Inline packing:</strong> Short single-line blocks/objects/lists fit on one line up to an 80-column budget (e.g., <code>admin { address = "127.0.0.1:9901" }</code>).</li>
+        <li><strong>Idempotence:</strong> <code>Format(Parse(Format(cst))) == Format(cst)</code>.</li>
+      </ul>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 3                                                             -->
+    <!-- ===================================================================== -->
+    <section id="sec-3">
+      <h2><span class="sec-num">3.</span>File-Local Directives &amp; Reuse<a class="anchor" href="#sec-3">#</a></h2>
+      <p>
+        ELL provides two strictly <strong>file-local</strong> preprocessing directives that eliminate repetition
+        without introducing cross-file hidden state. Neither directive leaks across files in multi-file compilations.
+      </p>
+
+      <h3 id="sec-3-1"><span class="sec-num">3.1</span><code>%type_alias</code> Directive<a class="anchor" href="#sec-3-1">#</a></h3>
+      <p>
+        Maps short identifiers to protobuf package names or full type URL prefixes. Must appear at top level with zero
+        labels and only <code>alias = "&lt;prefix&gt;"</code> string literal attributes (no <code>$var</code> expansion inside
+        <code>%type_alias</code>, no leading/trailing <code>.</code>, no duplicate aliases — <code>E3018</code>; unused
+        aliases emit <code>W3006</code>).
+      </p>
+      <div class="code-card">
+        <div class="code-head"><span>%type_alias Declaration &amp; Resolution</span><button class="copy-btn" type="button">Copy</button></div>
+        <pre><code class="lang-ell">%type_alias {
+  audit  = "type.googleapis.com/acme.filters.http.audit.v1"
+  buffer = "envoy.extensions.filters.http.buffer.v3"
+  core   = "envoy.config.core.v3"
+}
+
+# Resolves to "envoy.extensions.filters.http.buffer.v3.Buffer":
+filter "envoy.filters.http.buffer" typed buffer.Buffer { max_request_bytes = 1MiB }
+
+# Nested protobuf messages resolve cleanly at the package boundary:
+# core.GrpcService.EnvoyGrpc -> "envoy.config.core.v3.GrpcService.EnvoyGrpc"
+
+# Custom domain prefixes are preserved when included in the alias value:
+filter "acme.filters.http.audit" any audit.AuditConfig { mode = "STRICT" }</code></pre>
+      </div>
+      <ul>
+        <li><strong>Allowed sites:</strong> Qualified labels <code>alias.Message</code> are accepted on <code>typed</code>, <code>any</code>, <code>any_raw</code>, and <code>protocol_option</code> blocks (and folded extension headers).</li>
+        <li><strong>Joining rule:</strong> If the prefix ends with <code>/</code>, the compiler concatenates <code>prefix + rest</code>; otherwise <code>prefix + "." + rest</code>.</li>
+        <li><strong>Automatic Decompiler Synthesis (unless <code>--no-aliases</code>):</strong>
+          <ul>
+            <li>A package prefix gets an alias if it occurs <strong>≥ 2 times</strong> in emitted type labels OR any single label using it exceeds <strong>45 characters</strong>.</li>
+            <li>Aliases are derived deterministically: strip leading boilerplate segments (<code>envoy</code>, <code>extensions</code>, <code>config</code>, <code>google</code>) and trailing version segment (<code>v3</code>, <code>v2alpha1</code>, etc.), start with the last segment, iteratively widen left on collisions, then append version, then <code>_2</code>, <code>_3</code>, ...</li>
+            <li>Entries are emitted sorted lexicographically by alias name.</li>
+          </ul>
+        </li>
+      </ul>
+
+      <h3 id="sec-3-2"><span class="sec-num">3.2</span><code>%let</code> Bindings &amp; <code>$var</code> References<a class="anchor" href="#sec-3-2">#</a></h3>
+      <p>
+        Hoists repeated sub-expressions or block bodies to the top level of a file. Expanded purely at the CST level
+        <em>before</em> <code>%type_alias</code> resolution and IR lowering.
+      </p>
+      <div class="code-card">
+        <div class="code-head"><span>%let Expression &amp; Block-Body Bindings</span><button class="copy-btn" type="button">Copy</button></div>
+        <pre><code class="lang-ell"># 1. Expression binding (used on the RHS of attributes or inside lists/objects)
+%let $socket_options = [
+  { description = "TCP_NOTSENT_LOWAT", int_value = 16384, level = 6, name = 25 },
+]
+
+# 2. Block-body binding (contains nested blocks and/or attributes)
+%let $circuit_breakers = {
+  default {
+    max_connections      = 65536
+    max_pending_requests = 65536
+  }
+}
+
+cluster "egress_a" {
+  circuit_breakers $circuit_breakers    # Block-body reference (no braces)
+  upstream_bind_config.socket_options = $socket_options
+}</code></pre>
+      </div>
+      <ul>
+        <li><strong>Dual use of <code>{ ... }</code> bindings:</strong> An attribute-only <code>%let $x = { a = 1, b = 2 }</code> can be used <em>either</em> as an expression (<code>foo = $x</code>, converted to an object) <em>or</em> as a block body (<code>my_block $x</code>). A binding containing child blocks can only be used in block-body position (otherwise <code>E3019</code>).</li>
+        <li><strong>Constraints &amp; diagnostics:</strong> Top-level only (nested <code>%let</code> → <code>E3019</code>), no duplicate names, no undefined references (with Levenshtein suggestions), no circular dependencies (3-color DFS), max expansion depth <strong>32</strong>, max expanded CST nodes <strong>100,000</strong>. Unused bindings emit <code>W3007</code>.</li>
+        <li><strong>Automatic Decompiler Extraction (unless <code>--no-let</code>):</strong>
+          <ul>
+            <li>Qualifying threshold: exact formatted AST match appearing <strong>≥ 2 times</strong>, spanning <strong>≥ 5 lines</strong>, saving <strong>≥ 6 lines</strong> total (<code>(count - 1) × lines ≥ 6</code>).</li>
+            <li>Candidate kinds: non-empty nested block bodies (depth ≥ 1), objects, lists, inline blocks, and concatenated strings.</li>
+            <li>Selection order: drops dominated candidates (where every occurrence sits inside another qualifying candidate), selects <strong>innermost</strong> non-dominated candidates first, breaking ties by saved lines desc → lines desc → canonical key asc.</li>
+            <li>Variable names are derived deterministically from context (block type/label or attribute leaf key, with generic leaves like <code>inline_string</code>/<code>ranges</code> qualified by their parent segment, plus <code>_2</code>, <code>_3</code> on collision).</li>
+          </ul>
+        </li>
+      </ul>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 4                                                             -->
+    <!-- ===================================================================== -->
+    <section id="sec-4">
+      <h2><span class="sec-num">4.</span>Proto-to-ELL Value &amp; Type Transformations<a class="anchor" href="#sec-4">#</a></h2>
+      <p>
+        Before structural Tier-1 lifting even applies, ELL's schema layer transforms protobuf Well-Known Types (WKTs),
+        wrappers, byte-count fields, enums, and strings uniformly across Tier 1 and Tier 2.
+      </p>
+
+      <h3 id="sec-4-1"><span class="sec-num">4.1</span>Well-Known Types (WKTs) &amp; Wrapper Unwrapping<a class="anchor" href="#sec-4-1">#</a></h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Protobuf Type</th><th>ELL Representation</th><th>Presence &amp; Fallback Semantics</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>google.protobuf.BoolValue</code></td>
+              <td><code>true</code> / <code>false</code></td>
+              <td>Setting <code>false</code> explicitly preserves the wrapper message (distinguishing present-false from unset/nil). Falls back to <code>typed</code> if wrapper has unknown wire fields.</td>
+            </tr>
+            <tr>
+              <td><code>google.protobuf.Int32Value</code><br><code>google.protobuf.Int64Value</code><br><code>google.protobuf.UInt32Value</code><br><code>google.protobuf.UInt64Value</code></td>
+              <td>Integer literal (e.g. <code>0</code>, <code>1024</code>) or ByteSize literal (e.g. <code>64KiB</code>) on byte-size fields</td>
+              <td>Setting <code>0</code> explicitly preserves the populated wrapper (e.g. <code>max_connections = 0</code>). Byte-size formatting applies when the enclosing field satisfies §4.2.</td>
+            </tr>
+            <tr>
+              <td><code>google.protobuf.FloatValue</code><br><code>google.protobuf.DoubleValue</code></td>
+              <td>Float literal (e.g. <code>0.5</code>)</td>
+              <td>Preserves explicit zero wrapper presence.</td>
+            </tr>
+            <tr>
+              <td><code>google.protobuf.StringValue</code></td>
+              <td>String literal (<code>"..."</code>)</td>
+              <td>Preserves explicit empty-string wrapper presence.</td>
+            </tr>
+            <tr>
+              <td><code>google.protobuf.BytesValue</code></td>
+              <td>Base64 string (<code>"..."</code>)</td>
+              <td>RFC 4648 standard base64 encoding.</td>
+            </tr>
+            <tr>
+              <td><code>google.protobuf.Duration</code></td>
+              <td>Duration literal (<code>30s</code>, <code>500ms</code>, <code>1m30s</code>)</td>
+              <td>Normalized so seconds &amp; nanos share sign; overflow-free canonical normal form.</td>
+            </tr>
+            <tr>
+              <td><code>google.protobuf.Timestamp</code></td>
+              <td>RFC 3339 UTC string (<code>"2026-01-02T15:04:05Z"</code>)</td>
+              <td>Formatted via <code>2006-01-02T15:04:05.999999999Z</code> UTC.</td>
+            </tr>
+            <tr>
+              <td><code>google.protobuf.Struct</code><br><code>google.protobuf.Value</code><br><code>google.protobuf.ListValue</code></td>
+              <td>Native ELL object <code>{ ... }</code>, scalar/<code>null</code>, list <code>[ ... ]</code></td>
+              <td>Keys sorted lexicographically; safe exact integer floats in <code>[-2^53, 2^53]</code> emit as integer literals; <code>null</code> emits as <code>null</code>.</td>
+            </tr>
+            <tr>
+              <td><code>google.protobuf.Empty</code></td>
+              <td><code>{}</code></td>
+              <td>Empty object preserves submessage presence.</td>
+            </tr>
+            <tr>
+              <td><code>google.protobuf.Any</code></td>
+              <td><code>typed &lt;Type&gt; { ... }</code> (Tier 2)<br><code>any &lt;TypeURL&gt; { ... }</code> (Tier 3 JSON)<br><code>any_raw &lt;TypeURL&gt; { value_base64 = "..." }</code> (Tier 3 wire)</td>
+              <td>Default <code>type.googleapis.com/</code> prefix is stripped in Tier-2 <code>typed</code> labels; custom domain prefixes (e.g. <code>type.example.com/...</code>) are preserved verbatim. Empty <code>Any{}</code> with no <code>type_url</code> emits <code>{}</code>.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3 id="sec-4-2"><span class="sec-num">4.2</span>Byte-Size Field Formatting<a class="anchor" href="#sec-4-2">#</a></h3>
+      <p>
+        When decompiling with <code>PreserveByteUnits</code> enabled (default), positive integer values that are exact
+        multiples of <code>1024</code> emit using the largest exact IEC binary unit (<code>GiB</code> → <code>MiB</code>
+        → <code>KiB</code>); non-multiples (e.g. <code>1000</code>, <code>1500</code>) or <code>0</code> emit as plain
+        decimal integers. A protobuf field qualifies if and only if:
+      </p>
+      <ol>
+        <li><strong>Type gate:</strong> Singular integer scalar (<code>int32</code>/<code>uint32</code>/<code>int64</code>/<code>uint64</code>/etc.) or integer wrapper (<code>Int32Value</code>, <code>Int64Value</code>, <code>UInt32Value</code>, <code>UInt64Value</code>).</li>
+        <li><strong>Unit exclusion gate:</strong> Field name does <em>not</em> end in <code>_kb</code>, <code>_mb</code>, <code>_gb</code>, <code>_kib</code>, <code>_mib</code>, or <code>_gib</code>.</li>
+        <li><strong>Name match:</strong> Either field name ends in <code>_bytes</code> or <code>_byte_size</code>, <em>or</em> it is one of the 8 curated Envoy v3 fields:
+          <ul>
+            <li><code>envoy.config.core.v3.Http2ProtocolOptions.initial_stream_window_size</code></li>
+            <li><code>envoy.config.core.v3.Http2ProtocolOptions.initial_connection_window_size</code></li>
+            <li><code>envoy.config.core.v3.Http2ProtocolOptions.hpack_table_size</code></li>
+            <li><code>envoy.config.core.v3.Http2ProtocolOptions.max_outbound_frame_size</code></li>
+            <li><code>envoy.extensions.compression.gzip.compressor.v3.Gzip.chunk_size</code></li>
+            <li><code>envoy.extensions.filters.http.compressor.v3.Compressor.CommonDirectionConfig.min_content_length</code></li>
+            <li><code>envoy.extensions.filters.http.decompressor.v3.Decompressor.CommonDirectionConfig.min_content_length</code></li>
+            <li><code>envoy.extensions.filters.http.compressor.v3.Compressor.content_length</code></li>
+          </ul>
+        </li>
+      </ol>
+
+      <h3 id="sec-4-3"><span class="sec-num">4.3</span>Enums, Bytes &amp; Map Fields<a class="anchor" href="#sec-4-3">#</a></h3>
+      <ul>
+        <li><strong>Known enums:</strong> Emit as bare identifiers (<code>STRICT_DNS</code>, <code>V4_ONLY</code>, <code>TLSv1_2</code>) in Tier-1 and Tier-2 contexts, and as quoted strings (<code>"V4_ONLY"</code>) inside <code>raw { ... }</code> blocks. The compiler accepts bare identifiers, strings, and <code>enum(N)</code>.</li>
+        <li><strong>Unknown open-enum numbers:</strong> Any numeric enum value not in the proto descriptor always emits and compiles as <code>enum(99)</code> (int32).</li>
+        <li><strong><code>bytes</code> fields:</strong> Encoded as standard RFC 4648 base64 strings.</li>
+        <li><strong><code>map&lt;K, V&gt;</code> fields:</strong> Emitted as ELL objects <code>{ ... }</code> with keys sorted lexicographically; integer/bool keys are stringified (e.g., <code>"true"</code>, <code>"42"</code>) and parsed back via descriptor key kind during compilation.</li>
+        <li><strong>Repeated fields in Tier-2/<code>raw</code>:</strong> Normally emitted as lists <code>[ ... ]</code>; the compiler also accepts repeated singular child blocks (e.g., <code>virtual_hosts { ... }</code>) inside <code>typed</code>/<code>raw</code>.</li>
+      </ul>
+
+      <h3 id="sec-4-4"><span class="sec-num">4.4</span>Long-String Splitting &amp; YAML Comment Preservation<a class="anchor" href="#sec-4-4">#</a></h3>
+      <ul>
+        <li><strong>Automatic string splitting (unless <code>--no-string-split</code>):</strong> Single-line strings with <code>len &gt; 100</code> (ignoring a single trailing <code>\n</code>) are deterministically split into parenthesized concatenation <code>( "..." "..." )</code>. Delimiters are tried in priority order <code>;</code> → <code>,</code> → <code> </code> (space) → <code>|</code> (keeping the delimiter—and for <code>;</code>/<code>,</code>, one trailing space—on the left chunk), greedily packed to a 60-char target, and accepted only when the longest chunk is ≤ <code>max(100, 75% len)</code> and ≤ <code>90% len</code>.</li>
+        <li><strong>YAML comment preservation (unless <code>--no-comments</code>):</strong> Leading, inline, file-header, and EOF comments in input YAML are indexed by canonical proto path and re-attached to the corresponding flattened or folded ELL nodes (including promoting comments from folded intermediate wrapper nodes). Any comment with no surviving ELL anchor is preserved losslessly under <code># ell:unmatched-comments</code> at EOF with warning <code>W4009</code>.</li>
+      </ul>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 5                                                             -->
+    <!-- ===================================================================== -->
+    <section id="sec-5">
+      <h2><span class="sec-num">5.</span>Comprehensive Reference: Nested Structs → Flat Forms<a class="anchor" href="#sec-5">#</a></h2>
+      <p>
+        This section documents <strong>every transformation that rewrites nested protobuf structures into flattened ELL
+        forms</strong> — covering both generic schema-level rewrites (which work on any Envoy message) and all Tier-1
+        Envoy structural rewrites, together with their exact inverse lowering behavior and fallback guards.
+      </p>
+
+      <!-- 5.1 GENERIC -->
+      <h3 id="sec-5-1"><span class="sec-num">5.1</span>Generic Structural Flattening (Applies Across All Tiers)<a class="anchor" href="#sec-5-1">#</a></h3>
+
+      <!-- RW 5.1.1: Dotted Path Folding -->
+      <div class="rewrite-card" id="rw-dotted">
+        <div class="rewrite-head">
+          <h4>5.1.1 Single-Field Submessage Collapse → Dotted Keys</h4>
+          <span class="badge badge-t1">Tier 1</span>
+          <span class="badge badge-t2">Tier 2</span>
+          <span class="badge badge-t3">Tier 3</span>
+          <span class="badge badge-bi">Bidirectional</span>
+        </div>
+        <p>
+          Whenever a nested protobuf message or object literal contains <strong>exactly one populated field</strong>
+          whose name is a valid bare identifier, the decompiler recursively folds the chain of single-field objects
+          into a single dotted key <code>a.b.c = value</code> (<code>foldDottedPath</code>). Folding stops as soon as
+          an object has 0 entries (empty message <code>{}</code>), ≥ 2 entries, or a non-identifier key (such as a
+          header or map key with hyphens/dots).
+        </p>
+        <div class="compare">
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-proto">Envoy Proto / YAML (Nested)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-yaml">value:
+  string_match:
+    exact: "name"
+
+or_filter:
+  filters:
+    - status_code_filter:
+        comparison:
+          op: GE
+          value:
+            default_value: 400
+            runtime_key: "access_log.min_status"
+    - response_flag_filter: {}</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-ell">ELL (Flattened via Dotted Keys)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-ell">value.string_match.exact = "name"
+
+or_filter.filters = [
+  {
+    status_code_filter.comparison = {
+      op    = GE,
+      value = { default_value = 400, runtime_key = "access_log.min_status" },
+    },
+  },
+  { response_flag_filter = {} },
+]</code></pre>
+          </div>
+        </div>
+        <div class="callout callout-info">
+          <div class="callout-title">Compiler Expansion &amp; Sibling Merging</div>
+          <p>
+            The compiler expands every dotted key back into nested objects (<code>expandDottedSegments</code>) and
+            <strong>recursively merges sibling dotted keys</strong> sharing a prefix (e.g., <code>a.b = 1</code> and
+            <code>a.c = 2</code> merge into <code>a = { b = 1, c = 2 }</code>). Duplicate leaf keys or leaf-vs-object
+            conflicts are rejected with <code>E3005</code>. Dotted keys are disallowed inside header shorthand blocks
+            (<code>add {}</code> / <code>set {}</code>), where dotted header names must be quoted.
+          </p>
+        </div>
+      </div>
+
+      <!-- RW 5.1.2: Folded Extension Headers -->
+      <div class="rewrite-card" id="rw-folded-ext">
+        <div class="rewrite-head">
+          <h4>5.1.2 Extension Wrapper + <code>typed_config</code> → Folded Block Headers</h4>
+          <span class="badge badge-t2">Tier 2</span>
+          <span class="badge badge-t3">Tier 3</span>
+          <span class="badge badge-bi">Bidirectional</span>
+        </div>
+        <p>
+          Envoy models pluggable extensions as a wrapper message carrying <code>name</code> and a
+          <code>google.protobuf.Any</code> field (<code>typed_config</code>). Instead of nesting an inner
+          <code>typed</code> / <code>any</code> / <code>any_raw</code> block, ELL folds both headers onto a single line:
+          <code>&lt;wrapper&gt; "&lt;name&gt;" typed|any|any_raw &lt;TypeLabel&gt; { ... }</code>.
+        </p>
+        <div class="compare">
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-proto">Envoy Proto / YAML (Wrapper + Any)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-yaml">http_filters:
+  - name: envoy.filters.http.buffer
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer
+      max_request_bytes: 1048576
+  - name: acme.filters.http.audit
+    typed_config:
+      "@type": type.googleapis.com/acme.filters.http.audit.v1.AuditConfig
+      mode: STRICT</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-ell">ELL (Folded Header Form)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-ell">http_filters {
+  filter "envoy.filters.http.buffer" typed buffer.Buffer {
+    max_request_bytes = 1MiB
+  }
+
+  filter "acme.filters.http.audit" any audit.AuditConfig {
+    mode = "STRICT"
+  }
+}</code></pre>
+          </div>
+        </div>
+        <p>
+          <strong>All 9 extension blocks supporting folded headers:</strong>
+          <code>bootstrap_extension</code>, <code>stats_sink</code>, <code>provider</code> (tracing),
+          <code>listener_filter</code>, <code>transport_socket</code>, <code>network_filter</code>,
+          <code>filter</code> (in <code>http_filters</code> and <code>typed_per_filter_config</code>),
+          <code>access_log</code>, and <code>protocol_option</code>.
+        </p>
+        <div class="callout callout-guard">
+          <div class="callout-title">Guard / Unfolded Fallback Conditions</div>
+          <p>
+            The decompiler emits the unfolded nested form (<code>filter "name" { is_optional = true; typed ... {} }</code>)
+            whenever the outer wrapper carries any sibling field — e.g., <code>is_optional</code> or <code>disabled</code>
+            on <code>HttpFilter</code>, <code>filter_disabled</code> on <code>ListenerFilter</code>, <code>filter</code>
+            on <code>AccessLog</code>, or any non-empty <code>Passthrough</code> (extra/raw/unknown fields). Note also
+            that in source code the folded keyword (<code>typed</code>/<code>any</code>/<code>any_raw</code>) must
+            appear on the <em>same line</em> as the wrapper label.
+          </p>
+        </div>
+      </div>
+
+      <!-- RW 5.1.3: Schema-Native Extra Fields -->
+      <div class="rewrite-card" id="rw-extra-fields">
+        <div class="rewrite-head">
+          <h4>5.1.3 Unmodeled Proto Fields on Tier-1 Blocks → Direct Schema-Native Siblings</h4>
+          <span class="badge badge-t1">Tier 1</span>
+          <span class="badge badge-t2">Tier 2</span>
+          <span class="badge badge-bi">Bidirectional</span>
+        </div>
+        <p>
+          Every Tier-1 block (such as <code>cluster</code>, <code>listener</code>, <code>http_connection_manager</code>,
+          <code>route</code>, <code>tls</code>) accepts <strong>any valid protobuf field of its underlying Envoy v3
+          message directly inside the block</strong>, without wrapping it in <code>raw { ... }</code>. Singular message
+          extra fields emit as child blocks (with internal dotted-key folding); scalars, lists, and maps emit as
+          attributes.
+        </p>
+        <div class="compare">
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-proto">Envoy Proto / YAML</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-yaml">name: backend_api
+type: STRICT_DNS
+connect_timeout: 2s
+dns_lookup_family: V4_ONLY
+upstream_bind_config:
+  source_address:
+    address: 0.0.0.0
+    port_value: 0</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-ell">ELL (Tier-1 + Direct Tier-2 Extra Fields)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-ell">cluster "backend_api" {
+  type            = STRICT_DNS
+  connect_timeout = 2s
+
+  dns_lookup_family = V4_ONLY
+  upstream_bind_config {
+    source_address = { address = "0.0.0.0", port_value = 0 }
+  }
+}</code></pre>
+          </div>
+        </div>
+        <div class="callout callout-guard">
+          <div class="callout-title">Reserved Keyword Collision Guard → <code>raw { ... }</code></div>
+          <p>
+            If an unconsumed proto field's name collides with a Tier-1 reserved keyword for that message (see
+            <a href="#sec-6-3">§6.3 Reserved Keywords</a>, e.g. <code>safe_regex</code> on <code>RouteMatch</code> when
+            <code>google_re2</code> options prevent regex-string sugar, or <code>metadata</code> on <code>Route</code>
+            when <code>typed_filter_metadata</code> is present), the decompiler automatically routes that field into
+            <code>raw { ... }</code> instead of emitting an ambiguous sibling attribute.
+          </p>
+        </div>
+      </div>
+
+      <!-- 5.2 TIER-1 STRUCTURAL FLATTENING -->
+      <h3 id="sec-5-2"><span class="sec-num">5.2</span>Tier-1 Envoy Nested-Struct-to-Flat-Form Rewrites<a class="anchor" href="#sec-5-2">#</a></h3>
+
+      <!-- RW 1: Bootstrap static_resources -->
+      <div class="rewrite-card" id="rw-static-resources">
+        <div class="rewrite-head">
+          <h4>1. Bootstrap <code>static_resources</code> Promotion</h4>
+          <span class="badge badge-t1">Tier 1</span>
+          <span class="badge badge-bi">Bidirectional</span>
+          <span class="rewrite-proto">envoy.config.bootstrap.v3.Bootstrap.static_resources.{listeners, clusters, secrets}</span>
+        </div>
+        <p>
+          Nested <code>static_resources.listeners</code>, <code>static_resources.clusters</code>, and
+          <code>static_resources.secrets</code> inside a Bootstrap config are flattened (promoted) to
+          <strong>top-level</strong> <code>listener</code>, <code>cluster</code>, and <code>secret</code> blocks
+          alongside <code>bootstrap { ... }</code>. When compiling to <code>bootstrap-yaml</code> or
+          <code>bootstrap-json</code>, top-level listeners, clusters, and secrets are packed back into
+          <code>Bootstrap.static_resources</code>.
+        </p>
+        <div class="compare">
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-proto">Envoy Bootstrap YAML</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-yaml">node:
+  id: edge-1
+static_resources:
+  listeners:
+    - name: http_in
+      address: ...
+  clusters:
+    - name: backend
+      type: STRICT_DNS
+  secrets:
+    - name: server_cert
+      tls_certificate: ...</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-ell">ELL (Promoted Top-Level Resources)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-ell">bootstrap {
+  node { id = "edge-1" }
+}
+
+listener "http_in" { ... }
+
+cluster "backend" {
+  type = STRICT_DNS
+}
+
+secret "server_cert" {
+  tls_certificate { ... }
+}</code></pre>
+          </div>
+        </div>
+        <div class="callout callout-guard">
+          <div class="callout-title">Guard / Fallback Conditions</div>
+          <ul>
+            <li>If the Bootstrap has <em>no</em> fields outside <code>static_resources</code> and at least one resource was promoted, the empty <code>bootstrap {}</code> block is omitted.</li>
+            <li>If <code>static_resources</code> carries unknown wire bytes, promotion is skipped and <code>static_resources</code> is preserved intact via passthrough. Any residual non-standard fields on <code>static_resources</code> are attached as nested residuals on <code>bootstrap</code>.</li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- RW 2: Address -->
+      <div class="rewrite-card" id="rw-address">
+        <div class="rewrite-head">
+          <h4>2. <code>Address</code> / <code>SocketAddress</code> / <code>Pipe</code> / <code>AdditionalAddress</code> Flattening</h4>
+          <span class="badge badge-t1">Tier 1</span>
+          <span class="badge badge-bi">Bidirectional</span>
+          <span class="rewrite-proto">envoy.config.core.v3.Address · SocketAddress · Pipe · EnvoyInternalAddress · Listener.AdditionalAddress</span>
+        </div>
+        <p>
+          Eliminates up to <strong>3 levels of nesting</strong> across <code>admin.address</code>,
+          <code>listener.address</code>, <code>listener.additional_addresses</code>, and <code>endpoint</code> addresses:
+        </p>
+        <ul>
+          <li><strong>TCP SocketAddress string shorthand:</strong> <code>address.socket_address.{address, port_value}</code> → <code>address = "0.0.0.0:8443"</code> (or <code>"[::]:8443"</code> for IPv6).</li>
+          <li><strong>Unix Pipe string shorthand:</strong> <code>address.pipe.path</code> (when <code>mode == 0</code>) → <code>address = "unix:///var/run/envoy.sock"</code>.</li>
+          <li><strong>Block-form SocketAddress flattening:</strong> When extra socket fields exist (UDP, <code>named_port</code>, <code>resolver_name</code>, <code>ipv4_compat</code>, omitted port), <code>socket_address</code> is still flattened directly into <code>address { ip, port, named_port, protocol, resolver_name, ipv4_compat }</code>. (Compiler also accepts <code>address</code> for <code>ip</code> and <code>port_value</code> for <code>port</code>.)</li>
+          <li><strong>Pipe &amp; EnvoyInternal block forms:</strong> <code>address { pipe { path = "..."; mode = 438 } }</code> and <code>address { envoy_internal { server_listener_name = "..."; endpoint_id = "..." } }</code>.</li>
+          <li><strong><code>Listener.additional_addresses</code> unwrapping:</strong> Drops the <code>AdditionalAddress{ address: ... }</code> wrapper into repeated <code>additional_address = "host:port"</code> (or <code>additional_address { ... }</code>).</li>
+        </ul>
+        <div class="compare">
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-proto">Envoy Proto / YAML</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-yaml">address:
+  socket_address:
+    address: 0.0.0.0
+    port_value: 8443
+additional_addresses:
+  - address:
+      socket_address:
+        address: "::"
+        port_value: 8443
+        ipv4_compat: true
+# Or UDP / Unix / Internal:
+address:
+  socket_address:
+    protocol: UDP
+    address: 0.0.0.0
+    port_value: 443</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-ell">ELL (Flattened Shorthand &amp; Block Forms)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-ell">address = "0.0.0.0:8443"
+
+additional_address {
+  ip          = "::"
+  port        = 8443
+  ipv4_compat = true
+}
+
+# UDP socket (flattens socket_address directly into address {}):
+address {
+  ip       = "0.0.0.0"
+  port     = 443
+  protocol = UDP
+}</code></pre>
+          </div>
+        </div>
+        <div class="callout callout-guard">
+          <div class="callout-title">Guard / Fallback Conditions</div>
+          <ul>
+            <li>String shorthand is emitted <strong>only</strong> when: (TCP) <code>protocol == TCP</code>, <code>port_value</code> is set, no <code>named_port</code>/<code>resolver_name</code>/<code>ipv4_compat</code>, no residuals/unknown bytes, and <code>net.SplitHostPort(net.JoinHostPort(ip, port))</code> round-trips identically; or (Pipe) non-empty <code>path</code> with <code>mode == 0</code> and no residuals.</li>
+            <li><code>additional_addresses</code> unwraps only when <em>every</em> entry has solely <code>address</code> (no <code>socket_options</code> or unknown bytes); otherwise the entire list falls back to schema-native <code>additional_addresses = [...]</code>.</li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- RW 3: DataSource & WatchedDirectory -->
+      <div class="rewrite-card" id="rw-datasource">
+        <div class="rewrite-head">
+          <h4>3. <code>DataSource</code> Constructors &amp; <code>WatchedDirectory</code> String Shorthand</h4>
+          <span class="badge badge-t1">Tier 1</span>
+          <span class="badge badge-bi">Bidirectional</span>
+          <span class="rewrite-proto">envoy.config.core.v3.DataSource · envoy.config.core.v3.WatchedDirectory</span>
+        </div>
+        <p>
+          Every Tier-1 <code>DataSource</code> field (TLS cert <code>chain</code>, <code>private_key</code>,
+          <code>password</code>, <code>ocsp_staple</code>, <code>trusted_ca</code>, <code>crl</code>,
+          <code>direct_response.body</code>, <code>secret.generic_secret</code>, <code>session_ticket_keys</code>)
+          flattens its oneof message into a single-argument constructor call:
+        </p>
+        <div class="compare">
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-proto">Envoy Proto / YAML</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-yaml">certificate_chain:
+  filename: /etc/envoy/certs/api.crt
+private_key:
+  environment_variable: TLS_KEY_PEM
+body:
+  inline_string: "ok\n"
+watched_directory:
+  path: /etc/envoy/certs</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-ell">ELL (Constructor &amp; String Shorthand)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-ell">chain             = file("/etc/envoy/certs/api.crt")
+private_key       = env("TLS_KEY_PEM")
+body              = inline("ok\n")     # or bare "ok\n" on direct_response.body
+watched_directory = "/etc/envoy/certs"</code></pre>
+          </div>
+        </div>
+        <div class="callout callout-guard">
+          <div class="callout-title">Guard / Fallback Conditions</div>
+          <ul>
+            <li>Constructors: <code>file("...")</code> (<code>filename</code>), <code>inline("...")</code> (<code>inline_string</code>), <code>inline_bytes("&lt;b64&gt;")</code> (<code>inline_bytes</code>), <code>env("...")</code> (<code>environment_variable</code>).</li>
+            <li>Bare string shorthand (<code>body = "ok\n"</code>) is accepted by the compiler <strong>exclusively</strong> on <code>direct_response.body</code>; all other DataSource attributes require an explicit constructor (<code>E3006</code>).</li>
+            <li>If a <code>DataSource</code> has <code>watched_directory</code>, unset specifier, or extra/raw/unknown fields, it falls back to block form: <code>chain { filename = "..."; watched_directory { path = "..." } }</code>.</li>
+            <li><code>WatchedDirectory</code> on <code>certificate</code> / <code>validation</code> flattens to string <code>watched_directory = "/dir"</code> only when <code>path</code> is the sole populated field with no residuals.</li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- RW 4: SDS -->
+      <div class="rewrite-card" id="rw-sds">
+        <div class="rewrite-head">
+          <h4>4. <code>SdsSecretConfig</code> → <code>sds(...)</code> Constructor &amp; Singleton Unwrapping</h4>
+          <span class="badge badge-t1">Tier 1</span>
+          <span class="badge badge-bi">Bidirectional</span>
+          <span class="rewrite-proto">envoy.extensions.transport_sockets.tls.v3.SdsSecretConfig</span>
+        </div>
+        <p>
+          Flattens <code>SdsSecretConfig{ name, sds_config }</code> into <code>sds("&lt;name&gt;")</code> or
+          <code>sds("&lt;name&gt;", typed core.ConfigSource { ... })</code>. Additionally, on <code>tls</code>, a
+          single-element <code>tls_certificate_sds_secret_configs</code> array unwraps from a list into a scalar
+          attribute <code>certificate_sds = sds(...)</code>.
+        </p>
+        <div class="compare">
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-proto">Envoy Proto / YAML</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-yaml">tls_certificate_sds_secret_configs:
+  - name: server_cert
+    sds_config:
+      ads: {}
+      resource_api_version: V3
+validation_context_sds_secret_config:
+  name: root_ca</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-ell">ELL (sds() Constructor)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-ell">certificate_sds = sds("server_cert", typed core.ConfigSource {
+  ads                  = {}
+  resource_api_version = V3
+})
+validation_sds = sds("root_ca")</code></pre>
+          </div>
+        </div>
+        <div class="callout callout-guard">
+          <div class="callout-title">Compiler Forms &amp; Fallback Conditions</div>
+          <p>
+            Compiler accepts <code>certificate_sds = sds(...)</code>, <code>certificates_sds = [sds(...), ...]</code>,
+            and block form <code>certificate_sds "&lt;name&gt;" { sds_config { ... } }</code> (similarly
+            <code>validation_sds</code> attribute or block). If an <code>SdsSecretConfig</code> carries unknown wire
+            bytes or unmodeled fields, it falls back to nested <code>common_tls_context { ... }</code> residuals.
+          </p>
+        </div>
+      </div>
+
+      <!-- RW 5: TLS 4-level flatten -->
+      <div class="rewrite-card" id="rw-tls">
+        <div class="rewrite-head">
+          <h4>5. TLS Transport Sockets — 4-Level Hierarchy Flattening</h4>
+          <span class="badge badge-t1">Tier 1</span>
+          <span class="badge badge-bi">Bidirectional</span>
+          <span class="rewrite-proto">TransportSocket → typed_config(Downstream|UpstreamTlsContext) → common_tls_context → tls_params</span>
+        </div>
+        <p>
+          One of ELL's largest structural rewrites: collapses <strong>four nested protobuf layers</strong> into a single
+          <code>tls { ... }</code> block whose outer context determines whether it compiles to
+          <code>DownstreamTlsContext</code> (inside <code>filter_chain</code>) or <code>UpstreamTlsContext</code>
+          (inside <code>cluster</code>), with canonical socket name <code>"envoy.transport_sockets.tls"</code>:
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Proto Nesting Path</th><th>Flat ELL Member in <code>tls { ... }</code></th><th>Scope</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>TransportSocket.name</code> (if non-canonical)</td><td><code>name = "..."</code> (compiler alias: <code>socket_name</code>)</td><td>Both</td></tr>
+              <tr><td><code>DownstreamTlsContext.require_client_certificate</code></td><td><code>require_client_certificate = true|false</code></td><td>Downstream only</td></tr>
+              <tr><td><code>UpstreamTlsContext.sni</code></td><td><code>sni = "..."</code></td><td>Upstream only</td></tr>
+              <tr><td><code>UpstreamTlsContext.allow_renegotiation</code></td><td><code>allow_renegotiation = true</code></td><td>Upstream only</td></tr>
+              <tr><td><code>common_tls_context.alpn_protocols</code></td><td><code>alpn_protocols = [...]</code></td><td>Both</td></tr>
+              <tr><td><code>common_tls_context.tls_certificates[i]</code></td><td><code>certificate { chain = ...; private_key = ... }</code> (renames <code>certificate_chain</code> → <code>chain</code>)</td><td>Both</td></tr>
+              <tr><td><code>common_tls_context.tls_certificate_sds_secret_configs</code></td><td><code>certificate_sds = sds(...)</code> / <code>certificates_sds = [...]</code></td><td>Both</td></tr>
+              <tr><td><code>common_tls_context.validation_context</code></td><td><code>validation { trusted_ca = ...; match_typed_subject_alt_name {} }</code></td><td>Both</td></tr>
+              <tr><td><code>common_tls_context.validation_context_sds_secret_config</code></td><td><code>validation_sds = sds(...)</code></td><td>Both</td></tr>
+              <tr><td><code>common_tls_context.combined_validation_context</code></td><td><code>combined_validation_context { default_validation_context {}; validation_context_sds_secret_config = sds(...) }</code></td><td>Both</td></tr>
+              <tr><td><code>common_tls_context.tls_params.tls_minimum_protocol_version</code></td><td><code>min_version = TLSv1_2</code></td><td>Both</td></tr>
+              <tr><td><code>common_tls_context.tls_params.tls_maximum_protocol_version</code></td><td><code>max_version = TLSv1_3</code></td><td>Both</td></tr>
+              <tr><td><code>common_tls_context.tls_params.cipher_suites</code></td><td><code>cipher_suites = [...]</code></td><td>Both</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="compare">
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-proto">Envoy Proto / YAML (4 Levels Deep)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-yaml">transport_socket:
+  name: envoy.transport_sockets.tls
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+    require_client_certificate: true
+    common_tls_context:
+      alpn_protocols: ["h2", "http/1.1"]
+      tls_params:
+        tls_minimum_protocol_version: TLSv1_2
+      tls_certificates:
+        - certificate_chain: { filename: /certs/api.crt }
+          private_key: { filename: /certs/api.key }
+      validation_context:
+        trusted_ca: { filename: /certs/ca.pem }</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-ell">ELL (Flattened Single tls Block)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-ell">tls {
+  certificate {
+    chain       = file("/certs/api.crt")
+    private_key = file("/certs/api.key")
+  }
+  validation {
+    trusted_ca = file("/certs/ca.pem")
+  }
+  alpn_protocols             = ["h2", "http/1.1"]
+  min_version                = TLSv1_2
+  require_client_certificate = true
+}</code></pre>
+          </div>
+        </div>
+        <div class="callout callout-guard">
+          <div class="callout-title">Guard / Fallback Conditions</div>
+          <ul>
+            <li>Unmodeled fields inside <code>common_tls_context</code> (e.g., <code>key_log</code>, <code>custom_handshaker</code>) or <code>tls_params</code> (e.g., <code>ecdh_curves</code>) merge losslessly into a sibling schema-native <code>common_tls_context { ... }</code> block inside <code>tls {}</code>.</li>
+            <li>An explicitly empty <code>common_tls_context: {}</code> emits <code>common_tls_context {}</code> to preserve presence.</li>
+            <li>If <code>TransportSocket</code>, <code>CommonTlsContext</code>, or <code>TlsParameters</code> carries wire-level unknown fields—or if a listener uses <code>UpstreamTlsContext</code> (or a cluster uses <code>DownstreamTlsContext</code>)—ELL falls back to <code>transport_socket "&lt;name&gt;" typed ... { ... }</code>.</li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- RW 6: Filters & Access Loggers -->
+      <div class="rewrite-card" id="rw-filters">
+        <div class="rewrite-head">
+          <h4>6. Listener Filters, Network Filters, HTTP Filters &amp; Access Loggers Unwrapping</h4>
+          <span class="badge badge-t1">Tier 1</span>
+          <span class="badge badge-bi">Bidirectional</span>
+          <span class="rewrite-proto">ListenerFilter · Filter(HCM/TcpProxy) · HttpFilter (11 Tier-1) · AccessLog (file/stdout/stderr)</span>
+        </div>
+        <p>
+          For all curated Tier-1 extensions, ELL strips the outer wrapper (<code>name</code> + <code>typed_config</code>
+          <code>Any</code>) and promotes the inner protobuf fields directly into a short-named block:
+        </p>
+        <ul>
+          <li><strong>Listener filters (3):</strong> <code>tls_inspector</code>, <code>http_inspector</code>, <code>proxy_protocol</code> → <code>listener_filter "tls_inspector" { &lt;inner fields&gt; }</code>.</li>
+          <li><strong>Network filters (2):</strong> <code>HttpConnectionManager</code> → <code>http_connection_manager { ... }</code>; <code>TcpProxy</code> → <code>tcp_proxy { ... }</code> (directly inside <code>filter_chain</code>).</li>
+          <li><strong>HTTP filters (11):</strong> <code>router</code>, <code>cors</code>, <code>rbac</code>, <code>ext_authz</code>, <code>jwt_authn</code>, <code>local_ratelimit</code>, <code>lua</code>, <code>compressor</code>, <code>fault</code>, <code>health_check</code>, <code>grpc_web</code> → <code>&lt;short_name&gt; { &lt;inner fields&gt; }</code> inside <code>http_filters { ... }</code>. Outer <code>is_optional</code> and <code>disabled</code> flags live directly inside the short-named block.</li>
+          <li><strong>Access loggers (3):</strong> <code>FileAccessLog</code>, <code>StdoutAccessLog</code>, <code>StderrAccessLog</code> → <code>access_log "file" { path = "..."; log_format { ... }; filter { ... } }</code> (and <code>"stdout"</code> / <code>"stderr"</code>).</li>
+        </ul>
+        <div class="compare">
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-proto">Envoy Proto / YAML</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-yaml">filters:
+  - name: envoy.filters.network.http_connection_manager
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+      stat_prefix: ingress_http
+      access_log:
+        - name: envoy.access_loggers.file
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+            path: /dev/stdout
+      http_filters:
+        - name: envoy.filters.http.router
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-ell">ELL (Unwrapped Short Blocks)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-ell">http_connection_manager {
+  stat_prefix = "ingress_http"
+
+  access_log "file" { path = "/dev/stdout" }
+
+  http_filters {
+    router {}
+  }
+}</code></pre>
+          </div>
+        </div>
+        <div class="callout callout-guard">
+          <div class="callout-title">Non-Canonical Names &amp; Fallback Conditions</div>
+          <ul>
+            <li>If the Envoy filter's <code>name</code> differs from its canonical v3 name (e.g. legacy <code>envoy.router</code> instead of <code>envoy.filters.http.router</code>), ELL preserves it via explicit <code>filter_name = "envoy.router"</code> and emits warning <code>W4001</code>.</li>
+            <li>Empty filter blocks (e.g., <code>router {}</code>, <code>listener_filter "tls_inspector" {}</code>) compile with an empty typed <code>Any</code> payload matching their canonical type URL; filters with <em>no</em> <code>typed_config</code> or with <code>config_discovery</code> (ECDS) never use Tier-1 empty sugar and instead emit the generic wrapper form.</li>
+            <li>Access loggers using legacy deprecated <code>format</code> / <code>json_format</code> fields (instead of <code>log_format</code>) or unknown wire fields fall back cleanly to Tier-2 <code>access_log "&lt;name&gt;" typed ... { ... }</code>.</li>
+            <li>An HTTP filter where <em>both</em> outer <code>HttpFilter</code> and inner config have unknown fields (or outer has unconsumed residuals) falls back to generic <code>filter "&lt;name&gt;" { typed ... { ... } }</code>.</li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- RW 7: Endpoints & Localities -->
+      <div class="rewrite-card" id="rw-endpoints">
+        <div class="rewrite-head">
+          <h4>7. Endpoints &amp; Localities — 3-Level Hierarchy Flattening</h4>
+          <span class="badge badge-t1">Tier 1</span>
+          <span class="badge badge-bi">Bidirectional</span>
+          <span class="rewrite-proto">Cluster.load_assignment → endpoints[i](LocalityLbEndpoints + core.Locality) → lb_endpoints[j](LbEndpoint + Endpoint + Address)</span>
+        </div>
+        <p>
+          Collapses Envoy's deeply nested EDS structure into readable <code>endpoints → locality → endpoint</code> blocks:
+        </p>
+        <ul>
+          <li><strong>Inline <code>Cluster.load_assignment</code>:</strong> Renamed to <code>endpoints { ... }</code>; omits redundant <code>cluster_name</code> when it equals the enclosing cluster's name.</li>
+          <li><strong><code>LocalityLbEndpoints</code> + <code>core.Locality</code>:</strong> Inner <code>locality.{region, zone, sub_zone}</code> fields flatten directly onto <code>locality { region, zone, sub_zone, priority, load_balancing_weight, endpoint ... }</code>.</li>
+          <li><strong><code>LbEndpoint</code> + <code>Endpoint</code> + <code>Address</code>:</strong> Inner <code>endpoint.address</code> flattens into the block label (<code>endpoint "10.0.1.10:8080" { ... }</code>) when address shorthand applies, or an <code>address { ... }</code> child block otherwise; inner <code>endpoint.hostname</code> flattens to <code>hostname = "..."</code>; <code>load_balancing_weight</code> shortens to <code>weight</code> (compiler accepts both).</li>
+        </ul>
+        <div class="compare">
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-proto">Envoy Proto / YAML</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-yaml">load_assignment:
+  cluster_name: backend_api
+  endpoints:
+    - locality:
+        region: us-west-2
+        zone: us-west-2a
+      priority: 1
+      lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 10.0.1.10
+                port_value: 8080
+            hostname: api-1.internal
+          load_balancing_weight: 2
+          health_status: HEALTHY</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-ell">ELL (Flattened 3 Levels)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-ell">endpoints {
+  locality {
+    region   = "us-west-2"
+    zone     = "us-west-2a"
+    priority = 1
+
+    endpoint "10.0.1.10:8080" {
+      hostname      = "api-1.internal"
+      weight        = 2
+      health_status = HEALTHY
+    }
+  }
+}</code></pre>
+          </div>
+        </div>
+        <div class="callout callout-guard">
+          <div class="callout-title">Guard / Fallback Conditions</div>
+          <p>
+            If <code>Endpoint</code> carries unmodeled fields (e.g., <code>health_check_config</code>,
+            <code>additional_addresses</code>), those fields attach as nested schema-native <code>endpoint { ... }</code>
+            residuals inside the <code>endpoint</code> block. If <code>LbEndpoint</code> uses
+            <code>endpoint_name</code> instead of <code>endpoint</code>, or <code>Endpoint</code> / <code>Locality</code>
+            carries unknown wire bytes, the inner message is preserved via passthrough without losing data.
+          </p>
+        </div>
+      </div>
+
+      <!-- RW 8: Routes, Match, Weighted Clusters, Upgrades -->
+      <div class="rewrite-card" id="rw-routes">
+        <div class="rewrite-head">
+          <h4>8. Routes, RouteMatch, Weighted Clusters &amp; Upgrade Configs</h4>
+          <span class="badge badge-t1">Tier 1</span>
+          <span class="badge badge-bi">Bidirectional</span>
+          <span class="rewrite-proto">Route · RouteMatch · RouteAction · WeightedCluster · RouteAction.UpgradeConfig</span>
+        </div>
+        <ul>
+          <li><strong><code>Route.route</code> → <code>forward { ... }</code>:</strong> Avoids awkward <code>route { route { ... } }</code> nesting.</li>
+          <li><strong><code>RouteMatch.path</code> → <code>exact = "..."</code></strong> (compiler accepts both <code>exact</code> and <code>path</code>).</li>
+          <li><strong><code>RouteMatch.safe_regex.regex</code> → <code>regex = "..."</code>:</strong> Flattens the <code>type.matcher.v3.RegexMatcher</code> wrapper when only <code>regex</code> is set (no <code>google_re2</code> engine config or unknown bytes; compiler accepts both <code>regex</code> and <code>safe_regex</code>).</li>
+          <li><strong><code>RouteMatch.headers</code> / <code>query_parameters</code>:</strong> Repeated <code>header { ... }</code> and <code>query_parameter { ... }</code> (compiler alias: <code>query_param</code>); compiler also allows promoting <code>name</code> into an optional block label (<code>header "x-env" { exact_match = "prod" }</code>).</li>
+          <li><strong><code>WeightedCluster.clusters[i]</code> (HTTP &amp; TCP):</strong> Drops the intermediate <code>clusters</code> list and promotes each cluster's <code>name</code> to a block label: <code>weighted_clusters { cluster "v1" { weight = 90 } cluster "v2" { weight = 10 } }</code>. Compiler additionally accepts direct shorthand map entries inside <code>weighted_clusters { "v1" = 90; "v2" = 10 }</code> and sibling <code>weighted_cluster "v1" { ... }</code> blocks.</li>
+          <li><strong><code>RouteAction.upgrade_configs[i]</code>:</strong> Promotes <code>upgrade_type</code> to the block label: <code>upgrade_config "websocket" { enabled = true }</code>.</li>
+        </ul>
+        <div class="compare">
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-proto">Envoy Proto / YAML</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-yaml">routes:
+  - name: api_canary
+    match:
+      safe_regex:
+        regex: "^/v[0-9]+/items$"
+    route:
+      weighted_clusters:
+        clusters:
+          - name: api_v1
+            weight: 90
+          - name: api_v2
+            weight: 10
+      upgrade_configs:
+        - upgrade_type: websocket
+          enabled: true</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-ell">ELL (Flattened Route Form)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-ell">route "api_canary" {
+  match { regex = "^/v[0-9]+/items$" }
+  forward {
+    weighted_clusters {
+      cluster "api_v1" { weight = 90 }
+      cluster "api_v2" { weight = 10 }
+    }
+    upgrade_config "websocket" { enabled = true }
+  }
+}</code></pre>
+          </div>
+        </div>
+        <div class="callout callout-guard">
+          <div class="callout-title">Guard / Fallback Conditions</div>
+          <ul>
+            <li>If <code>safe_regex</code> sets <code>google_re2</code> (e.g. <code>max_program_size</code>) or unknown bytes, it is not flattened to <code>regex</code>; it falls back to <code>raw { safe_regex = { ... } }</code>.</li>
+            <li>If <code>weighted_clusters</code> sets outer fields beyond <code>clusters</code> (e.g., <code>total_weight</code>, <code>runtime_key_prefix</code>, <code>header_name</code>), it falls back to <code>raw { weighted_clusters = { ... } }</code>.</li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- RW 9: Header Mutations -->
+      <div class="rewrite-card" id="rw-headers">
+        <div class="rewrite-head">
+          <h4>9. Header Mutations — Unified <code>request_headers</code> / <code>response_headers</code></h4>
+          <span class="badge badge-t1">Tier 1</span>
+          <span class="badge badge-bi">Bidirectional</span>
+          <span class="rewrite-proto">request_headers_to_add + request_headers_to_remove · HeaderValueOption.header.{key, value}</span>
+        </div>
+        <p>
+          Unifies Envoy's split <code>*_headers_to_add</code> (list of <code>HeaderValueOption</code> containing nested
+          <code>header: { key, value }</code>) and <code>*_headers_to_remove</code> (list of strings) into a single
+          <code>request_headers { ... }</code> or <code>response_headers { ... }</code> block (available on
+          <code>route_config</code>, <code>virtual_host</code>, <code>route</code>, and weighted <code>cluster</code>,
+          plus <code>headers_to_add</code> on <code>tcp_proxy.tunneling_config</code>):
+        </p>
+        <ul>
+          <li><strong>Shorthand <code>add { "k" = "v" }</code>:</strong> All entries have <code>APPEND_IF_EXISTS_OR_ADD</code> (the proto default).</li>
+          <li><strong>Shorthand <code>set { "k" = "v" }</code>:</strong> All entries have <code>OVERWRITE_IF_EXISTS_OR_ADD</code>.</li>
+          <li><strong>Full <code>header "&lt;key&gt;" { value = "..."; append_action = ...; append = ...; keep_empty_value = true }</code>:</strong> Flattens <code>header.key</code> into the label and <code>header.value</code> to <code>value</code> while preserving per-header flags and order.</li>
+        </ul>
+        <div class="compare">
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-proto">Envoy Proto / YAML</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-yaml">request_headers_to_add:
+  - header:
+      key: x-gateway
+      value: ell
+    append_action: OVERWRITE_IF_EXISTS_OR_ADD
+  - header:
+      key: x-env
+      value: prod
+    append_action: OVERWRITE_IF_EXISTS_OR_ADD
+request_headers_to_remove:
+  - x-internal-debug</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-ell">ELL (Unified Shorthand Form)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-ell">request_headers {
+  set {
+    "x-gateway" = "ell"
+    "x-env"     = "prod"
+  }
+  remove = ["x-internal-debug"]
+}</code></pre>
+          </div>
+        </div>
+        <div class="callout callout-guard">
+          <div class="callout-title">Fallback to <code>header "&lt;key&gt;" { ... }</code></div>
+          <p>
+            Shorthand <code>add {}</code> / <code>set {}</code> is emitted <em>only</em> when every entry has unique keys,
+            uses the same uniform action (<code>APPEND_IF_EXISTS_OR_ADD</code> or <code>OVERWRITE_IF_EXISTS_OR_ADD</code>),
+            has no deprecated <code>append</code> (which also emits <code>W4002</code>), has <code>keep_empty_value == false</code>,
+            and has no residuals/unknown bytes. Otherwise each entry emits an explicit <code>header "&lt;key&gt;" { ... }</code>
+            block preserving exact order and options.
+          </p>
+        </div>
+      </div>
+
+      <!-- RW 10: RetryPolicy & Metadata -->
+      <div class="rewrite-card" id="rw-retry">
+        <div class="rewrite-head">
+          <h4>10. <code>RetryPolicy.retry_on</code> CSV → List &amp; <code>Metadata.filter_metadata</code> Flattening</h4>
+          <span class="badge badge-t1">Tier 1</span>
+          <span class="badge badge-bi">Bidirectional</span>
+          <span class="rewrite-proto">envoy.config.route.v3.RetryPolicy.retry_on · envoy.config.core.v3.Metadata.filter_metadata</span>
+        </div>
+        <ul>
+          <li><strong><code>RetryPolicy.retry_on</code>:</strong> Envoy stores retry conditions as a comma-separated string (<code>"5xx,reset,connect-failure"</code>). ELL splits canonical CSV into a string list <code>retry_on = ["5xx", "reset", "connect-failure"]</code> and rejoins with <code>","</code> on compile.</li>
+          <li><strong><code>core.Metadata</code> on <code>route</code> and <code>endpoint</code>:</strong> Unwraps <code>metadata.filter_metadata</code> (<code>map&lt;string, Struct&gt;</code>) directly into <code>metadata = { "envoy.lb" = { canary = true } }</code> (compiler also accepts block form <code>metadata { ... }</code>).</li>
+        </ul>
+        <div class="compare">
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-proto">Envoy Proto / YAML</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-yaml">retry_policy:
+  retry_on: "5xx,reset,connect-failure"
+  num_retries: 3
+  per_try_timeout: 2s
+
+metadata:
+  filter_metadata:
+    envoy.lb:
+      canary: true</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-ell">ELL (List &amp; Flattened Metadata)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-ell">retry_policy {
+  retry_on        = ["5xx", "reset", "connect-failure"]
+  num_retries     = 3
+  per_try_timeout = 2s
+}
+
+metadata = {
+  "envoy.lb" = { canary = true }
+}</code></pre>
+          </div>
+        </div>
+        <div class="callout callout-guard">
+          <div class="callout-title">Guard / Fallback Conditions</div>
+          <ul>
+            <li><strong><code>retry_on</code>:</strong> Non-canonical strings containing whitespace around commas or empty segments (e.g., <code>"5xx, reset"</code> or <code>"5xx,"</code>) stay as a literal string so exact byte-for-byte string round-tripping holds.</li>
+            <li><strong><code>metadata</code>:</strong> Flattening applies <em>only</em> when <code>filter_metadata</code> is non-empty and neither <code>typed_filter_metadata</code> nor unknown wire bytes are set; otherwise <code>metadata</code> emits in <code>raw { ... }</code> (or schema-native extra field) preserving both maps losslessly.</li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- RW 11: Cluster Sub-structures -->
+      <div class="rewrite-card" id="rw-cluster">
+        <div class="rewrite-head">
+          <h4>11. Cluster <code>CircuitBreakers</code>, <code>ProtocolOptions</code> &amp; Sub-Block Shortening</h4>
+          <span class="badge badge-t1">Tier 1</span>
+          <span class="badge badge-bi">Bidirectional</span>
+          <span class="rewrite-proto">CircuitBreakers.thresholds · Cluster.typed_extension_protocol_options · Http2ProtocolOptions · HealthCheck</span>
+        </div>
+        <ul>
+          <li><strong><code>CircuitBreakers.thresholds[i]</code>:</strong> Drops the <code>thresholds</code> wrapper and turns the <code>priority</code> enum into block names: <code>DEFAULT</code> → <code>default { ... }</code>, <code>HIGH</code> → <code>high { ... }</code>, and any other/unknown priority → <code>threshold { priority = enum(N); ... }</code>.</li>
+          <li><strong><code>typed_extension_protocol_options</code>:</strong>
+            <ul>
+              <li>When the map contains <strong>solely</strong> the canonical key <code>"envoy.extensions.upstreams.http.v3.HttpProtocolOptions"</code> (matching its <code>Any</code> type), it unwraps directly to <code>upstream_protocol_options { ... }</code> (dropping both the map key and <code>Any</code> wrapper).</li>
+              <li>Otherwise, each sorted map entry emits as a folded <code>protocol_option &lt;KeyOrAlias&gt; typed &lt;Type&gt; { ... }</code> block (where dotted protobuf keys are eligible for <code>%type_alias</code> shortening!).</li>
+            </ul>
+          </li>
+          <li><strong>Sub-block &amp; field shortenings:</strong>
+            <ul>
+              <li><code>Cluster.http2_protocol_options</code> → <code>http2 { ... }</code> (on HCM it remains <code>http2_protocol_options { ... }</code>).</li>
+              <li><code>Cluster.eds_cluster_config</code> → <code>eds { service_name = "..."; eds_config { ... } }</code>.</li>
+              <li><code>Cluster</code> &amp; <code>Listener</code> <code>per_connection_buffer_limit_bytes</code> → <code>per_connection_buffer_limit</code> (compiler accepts both).</li>
+              <li><code>HealthCheck.{http,tcp,grpc,custom}_health_check</code> → <code>http {}</code>, <code>tcp {}</code>, <code>grpc {}</code>, <code>custom {}</code>.</li>
+            </ul>
+          </li>
+        </ul>
+        <div class="compare">
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-proto">Envoy Proto / YAML</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-yaml">circuit_breakers:
+  thresholds:
+    - priority: DEFAULT
+      max_connections: 1024
+    - priority: HIGH
+      max_retries: 10
+typed_extension_protocol_options:
+  envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+    "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+    explicit_http_config:
+      http2_protocol_options: {}</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-ell">ELL (Flattened Cluster Sub-Blocks)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-ell">circuit_breakers {
+  default { max_connections = 1024 }
+  high { max_retries = 10 }
+}
+
+upstream_protocol_options {
+  explicit_http_config.http2_protocol_options = {}
+}</code></pre>
+          </div>
+        </div>
+      </div>
+
+      <!-- RW 12: HCM Tracing & Secrets -->
+      <div class="rewrite-card" id="rw-tracing-secrets">
+        <div class="rewrite-head">
+          <h4>12. HCM Tracing <code>random_sampling</code> &amp; Secret Variants Flattening</h4>
+          <span class="badge badge-t1">Tier 1</span>
+          <span class="badge badge-bi">Bidirectional</span>
+          <span class="rewrite-proto">HttpConnectionManager.Tracing.random_sampling (type.v3.Percent) · Secret.{generic_secret, session_ticket_keys}</span>
+        </div>
+        <ul>
+          <li><strong><code>tracing.random_sampling</code>:</strong> Unwraps <code>envoy.type.v3.Percent{ value: 10.0 }</code> into scalar float <code>random_sampling = 10</code> (compiler also accepts object form <code>{ value = 10 }</code>; decompiler falls back when NaN/Inf or unknown wire bytes exist).</li>
+          <li><strong><code>Secret.generic_secret</code>:</strong> Drops the intermediate <code>GenericSecret{ secret: DataSource }</code> wrapper to <code>generic_secret = file(...)</code> / <code>inline(...)</code> (compiler also accepts block forms <code>generic_secret { secret = file(...) }</code> or direct DataSource fields).</li>
+          <li><strong><code>Secret.session_ticket_keys</code>:</strong> Unwraps <code>TlsSessionTicketKeys.keys[i]</code> into repeated <code>key = file(...)</code> inside <code>session_ticket_keys { ... }</code> (compiler also accepts list attribute <code>session_ticket_keys = [file(...), ...]</code>).</li>
+        </ul>
+        <div class="compare">
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-proto">Envoy Proto / YAML</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-yaml"># Inside HttpConnectionManager:
+tracing:
+  random_sampling:
+    value: 10.0
+
+# Standalone Secret:
+name: hmac_key
+generic_secret:
+  secret:
+    filename: /etc/envoy/hmac.key</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-head"><span class="compare-label-ell">ELL (Flattened Percent &amp; Secret)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code class="lang-ell"># Inside http_connection_manager:
+tracing {
+  random_sampling = 10
+}
+
+secret "hmac_key" {
+  generic_secret = file("/etc/envoy/hmac.key")
+}</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 6                                                             -->
+    <!-- ===================================================================== -->
+    <section id="sec-6">
+      <h2><span class="sec-num">6.</span>Tier-1 Block Reference &amp; Mapping Tables<a class="anchor" href="#sec-6">#</a></h2>
+
+      <h3 id="sec-6-1"><span class="sec-num">6.1</span>Complete Tier-1 Block Inventory<a class="anchor" href="#sec-6-1">#</a></h3>
+      <p>
+        Every Tier-1 block additionally accepts any non-colliding schema-native field of its backing Envoy v3 protobuf
+        message directly, plus <code>raw { ... }</code> and <code>unknown_fields { ... }</code>.
+      </p>
+      <div class="table-filter-bar">
+        <input type="search" data-filter-table="tbl-tier1" placeholder="Filter Tier-1 blocks, attrs, or proto types...">
+        <span class="table-count" data-count-for="tbl-tier1"></span>
+      </div>
+      <div class="table-wrap">
+        <table id="tbl-tier1">
+          <thead>
+            <tr>
+              <th>ELL Block &amp; Labels</th>
+              <th>Envoy v3 Protobuf</th>
+              <th>Sugared Attributes (with Compiler Aliases)</th>
+              <th>Sugared Child Blocks</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>bootstrap</code></td>
+              <td><code>config.bootstrap.v3.Bootstrap</code></td>
+              <td><em>(extra proto fields directly)</em></td>
+              <td><code>node</code>, <code>admin</code>, <code>dynamic_resources</code>, <code>layered_runtime</code>, <code>stats_sink "&lt;name&gt;"</code>, <code>bootstrap_extension "&lt;name&gt;"</code>, <code>overload_manager</code></td>
+            </tr>
+            <tr>
+              <td><code>node</code></td>
+              <td><code>config.core.v3.Node</code></td>
+              <td><code>id</code>, <code>cluster</code>, <code>metadata = { ... }</code></td>
+              <td><code>locality</code>, <code>metadata { ... }</code></td>
+            </tr>
+            <tr>
+              <td><code>admin</code></td>
+              <td><code>config.bootstrap.v3.Admin</code></td>
+              <td><code>address</code>, <code>access_log_path</code>, <code>profile_path</code></td>
+              <td><code>address</code>, <code>access_log "&lt;kind&gt;"</code></td>
+            </tr>
+            <tr>
+              <td><code>dynamic_resources</code></td>
+              <td><code>Bootstrap.DynamicResources</code></td>
+              <td><em>(extra proto fields)</em></td>
+              <td><code>lds_config</code>, <code>cds_config</code>, <code>ads_config</code></td>
+            </tr>
+            <tr>
+              <td><code>listener "&lt;name&gt;"</code></td>
+              <td><code>config.listener.v3.Listener</code></td>
+              <td><code>stat_prefix</code>, <code>address</code>, <code>additional_address</code> (repeatable), <code>listener_filters_timeout</code>, <code>continue_on_listener_filters_timeout</code>, <code>per_connection_buffer_limit</code> (<em>alias:</em> <code>per_connection_buffer_limit_bytes</code>), <code>enable_reuse_port</code>, <code>transparent</code>, <code>freebind</code></td>
+              <td><code>address</code>, <code>additional_address</code>, <code>internal_listener</code>, <code>listener_filter "&lt;name&gt;"</code>, <code>access_log "&lt;kind&gt;"</code>, <code>filter_chain ["&lt;name&gt;"]</code>, <code>default_filter_chain</code></td>
+            </tr>
+            <tr>
+              <td><code>listener_filter "&lt;short|name&gt;"</code></td>
+              <td><code>config.listener.v3.ListenerFilter</code></td>
+              <td><code>filter_name</code> (plus inner fields when label is <code>tls_inspector</code> / <code>http_inspector</code> / <code>proxy_protocol</code>)</td>
+              <td><code>typed</code>, <code>any</code>, <code>any_raw</code> (or folded header), <code>filter_disabled</code></td>
+            </tr>
+            <tr>
+              <td><code>filter_chain ["&lt;name&gt;"]</code><br><code>default_filter_chain ["&lt;name&gt;"]</code></td>
+              <td><code>config.listener.v3.FilterChain</code></td>
+              <td><code>name</code></td>
+              <td><code>match</code>, <code>tls</code>, <code>transport_socket "&lt;name&gt;"</code>, <code>http_connection_manager</code>, <code>tcp_proxy</code>, <code>network_filter "&lt;name&gt;"</code></td>
+            </tr>
+            <tr>
+              <td><code>match</code> (in <code>filter_chain</code>)</td>
+              <td><code>config.listener.v3.FilterChainMatch</code></td>
+              <td><code>destination_port</code>, <code>server_names</code>, <code>transport_protocol</code>, <code>application_protocols</code>, <code>source_ports</code>, <code>address_suffix</code>, <code>suffix_len</code></td>
+              <td><code>prefix_range</code>, <code>source_prefix_range</code> (<code>address_prefix</code>, <code>prefix_len</code>)</td>
+            </tr>
+            <tr>
+              <td><code>tls</code></td>
+              <td><code>DownstreamTlsContext</code> (listener)<br><code>UpstreamTlsContext</code> (cluster)<br>+ <code>CommonTlsContext</code> + <code>TlsParameters</code></td>
+              <td><code>name</code> (<em>alias:</em> <code>socket_name</code>), <code>alpn_protocols</code>, <code>min_version</code>, <code>max_version</code>, <code>cipher_suites</code>, <code>certificate_sds</code>, <code>certificates_sds</code>, <code>validation_sds</code>; downstream-only: <code>require_client_certificate</code>; upstream-only: <code>sni</code>, <code>allow_renegotiation</code></td>
+              <td><code>certificate</code>, <code>certificate_sds "&lt;name&gt;"</code>, <code>validation</code>, <code>validation_sds "&lt;name&gt;"</code>, <code>combined_validation_context</code></td>
+            </tr>
+            <tr>
+              <td><code>certificate</code><br><code>tls_certificate</code> (in <code>secret</code>)</td>
+              <td><code>tls.v3.TlsCertificate</code></td>
+              <td><code>chain</code> (<em>alias:</em> <code>certificate_chain</code>), <code>private_key</code>, <code>password</code>, <code>ocsp_staple</code>, <code>watched_directory</code></td>
+              <td>Block forms of <code>chain</code>/<code>private_key</code>/<code>password</code>/<code>ocsp_staple</code>/<code>watched_directory</code></td>
+            </tr>
+            <tr>
+              <td><code>validation</code><br><code>validation_context</code></td>
+              <td><code>tls.v3.CertificateValidationContext</code></td>
+              <td><code>trusted_ca</code>, <code>crl</code>, <code>only_verify_leaf_cert_crl</code>, <code>watched_directory</code></td>
+              <td><code>trusted_ca</code>, <code>crl</code>, <code>match_typed_subject_alt_name</code> (<em>alias:</em> <code>match_typed_subject_alt_names</code>), <code>watched_directory</code></td>
+            </tr>
+            <tr>
+              <td><code>http_connection_manager</code></td>
+              <td><code>http_connection_manager.v3.HttpConnectionManager</code></td>
+              <td><code>filter_name</code>, <code>stat_prefix</code>, <code>codec_type</code>, <code>use_remote_address</code>, <code>xff_num_trusted_hops</code>, <code>stream_idle_timeout</code>, <code>request_timeout</code>, <code>request_headers_timeout</code>, <code>drain_timeout</code>, <code>delayed_close_timeout</code>, <code>server_name</code>, <code>generate_request_id</code></td>
+              <td><code>route_config ["&lt;name&gt;"]</code>, <code>rds</code>, <code>access_log "&lt;kind&gt;"</code>, <code>http_filters</code>, <code>upgrade_config ["&lt;type&gt;"]</code>, <code>common_http_protocol_options</code>, <code>http2_protocol_options</code>, <code>tracing</code></td>
+            </tr>
+            <tr>
+              <td><code>http_filters</code></td>
+              <td><code>repeated HttpFilter</code></td>
+              <td><em>(blocks only)</em></td>
+              <td>11 Tier-1 short blocks (<code>router</code>, <code>cors</code>, <code>rbac</code>, <code>ext_authz</code>, <code>jwt_authn</code>, <code>local_ratelimit</code>, <code>lua</code>, <code>compressor</code>, <code>fault</code>, <code>health_check</code>, <code>grpc_web</code>) or generic <code>filter "&lt;name&gt;"</code> (folded or unfolded)</td>
+            </tr>
+            <tr>
+              <td><code>access_log "&lt;short|name&gt;"</code></td>
+              <td><code>config.accesslog.v3.AccessLog</code></td>
+              <td><code>filter_name</code> (<em>alias:</em> <code>name</code>), <code>path</code> (for <code>"file"</code>)</td>
+              <td><code>log_format</code>, <code>filter</code>, <code>typed</code> / <code>any</code> / <code>any_raw</code> (or folded header)</td>
+            </tr>
+            <tr>
+              <td><code>tcp_proxy</code></td>
+              <td><code>tcp_proxy.v3.TcpProxy</code></td>
+              <td><code>filter_name</code>, <code>stat_prefix</code>, <code>cluster</code>, <code>idle_timeout</code>, <code>max_connect_attempts</code></td>
+              <td><code>weighted_clusters</code>, <code>weighted_cluster "&lt;name&gt;"</code>, <code>access_log</code>, <code>tunneling_config</code></td>
+            </tr>
+            <tr>
+              <td><code>route_config "&lt;name&gt;"</code></td>
+              <td><code>config.route.v3.RouteConfiguration</code></td>
+              <td><code>internal_only_headers</code>, <code>validate_clusters</code></td>
+              <td><code>virtual_host "&lt;name&gt;"</code>, <code>request_headers</code>, <code>response_headers</code></td>
+            </tr>
+            <tr>
+              <td><code>virtual_host "&lt;name&gt;"</code></td>
+              <td><code>config.route.v3.VirtualHost</code></td>
+              <td><code>domains</code>, <code>typed_per_filter_config = { ... }</code></td>
+              <td><code>route ["&lt;name&gt;"]</code>, <code>request_headers</code>, <code>response_headers</code>, <code>retry_policy</code>, <code>typed_per_filter_config { ... }</code></td>
+            </tr>
+            <tr>
+              <td><code>route ["&lt;name&gt;"]</code></td>
+              <td><code>config.route.v3.Route</code></td>
+              <td><code>typed_per_filter_config</code>, <code>metadata = { ... }</code></td>
+              <td><code>match</code>, one of <code>forward</code> / <code>redirect</code> / <code>direct_response</code>, <code>request_headers</code>, <code>response_headers</code>, <code>typed_per_filter_config</code>, <code>metadata</code></td>
+            </tr>
+            <tr>
+              <td><code>match</code> (in <code>route</code>)</td>
+              <td><code>config.route.v3.RouteMatch</code></td>
+              <td>One of <code>prefix</code>, <code>exact</code> (<em>alias:</em> <code>path</code>), <code>regex</code> (<em>alias:</em> <code>safe_regex</code>), <code>path_separated_prefix</code>; plus <code>case_sensitive</code></td>
+              <td><code>connect_matcher</code>, <code>header ["&lt;name&gt;"]</code>, <code>query_parameter ["&lt;name&gt;"]</code> (<em>alias:</em> <code>query_param</code>), <code>grpc</code></td>
+            </tr>
+            <tr>
+              <td><code>forward</code></td>
+              <td><code>config.route.v3.RouteAction</code></td>
+              <td><code>cluster</code>, <code>cluster_header</code>, <code>prefix_rewrite</code>, <code>host_rewrite_literal</code> (<em>alias:</em> <code>host_rewrite</code>), <code>timeout</code>, <code>idle_timeout</code>, <code>priority</code></td>
+              <td><code>weighted_clusters</code>, <code>weighted_cluster "&lt;name&gt;"</code>, <code>retry_policy</code>, <code>upgrade_config "&lt;type&gt;"</code></td>
+            </tr>
+            <tr>
+              <td><code>redirect</code></td>
+              <td><code>config.route.v3.RedirectAction</code></td>
+              <td><code>host_redirect</code>, <code>path_redirect</code>, <code>prefix_rewrite</code>, <code>https_redirect</code>, <code>scheme_redirect</code>, <code>port_redirect</code>, <code>response_code</code>, <code>strip_query</code></td>
+              <td><em>(extra proto fields)</em></td>
+            </tr>
+            <tr>
+              <td><code>direct_response</code></td>
+              <td><code>config.route.v3.DirectResponseAction</code></td>
+              <td><code>status</code>, <code>body</code> (DataSource constructor or bare string)</td>
+              <td><code>body { ... }</code></td>
+            </tr>
+            <tr>
+              <td><code>retry_policy</code></td>
+              <td><code>config.route.v3.RetryPolicy</code></td>
+              <td><code>retry_on</code> (list or string), <code>num_retries</code>, <code>per_try_timeout</code>, <code>retriable_status_codes</code></td>
+              <td><em>(extra proto fields)</em></td>
+            </tr>
+            <tr>
+              <td><code>cluster "&lt;name&gt;"</code></td>
+              <td><code>config.cluster.v3.Cluster</code></td>
+              <td><code>type</code>, <code>connect_timeout</code>, <code>lb_policy</code>, <code>per_connection_buffer_limit</code> (<em>alias:</em> <code>per_connection_buffer_limit_bytes</code>), <code>dns_refresh_rate</code>, <code>respect_dns_ttl</code></td>
+              <td><code>cluster_type</code> (<em>alias:</em> <code>custom_cluster_type</code>), <code>circuit_breakers</code>, <code>outlier_detection</code>, <code>health_check</code>, <code>tls</code>, <code>transport_socket "&lt;name&gt;"</code>, <code>endpoints</code>, <code>eds</code>, <code>http2</code>, <code>upstream_protocol_options</code>, <code>protocol_option &lt;Key&gt;</code></td>
+            </tr>
+            <tr>
+              <td><code>circuit_breakers</code></td>
+              <td><code>Cluster.CircuitBreakers</code></td>
+              <td><em>(extra proto fields)</em></td>
+              <td><code>default</code>, <code>high</code>, <code>threshold ["&lt;prio&gt;"]</code> (attrs: <code>priority</code>, <code>max_connections</code>, <code>max_pending_requests</code>, <code>max_requests</code>, <code>max_retries</code>, <code>track_remaining</code>)</td>
+            </tr>
+            <tr>
+              <td><code>outlier_detection</code></td>
+              <td><code>Cluster.OutlierDetection</code></td>
+              <td><code>consecutive_5xx</code>, <code>interval</code>, <code>base_ejection_time</code>, <code>max_ejection_percent</code>, <code>enforcing_consecutive_5xx</code>, <code>success_rate_minimum_hosts</code>, <code>success_rate_request_volume</code></td>
+              <td><em>(extra proto fields)</em></td>
+            </tr>
+            <tr>
+              <td><code>health_check</code></td>
+              <td><code>config.core.v3.HealthCheck</code></td>
+              <td><code>interval</code>, <code>timeout</code>, <code>unhealthy_threshold</code>, <code>healthy_threshold</code>, <code>initial_jitter</code>, <code>interval_jitter</code>, <code>no_traffic_interval</code>, <code>reuse_connection</code></td>
+              <td>One of <code>http</code> (<code>host</code>, <code>path</code>, <code>service_name</code>, <code>codec_client_type</code>, <code>expected_statuses</code>/<code>expected_status</code>), <code>tcp</code> (<code>send</code>, <code>receive</code>), <code>grpc</code> (<code>service_name</code>, <code>authority</code>), <code>custom</code></td>
+            </tr>
+            <tr>
+              <td><code>http2</code> (cluster)<br><code>http2_protocol_options</code> (HCM)</td>
+              <td><code>core.v3.Http2ProtocolOptions</code></td>
+              <td><code>max_concurrent_streams</code>, <code>initial_stream_window_size</code>, <code>initial_connection_window_size</code>, <code>allow_connect</code></td>
+              <td><em>(extra proto fields)</em></td>
+            </tr>
+            <tr>
+              <td><code>endpoints ["&lt;cluster&gt;"]</code></td>
+              <td><code>endpoint.v3.ClusterLoadAssignment</code></td>
+              <td><code>cluster_name</code> (inline override)</td>
+              <td><code>locality</code>, <code>policy</code></td>
+            </tr>
+            <tr>
+              <td><code>locality</code> (in <code>endpoints</code>)</td>
+              <td><code>endpoint.v3.LocalityLbEndpoints</code> + <code>core.v3.Locality</code></td>
+              <td><code>region</code>, <code>zone</code>, <code>sub_zone</code>, <code>priority</code>, <code>load_balancing_weight</code> (<em>alias:</em> <code>weight</code>)</td>
+              <td><code>endpoint ["&lt;addr&gt;"]</code></td>
+            </tr>
+            <tr>
+              <td><code>endpoint ["&lt;addr&gt;"]</code></td>
+              <td><code>endpoint.v3.LbEndpoint</code> + <code>Endpoint</code></td>
+              <td><code>address</code>, <code>hostname</code>, <code>weight</code> (<em>alias:</em> <code>load_balancing_weight</code>), <code>health_status</code>, <code>metadata</code></td>
+              <td><code>address</code>, <code>metadata</code></td>
+            </tr>
+            <tr>
+              <td><code>secret "&lt;name&gt;"</code></td>
+              <td><code>tls.v3.Secret</code></td>
+              <td><code>generic_secret = &lt;DataSource&gt;</code>, <code>session_ticket_keys = [&lt;DataSource&gt;, ...]</code></td>
+              <td>One of <code>tls_certificate</code> (<em>alias:</em> <code>certificate</code>), <code>validation_context</code> (<em>alias:</em> <code>validation</code>), <code>session_ticket_keys</code>, <code>generic_secret</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3 id="sec-6-2"><span class="sec-num">6.2</span>Canonical Extension Short Names ↔ Envoy v3 Type URLs<a class="anchor" href="#sec-6-2">#</a></h3>
+      <div class="table-filter-bar">
+        <input type="search" data-filter-table="tbl-ext" placeholder="Filter short name, Envoy name, or proto type...">
+        <span class="table-count" data-count-for="tbl-ext"></span>
+      </div>
+      <div class="table-wrap">
+        <table id="tbl-ext">
+          <thead>
+            <tr><th>Category</th><th>ELL Short Name</th><th>Canonical Envoy v3 Name</th><th>Protobuf Full Name (<code>type.googleapis.com/...</code>)</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Listener Filter</td><td><code>tls_inspector</code></td><td><code>envoy.filters.listener.tls_inspector</code></td><td><code>envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector</code></td></tr>
+            <tr><td>Listener Filter</td><td><code>http_inspector</code></td><td><code>envoy.filters.listener.http_inspector</code></td><td><code>envoy.extensions.filters.listener.http_inspector.v3.HttpInspector</code></td></tr>
+            <tr><td>Listener Filter</td><td><code>proxy_protocol</code></td><td><code>envoy.filters.listener.proxy_protocol</code></td><td><code>envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol</code></td></tr>
+            <tr><td>Network Filter</td><td><code>http_connection_manager</code></td><td><code>envoy.filters.network.http_connection_manager</code></td><td><code>envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager</code></td></tr>
+            <tr><td>Network Filter</td><td><code>tcp_proxy</code></td><td><code>envoy.filters.network.tcp_proxy</code></td><td><code>envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy</code></td></tr>
+            <tr><td>HTTP Filter</td><td><code>router</code></td><td><code>envoy.filters.http.router</code></td><td><code>envoy.extensions.filters.http.router.v3.Router</code></td></tr>
+            <tr><td>HTTP Filter</td><td><code>cors</code></td><td><code>envoy.filters.http.cors</code></td><td><code>envoy.extensions.filters.http.cors.v3.Cors</code></td></tr>
+            <tr><td>HTTP Filter</td><td><code>rbac</code></td><td><code>envoy.filters.http.rbac</code></td><td><code>envoy.extensions.filters.http.rbac.v3.RBAC</code></td></tr>
+            <tr><td>HTTP Filter</td><td><code>ext_authz</code></td><td><code>envoy.filters.http.ext_authz</code></td><td><code>envoy.extensions.filters.http.ext_authz.v3.ExtAuthz</code></td></tr>
+            <tr><td>HTTP Filter</td><td><code>jwt_authn</code></td><td><code>envoy.filters.http.jwt_authn</code></td><td><code>envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication</code></td></tr>
+            <tr><td>HTTP Filter</td><td><code>local_ratelimit</code></td><td><code>envoy.filters.http.local_ratelimit</code></td><td><code>envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit</code></td></tr>
+            <tr><td>HTTP Filter</td><td><code>lua</code></td><td><code>envoy.filters.http.lua</code></td><td><code>envoy.extensions.filters.http.lua.v3.Lua</code></td></tr>
+            <tr><td>HTTP Filter</td><td><code>compressor</code></td><td><code>envoy.filters.http.compressor</code></td><td><code>envoy.extensions.filters.http.compressor.v3.Compressor</code></td></tr>
+            <tr><td>HTTP Filter</td><td><code>fault</code></td><td><code>envoy.filters.http.fault</code></td><td><code>envoy.extensions.filters.http.fault.v3.HTTPFault</code></td></tr>
+            <tr><td>HTTP Filter</td><td><code>health_check</code></td><td><code>envoy.filters.http.health_check</code></td><td><code>envoy.extensions.filters.http.health_check.v3.HealthCheck</code></td></tr>
+            <tr><td>HTTP Filter</td><td><code>grpc_web</code></td><td><code>envoy.filters.http.grpc_web</code></td><td><code>envoy.extensions.filters.http.grpc_web.v3.GrpcWeb</code></td></tr>
+            <tr><td>Access Logger</td><td><code>file</code></td><td><code>envoy.access_loggers.file</code></td><td><code>envoy.extensions.access_loggers.file.v3.FileAccessLog</code></td></tr>
+            <tr><td>Access Logger</td><td><code>stdout</code></td><td><code>envoy.access_loggers.stdout</code></td><td><code>envoy.extensions.access_loggers.stream.v3.StdoutAccessLog</code></td></tr>
+            <tr><td>Access Logger</td><td><code>stderr</code></td><td><code>envoy.access_loggers.stderr</code></td><td><code>envoy.extensions.access_loggers.stream.v3.StderrAccessLog</code></td></tr>
+            <tr><td>Transport Socket</td><td><code>tls</code> (downstream)</td><td><code>envoy.transport_sockets.tls</code></td><td><code>envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext</code></td></tr>
+            <tr><td>Transport Socket</td><td><code>tls</code> (upstream)</td><td><code>envoy.transport_sockets.tls</code></td><td><code>envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext</code></td></tr>
+            <tr><td>Transport Socket (Tier 2)</td><td><code>raw_buffer</code></td><td><code>envoy.transport_sockets.raw_buffer</code></td><td><code>envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3 id="sec-6-3"><span class="sec-num">6.3</span>Reserved Tier-1 Keywords &amp; ExtraField-vs-Raw Routing<a class="anchor" href="#sec-6-3">#</a></h3>
+      <p>
+        When lifting residual fields on a Tier-1 protobuf message, any field name matching a reserved keyword for that
+        message (plus <code>raw</code> and <code>unknown_fields</code> everywhere) routes to <code>raw { ... }</code>
+        instead of a direct schema-native sibling field.
+      </p>
+      <details>
+        <summary>Inspect Reserved Keyword Collision Triggers (Examples)</summary>
+        <div class="details-body">
+          <ul>
+            <li><code>RouteMatch</code>: <code>safe_regex</code> (when <code>google_re2</code> prevents string sugar), <code>path</code>, <code>prefix</code>, <code>header</code>, <code>query_parameter</code>, <code>grpc</code>, <code>connect_matcher</code>.</li>
+            <li><code>RouteAction</code> / <code>TcpProxy</code>: <code>weighted_clusters</code> (when outer fields like <code>total_weight</code> prevent shorthand).</li>
+            <li><code>Route</code> / <code>LbEndpoint</code>: <code>metadata</code> (when <code>typed_filter_metadata</code> prevents simple <code>filter_metadata</code> unwrapping).</li>
+            <li><code>FilterChain</code>: <code>transport_socket</code>, <code>tls</code>, <code>match</code>, <code>http_connection_manager</code>, <code>tcp_proxy</code>, <code>network_filter</code>.</li>
+            <li><code>Cluster</code>: <code>type</code>, <code>cluster_type</code>, <code>endpoints</code>, <code>eds</code>, <code>http2</code>, <code>tls</code>, <code>transport_socket</code>, <code>upstream_protocol_options</code>, <code>protocol_option</code>, <code>circuit_breakers</code>, <code>outlier_detection</code>, <code>health_check</code>.</li>
+            <li><code>Address</code>: <code>ip</code>, <code>port</code>, <code>named_port</code>, <code>protocol</code>, <code>ipv4_compat</code>, <code>resolver_name</code>, <code>pipe</code>, <code>envoy_internal</code>.</li>
+            <li><code>DownstreamTlsContext</code> / <code>UpstreamTlsContext</code>: <code>socket_name</code>, <code>sni</code>, <code>alpn_protocols</code>, <code>min_version</code>, <code>max_version</code>, <code>cipher_suites</code>, <code>require_client_certificate</code>, <code>allow_renegotiation</code>, <code>certificate_sds</code>, <code>validation_sds</code>, <code>certificate</code>, <code>validation</code>, <code>combined_validation_context</code>. (Note: <code>common_tls_context</code> is intentionally <em>not</em> reserved so nested residuals emit as schema-native <code>common_tls_context { ... }</code>!)</li>
+          </ul>
+        </div>
+      </details>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 7                                                             -->
+    <!-- ===================================================================== -->
+    <section id="sec-7">
+      <h2><span class="sec-num">7.</span>Escape Hatches &amp; Lossless Guarantees<a class="anchor" href="#sec-7">#</a></h2>
+
+      <h3 id="sec-7-1"><span class="sec-num">7.1</span><code>typed</code>, <code>any</code> &amp; <code>any_raw</code><a class="anchor" href="#sec-7-1">#</a></h3>
+      <ul>
+        <li><strong><code>typed &lt;TypeLabel&gt; { ... }</code> <span class="badge badge-t2">Tier 2</span>:</strong> Schema-validated against <code>SchemaRegistry</code>. Enforces field names (with typo suggestions), scalar/enum types, oneof mutual exclusivity (<code>E3016</code>), and deprecated field warnings (<code>W3003</code>). Fails with <code>E3010</code> if the type is unregistered.</li>
+        <li><strong><code>any &lt;TypeURL&gt; { ... }</code> <span class="badge badge-t3">Tier 3 · JSON</span>:</strong> Preserves an unregistered <code>google.protobuf.Any</code> as a canonical JSON overlay (<code>W4003</code> on decompile). If the type <em>is</em> actually registered in <code>SchemaRegistry</code> at compile time, ELL emits <code>I3002</code> and compiles it via Tier-2 schema reflection automatically.</li>
+        <li><strong><code>any_raw &lt;TypeURL&gt; { value_base64 = "..." }</code> <span class="badge badge-t3">Tier 3 · Wire</span>:</strong> Preserves exact protobuf wire bytes of an unregistered <code>Any</code> payload (<code>W4004</code> on decompile). Note that <code>any_raw</code> cannot be re-encoded into JSON/YAML formats without a descriptor (<code>E3012</code> / <code>E2015</code>).</li>
+      </ul>
+
+      <h3 id="sec-7-2"><span class="sec-num">7.2</span><code>raw { ... }</code> Overlay &amp; Recursive Merge Rules<a class="anchor" href="#sec-7-2">#</a></h3>
+      <p>
+        Available inside any Tier-1 or Tier-2 block to populate proto fields via reflection overlay. The compiler tracks
+        every field populated by Tier-1 sugar in a <code>populatedTree</code> and applies strict merge rules:
+      </p>
+      <ul>
+        <li><strong>Non-overlapping singular submessages merge recursively:</strong> Setting <code>tls { min_version = TLSv1_2; raw { common_tls_context = { tls_params = { ecdh_curves = ["X25519"] } } } }</code> merges cleanly into the same <code>TlsParameters</code> message.</li>
+        <li><strong>Map fields merge non-overlapping keys;</strong> colliding keys emit <code>E3008</code>.</li>
+        <li><strong>Scalar, enum, atomic WKT, oneof, or repeated list collisions</strong> against an already-populated field emit <code>E3008</code> (never silent overwrite).</li>
+        <li><strong>Unknown raw field names</strong> fail with <code>E3009</code> unless <code>AllowUnknownRawFields</code> is set (which omits with <code>W3004</code>).</li>
+      </ul>
+
+      <h3 id="sec-7-3"><span class="sec-num">7.3</span><code>unknown_fields { ... }</code><a class="anchor" href="#sec-7-3">#</a></h3>
+      <p>
+        Preserves wire-level unknown protobuf fields losslessly via <code>protoreflect.Message.SetUnknown</code>:
+      </p>
+      <div class="code-card">
+        <div class="code-head"><span>unknown_fields Block Structure</span><button class="copy-btn" type="button">Copy</button></div>
+        <pre><code class="lang-ell">unknown_fields {
+  field {
+    number      = 9999
+    wire_type   = 2                 # 0=Varint, 1=Fixed64, 2=Bytes, 3=StartGroup, 5=Fixed32
+    data_base64 = "BWhlbGxv"        # Exact post-tag bytes (includes length prefix for type 2)
+  }
+}</code></pre>
+      </div>
+      <p>
+        Validated strictly on compile: field numbers must be in <code>[1, 536870911]</code> excluding reserved
+        <code>[19000, 19999]</code>, wire type in <code>{0, 1, 2, 3, 5}</code>, and <code>data_base64</code> must be
+        consumed completely by <code>protowire.ConsumeFieldValue</code> (<code>E3011</code>).
+      </p>
+
+      <h3 id="sec-7-4"><span class="sec-num">7.4</span>Decompiler Flags Controlling Transformations<a class="anchor" href="#sec-7-4">#</a></h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>CLI Flag (<code>ell decompile</code>)</th><th>Default</th><th>Effect on Output Transformations</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>--no-sugar</code></td><td><code>false</code></td><td>Bypasses all Tier-1 structural rewrites; emits pure Tier-2 <code>typed</code> blocks (emits <code>I4005</code>). Dotted-key folding, WKT unwrapping, and byte-size formatting still apply.</td></tr>
+            <tr><td><code>--no-aliases</code></td><td><code>false</code></td><td>Disables automatic <code>%type_alias</code> generation; emits full type labels inline.</td></tr>
+            <tr><td><code>--no-let</code></td><td><code>false</code></td><td>Disables automatic <code>%let $var</code> deduplication post-pass.</td></tr>
+            <tr><td><code>--no-string-split</code></td><td><code>false</code></td><td>Disables splitting strings &gt; 100 chars into parenthesized concatenations.</td></tr>
+            <tr><td><code>--no-comments</code></td><td><code>false</code></td><td>Disables extracting and re-attaching comments from input YAML.</td></tr>
+            <tr><td><code>--include-static</code> / <code>--include-dynamic</code></td><td><code>true</code> / <code>true</code></td><td>Selects static and/or active dynamic resources when decompiling Admin <code>/config_dump</code>.</td></tr>
+            <tr><td><code>--descriptor-set &lt;pb&gt;</code></td><td><em>none</em></td><td>Loads additional protobuf <code>FileDescriptorSet</code>s to promote custom Tier-3 extensions into Tier-2 schema-validated types.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 8                                                             -->
+    <!-- ===================================================================== -->
+    <section id="sec-8">
+      <h2><span class="sec-num">8.</span>Appendix: Diagnostic Codes<a class="anchor" href="#sec-8">#</a></h2>
+      <p>
+        ELL partitions diagnostics into four strict numeric namespaces: <strong>1xxx</strong> (Syntax/Lexer/Parser),
+        <strong>2xxx</strong> (Schema/Wire/ConfigDump), <strong>3xxx</strong> (Forward Compiler), and
+        <strong>4xxx</strong> (Reverse Decompiler). Prefixes denote severity: <code>E</code> (Error),
+        <code>W</code> (Warning — promoted to error under <code>--strict</code>), <code>I</code> (Info).
+      </p>
+      <div class="table-filter-bar">
+        <input type="search" data-filter-table="tbl-diags" placeholder="Filter diagnostic codes (e.g. E3008, W4001, oneof, alias)...">
+        <span class="table-count" data-count-for="tbl-diags"></span>
+      </div>
+      <div class="table-wrap">
+        <table id="tbl-diags">
+          <thead>
+            <tr><th>Code</th><th>Component</th><th>Meaning</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>E1001</code>–<code>E1009</code></td><td>Lexer</td><td>Invalid UTF-8 (<code>E1001</code>), unterminated/invalid string (<code>E1002</code>) or raw string dedent (<code>E1003</code>), malformed number/float overflow (<code>E1004</code>), invalid duration (<code>E1005</code>), unknown unit suffix (<code>E1006</code>), invalid byte size (<code>E1007</code>), unexpected char (<code>E1008</code>), illegal ASCII control char (<code>E1009</code>).</td></tr>
+            <tr><td><code>E1010</code>–<code>E1020</code></td><td>Parser</td><td>Invalid statement/dotted key (<code>E1010</code>), missing <code>=</code> (<code>E1011</code>), unexpected token after ident (<code>E1012</code>), missing <code>{</code> (<code>E1013</code>), unclosed block (<code>E1014</code>), missing/invalid expr (<code>E1015</code>), list syntax (<code>E1016</code>), object/concat syntax (<code>E1017</code>), call syntax (<code>E1018</code>), extra closing delimiter (<code>E1019</code>), nesting depth &gt; 128 (<code>E1020</code>).</td></tr>
+            <tr><td><code>W1001</code>, <code>W1002</code>, <code>I1001</code></td><td>Syntax</td><td>UTF-8 BOM stripped (<code>W1001</code>), non-ASCII <code>µs</code>/<code>μs</code> duration unit (<code>W1002</code>), max diagnostic cap 100 reached (<code>I1001</code>).</td></tr>
+            <tr><td><code>E2001</code>–<code>E2005</code></td><td>Schema Registry</td><td>Nil registry (<code>E2001</code>), conflicting FileDescriptorSet (<code>E2002</code>), missing transitive import (<code>E2003</code>), cyclic import (<code>E2004</code>), invalid root <code>@type</code> (<code>E2005</code>).</td></tr>
+            <tr><td><code>E2010</code>–<code>E2017</code>, <code>E2021</code></td><td>Wire / ConfigDump</td><td>Invalid YAML/alias cycle (<code>E2010</code>), invalid YAML merge/duplicate key (<code>E2011</code>), unknown wire format (<code>E2012</code>), empty payload (<code>E2013</code>), unknown snapshot collection (<code>E2014</code>), raw Any JSON-encode failure (<code>E2015</code>), Any overlay swap failed (<code>E2016</code>), malformed ConfigDump (<code>E2017</code>), invalid byte-size literal (<code>E2021</code>).</td></tr>
+            <tr><td><code>W2001</code>–<code>W2004</code>, <code>I2002</code></td><td>Schema / Wire</td><td>Non-canonical camelCase field (<code>W2001</code>), unquoted YAML timestamp (<code>W2002</code>), unregistered <code>@type</code> overlay preserved (<code>W2003</code>), duplicate static resource in ConfigDump (<code>W2004</code>), warming/draining dynamic resource skipped (<code>I2002</code>).</td></tr>
+            <tr><td><code>E3001</code>–<code>E3004</code></td><td>Compiler Sema</td><td>Duplicate <code>bootstrap</code> (<code>E3001</code>), duplicate named resource (<code>E3002</code>), unsupported <code>envoy_api</code> (<code>E3003</code>), resource incompatible with output format (<code>E3004</code>).</td></tr>
+            <tr><td><code>E3005</code>–<code>E3007</code></td><td>Compiler Types</td><td>Unknown construct/attribute/field or duplicate leaf key (<code>E3005</code>), type mismatch (<code>E3006</code>), numeric/port/duration/byte-size range overflow (<code>E3007</code>).</td></tr>
+            <tr><td><code>E3008</code>–<code>E3012</code></td><td>Compiler Passthrough</td><td><code>raw {}</code> field/oneof/map-key collision (<code>E3008</code>), unknown field in <code>raw {}</code> (<code>E3009</code>), unregistered type in <code>typed</code>/disallowed <code>any</code> (<code>E3010</code>), invalid base64 or wire bytes in <code>any_raw</code>/<code>unknown_fields</code> (<code>E3011</code>), <code>any_raw</code> wire-encode error (<code>E3012</code>).</td></tr>
+            <tr><td><code>E3013</code>–<code>E3019</code></td><td>Compiler Validation</td><td>Unsupported output format (<code>E3013</code>), PGV validation failed (<code>E3014</code>), encode failed (<code>E3015</code>), oneof conflict (<code>E3016</code>), missing required field (<code>E3017</code>), invalid <code>%type_alias</code> (<code>E3018</code>), invalid/cyclic/undefined/over-limit <code>%let</code> (<code>E3019</code>).</td></tr>
+            <tr><td><code>W3001</code>–<code>W3007</code></td><td>Compiler Warnings</td><td>Unresolved cross-resource ref (<code>W3001</code>), duplicate or ordering hazard (<code>W3002</code>), deprecated Envoy v3 field (<code>W3003</code>), unknown raw field omitted (<code>W3004</code>), bootstrap ignored in non-bootstrap format (<code>W3005</code>), unused <code>%type_alias</code> (<code>W3006</code>), unused <code>%let</code> (<code>W3007</code>).</td></tr>
+            <tr><td><code>I3001</code>–<code>I3003</code></td><td>Compiler Info</td><td>Dynamic PGV skipped (<code>I3001</code>), <code>any</code> type is registered and compiled as Tier-2 (<code>I3002</code>), dynamic CDS suppresses missing static cluster warning (<code>I3003</code>).</td></tr>
+            <tr><td><code>E4001</code>–<code>E4010</code>, <code>E4099</code></td><td>Decompiler Errors</td><td>Registry init failed (<code>E4001</code>), context canceled (<code>E4002</code>), unsupported wire format (<code>E4003</code>), ambiguous auto format (<code>E4004</code>), wire decode failed (<code>E4005</code>), malformed ConfigDump (<code>E4006</code>), nil envelope (<code>E4007</code>), corrupt registered <code>Any</code> (<code>E4008</code>), corrupt unknown wire bytes (<code>E4009</code>), empty input (<code>E4010</code>), unconsumed unregistered <code>Any</code> overlay invariant violation (<code>E4099</code>).</td></tr>
+            <tr><td><code>W4001</code>–<code>W4009</code></td><td>Decompiler Warnings</td><td>Non-canonical filter/socket name preserved via <code>filter_name</code>/<code>name</code> (<code>W4001</code>), deprecated field preserved (<code>W4002</code>), unregistered JSON <code>Any</code> → <code>any {}</code> (<code>W4003</code>), unregistered raw <code>Any</code> → <code>any_raw {}</code> (<code>W4004</code>), redacted secret in ConfigDump (<code>W4005</code>), unknown wire fields captured (<code>W4006</code>), missing EDS section (<code>W4007</code>), unmapped ConfigDump section (<code>W4008</code>), unmatched YAML comments placed at EOF (<code>W4009</code>).</td></tr>
+            <tr><td><code>I4003</code>–<code>I4005</code></td><td>Decompiler Info</td><td>ConfigDump metadata projected away (<code>I4003</code>), non-Tier-1 top-level resource emitted as <code>typed</code> (<code>I4004</code>), <code>--no-sugar</code> active (<code>I4005</code>).</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+(function() {
+  /* Theme persistence */
+  const html = document.documentElement;
+  const selTheme = document.getElementById("sel-theme");
+  const saved = (() => { try { return localStorage.getItem("ell-doc-theme"); } catch { return null; } })();
+  const initial = saved || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  html.setAttribute("data-theme", initial);
+  selTheme.value = initial;
+  selTheme.addEventListener("change", () => {
+    html.setAttribute("data-theme", selTheme.value);
+    try { localStorage.setItem("ell-doc-theme", selTheme.value); } catch {}
+  });
+
+  /* Mobile sidebar toggle */
+  const sidebar = document.getElementById("sidebar");
+  const btnSidebar = document.getElementById("btn-sidebar");
+  btnSidebar.addEventListener("click", () => sidebar.classList.toggle("open"));
+  sidebar.addEventListener("click", (e) => {
+    if (e.target.tagName === "A" && window.innerWidth <= 960) sidebar.classList.remove("open");
+  });
+
+  /* Lightweight syntax highlighter using `ell view` token classes */
+  const ELL_BLOCKS = new Set([
+    "bootstrap","node","admin","dynamic_resources","layered_runtime","stats_sink","bootstrap_extension",
+    "overload_manager","listener","listener_filter","filter_chain","default_filter_chain","match","tls",
+    "transport_socket","http_connection_manager","tcp_proxy","network_filter","route_config","virtual_host",
+    "route","forward","redirect","direct_response","request_headers","response_headers","headers_to_add",
+    "add","set","header","retry_policy","http_filters","filter","access_log","log_format","cluster",
+    "circuit_breakers","default","high","threshold","outlier_detection","health_check","http","tcp","grpc",
+    "custom","endpoints","locality","endpoint","eds","http2","http2_protocol_options","upstream_protocol_options",
+    "protocol_option","secret","tls_certificate","validation_context","validation","certificate",
+    "combined_validation_context","session_ticket_keys","generic_secret","address","additional_address",
+    "pipe","envoy_internal","weighted_clusters","weighted_cluster","upgrade_config","tracing","provider",
+    "rds","raw","unknown_fields","field","router","cors","rbac","ext_authz","jwt_authn","local_ratelimit",
+    "lua","compressor","fault","grpc_web","upstream_bind_config","common_tls_context"
+  ]);
+  const ELL_KEYWORDS = new Set(["typed","any","any_raw"]);
+  const ELL_FNS = new Set(["file","inline","inline_bytes","env","sds","enum"]);
+
+  function esc(s) {
+    return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  }
+
+  function highlightELL(src) {
+    const re = /(#[^\n]*)|("""[\s\S]*?""")|("(?:\\.|[^"\\])*")|(%[A-Za-z_][A-Za-z0-9_]*)|(\$[A-Za-z_][A-Za-z0-9_]*)|(\b\d+(?:GiB|MiB|KiB|TiB|GB|MB|KB|TB|B)\b)|(\b-?\d+(?:\.\d+)?(?:h|m|s|ms|us|ns)(?:\d+(?:m|s|ms|us|ns))*\b)|(\b-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)|(\b(?:true|false|null)\b)|([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)|(\b[A-Za-z_][A-Za-z0-9_]*\b)|([{}[\]()=,])/g;
+    let out = "", last = 0, m;
+    while ((m = re.exec(src)) !== null) {
+      if (m.index > last) out += esc(src.slice(last, m.index));
+      const full = m[0];
+      const after = src.slice(m.index + full.length);
+      if (m[1]) out += `<span class="tok-comment">${esc(full)}</span>`;
+      else if (m[2] || m[3]) {
+        const isKey = /^\s*=/.test(after);
+        out += `<span class="${isKey ? "tok-key" : "tok-string"}">${esc(full)}</span>`;
+      }
+      else if (m[4]) out += `<span class="tok-directive">${esc(full)}</span>`;
+      else if (m[5]) out += `<span class="tok-var">${esc(full)}</span>`;
+      else if (m[6] || m[7]) out += `<span class="tok-unit">${esc(full)}</span>`;
+      else if (m[8]) out += `<span class="tok-number">${esc(full)}</span>`;
+      else if (m[9]) out += `<span class="tok-bool">${esc(full)}</span>`;
+      else if (m[10]) {
+        const isKey = /^\s*=/.test(after);
+        if (isKey) out += `<span class="tok-key">${esc(full)}</span>`;
+        else {
+          const dot = full.indexOf(".");
+          out += `<span class="tok-type-alias">${esc(full.slice(0, dot))}</span><span class="tok-punct">.</span><span class="tok-type">${esc(full.slice(dot+1))}</span>`;
+        }
+      }
+      else if (m[11]) {
+        if (ELL_FNS.has(full) && /^\s*\(/.test(after)) out += `<span class="tok-fn">${esc(full)}</span>`;
+        else if (ELL_KEYWORDS.has(full)) out += `<span class="tok-keyword">${esc(full)}</span>`;
+        else if (/^\s*=/.test(after)) out += `<span class="tok-key">${esc(full)}</span>`;
+        else if (ELL_BLOCKS.has(full) && /^\s*(?:"|[A-Za-z_][A-Za-z0-9_]*\.|\{|\$)/.test(after)) out += `<span class="tok-block">${esc(full)}</span>`;
+        else if (/^[A-Z][A-Z0-9_]*$/.test(full) || /^TLSv/.test(full)) out += `<span class="tok-enum">${esc(full)}</span>`;
+        else out += esc(full);
+      }
+      else if (m[12]) out += `<span class="tok-punct">${esc(full)}</span>`;
+      last = re.lastIndex;
+    }
+    if (last < src.length) out += esc(src.slice(last));
+    return out;
+  }
+
+  function highlightYAML(src) {
+    const valRe = /("(?:\\.|[^"\\])*")|(\b(?:true|false|null)\b)|(\b\d+(?:\.\d+)?s\b)|(\b-?\d+(?:\.\d+)?\b)|(\b[A-Z][A-Z0-9_]{1,}\b)/g;
+    return src.split("\n").map((line) => {
+      if (/^\s*#/.test(line)) return `<span class="tok-comment">${esc(line)}</span>`;
+      const kv = line.match(/^(\s*(?:-\s+)?)("[^"]+"|[A-Za-z0-9_@.-]+)(:)(.*)$/);
+      if (!kv) return esc(line);
+      const [, lead, key, colon, rest] = kv;
+      const keyCls = key.includes("@type") ? "tok-directive" : "tok-key";
+      let valHTML = "", last = 0, m;
+      valRe.lastIndex = 0;
+      while ((m = valRe.exec(rest)) !== null) {
+        if (m.index > last) valHTML += esc(rest.slice(last, m.index));
+        const tok = m[0];
+        if (m[1]) valHTML += `<span class="tok-string">${esc(tok)}</span>`;
+        else if (m[2]) valHTML += `<span class="tok-bool">${esc(tok)}</span>`;
+        else if (m[3]) valHTML += `<span class="tok-unit">${esc(tok)}</span>`;
+        else if (m[4]) valHTML += `<span class="tok-number">${esc(tok)}</span>`;
+        else if (m[5]) valHTML += `<span class="tok-enum">${esc(tok)}</span>`;
+        last = valRe.lastIndex;
+      }
+      if (last < rest.length) valHTML += esc(rest.slice(last));
+      return `${esc(lead)}<span class="${keyCls}">${esc(key)}</span><span class="tok-punct">${colon}</span>${valHTML}`;
+    }).join("\n");
+  }
+
+  document.querySelectorAll("code.lang-ell").forEach((el) => {
+    el.innerHTML = highlightELL(el.textContent);
+  });
+  document.querySelectorAll("code.lang-yaml").forEach((el) => {
+    el.innerHTML = highlightYAML(el.textContent);
+  });
+
+  /* Copy buttons */
+  document.querySelectorAll(".copy-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const code = btn.closest(".code-card").querySelector("pre code");
+      if (!code) return;
+      navigator.clipboard?.writeText(code.textContent).then(() => {
+        const orig = btn.textContent;
+        btn.textContent = "Copied";
+        setTimeout(() => { btn.textContent = orig; }, 1200);
+      });
+    });
+  });
+
+  /* Inline table filters */
+  document.querySelectorAll("input[data-filter-table]").forEach((input) => {
+    const tbl = document.getElementById(input.dataset.filterTable);
+    const counter = document.querySelector(`[data-count-for="${input.dataset.filterTable}"]`);
+    if (!tbl) return;
+    const rows = Array.from(tbl.querySelectorAll("tbody tr"));
+    const update = () => {
+      const q = input.value.trim().toLowerCase();
+      let shown = 0;
+      rows.forEach((tr) => {
+        const match = !q || tr.textContent.toLowerCase().includes(q);
+        tr.style.display = match ? "" : "none";
+        if (match) shown++;
+      });
+      if (counter) counter.textContent = `${shown} / ${rows.length} rows`;
+    };
+    input.addEventListener("input", update);
+    update();
+  });
+
+  /* Global instant search index */
+  const searchInput = document.getElementById("global-search");
+  const searchBox = document.getElementById("search-results");
+  const entries = [];
+  document.querySelectorAll("main [id]").forEach((el) => {
+    const tag = el.tagName;
+    if (!/^(SECTION|H2|H3|DIV)$/.test(tag)) return;
+    if (tag === "DIV" && !el.classList.contains("rewrite-card")) return;
+    const heading = (tag === "H2" || tag === "H3") ? el : el.querySelector("h2, h3, h4");
+    if (!heading) return;
+    const title = heading.textContent.replace(/#$/, "").trim();
+    const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+    const sec = el.closest("section");
+    const secTitle = sec?.querySelector("h2")?.textContent.replace(/#$/, "").trim() || "";
+    entries.push({ id: el.id, title, secTitle, text, lower: (title + " " + text).toLowerCase() });
+  });
+
+  function renderSearch(q) {
+    const term = q.trim().toLowerCase();
+    if (!term) { searchBox.classList.remove("open"); searchBox.innerHTML = ""; return; }
+    const terms = term.split(/\s+/).filter(Boolean);
+    const hits = entries.filter((e) => terms.every((t) => e.lower.includes(t))).slice(0, 14);
+    if (hits.length === 0) {
+      searchBox.innerHTML = `<div class="search-empty">No matching sections or rules for "${esc(q)}"</div>`;
+    } else {
+      searchBox.innerHTML = hits.map((h) => {
+        const idx = h.text.toLowerCase().indexOf(terms[0]);
+        const start = Math.max(0, idx - 30);
+        const snip = (start > 0 ? "…" : "") + h.text.slice(start, start + 110);
+        return `<a class="search-hit" href="#${esc(h.id)}">
+          <div class="search-hit-title"><span>${esc(h.title)}</span><span class="search-hit-sec">${esc(h.secTitle)}</span></div>
+          <div class="search-hit-snip">${esc(snip)}</div>
+        </a>`;
+      }).join("");
+    }
+    searchBox.classList.add("open");
+  }
+
+  searchInput.addEventListener("input", () => renderSearch(searchInput.value));
+  searchInput.addEventListener("focus", () => { if (searchInput.value.trim()) renderSearch(searchInput.value); });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".search-wrap")) searchBox.classList.remove("open");
+  });
+  searchBox.addEventListener("click", (e) => {
+    if (e.target.closest(".search-hit")) searchBox.classList.remove("open");
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "/" && document.activeElement !== searchInput && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || "")) {
+      e.preventDefault(); searchInput.focus(); searchInput.select();
+    } else if (e.key === "Escape" && document.activeElement === searchInput) {
+      searchBox.classList.remove("open"); searchInput.blur();
+    }
+  });
+
+  /* Scroll-spy active TOC link */
+  const tocLinks = Array.from(document.querySelectorAll(".sidebar a[href^='#']"));
+  const targets = tocLinks.map((a) => document.getElementById(a.getAttribute("href").slice(1))).filter(Boolean);
+  if ("IntersectionObserver" in window && targets.length) {
+    const linkById = new Map(tocLinks.map((a) => [a.getAttribute("href").slice(1), a]));
+    const io = new IntersectionObserver((obs) => {
+      for (const o of obs) {
+        if (o.isIntersecting) {
+          tocLinks.forEach((l) => l.classList.remove("active"));
+          const active = linkById.get(o.target.id);
+          if (active) active.classList.add("active");
+          break;
+        }
+      }
+    }, { rootMargin: "-64px 0px -75% 0px", threshold: 0 });
+    targets.forEach((t) => io.observe(t));
+  }
+})();
+</script>
+</body>
+</html>

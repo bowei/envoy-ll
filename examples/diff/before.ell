@@ -1,0 +1,199 @@
+# API Gateway v1 configuration ("before" state for `ell diff` example).
+#
+# Compare with `after.ell`:
+#   ell diff examples/diff/before.ell examples/diff/after.ell
+#   ell diff --html -o examples/diff/diff.html examples/diff/before.ell examples/diff/after.ell
+
+envoy_api = "v3"
+
+%type_alias {
+  buffer = "envoy.extensions.filters.http.buffer.v3"
+  csrf   = "envoy.extensions.filters.http.csrf.v3"
+}
+
+%let $default_retry = {
+  num_retries = 2
+  retry_on    = ["5xx", "reset"]
+}
+
+%let $legacy_circuit_breakers = {
+  default {
+    max_connections      = 1024
+    max_pending_requests = 1024
+  }
+}
+
+%let $shared_health_check = {
+  interval            = 10s
+  timeout             = 2s
+  unhealthy_threshold = 3
+  healthy_threshold   = 1
+  http { path = "/healthz" }
+}
+
+bootstrap {
+  node {
+    id      = "gateway-v1-prod"
+    cluster = "edge-gateway"
+  }
+
+  admin {
+    address = "127.0.0.1:9901"
+  }
+}
+
+listener "https_ingress" {
+  address = "0.0.0.0:8443"
+
+  listener_filter "tls_inspector" {}
+
+  filter_chain {
+    match { server_names = ["api.example.com"] }
+
+    tls {
+      certificate {
+        chain       = file("/etc/envoy/certs/api.crt")
+        private_key = file("/etc/envoy/certs/api.key")
+      }
+      alpn_protocols = ["h2", "http/1.1"]
+      min_version    = TLSv1_2
+    }
+
+    http_connection_manager {
+      stat_prefix         = "ingress_http"
+      use_remote_address  = true
+      stream_idle_timeout = 1m
+
+      access_log "file" { path = "/dev/stdout" }
+
+      route_config "edge_routes" {
+        virtual_host "api_vhost" {
+          domains = ["api.example.com"]
+
+          route "users_api" {
+            match { prefix = "/v1/users" }
+            forward {
+              cluster = "legacy_monolith"
+              timeout = 5s
+              retry_policy $default_retry
+            }
+          }
+
+          route "orders_api" {
+            match { prefix = "/v1/orders" }
+            forward {
+              cluster = "api_v2"
+              timeout = 5s
+              retry_policy $default_retry
+            }
+            request_headers {
+              add { "x-gateway-version" = "v1" }
+            }
+          }
+
+          route "legacy_soap" {
+            match { prefix = "/legacy/" }
+            forward {
+              cluster = "legacy_monolith"
+              timeout = 30s
+            }
+          }
+
+          route "healthz" {
+            match { exact = "/healthz" }
+            direct_response {
+              status = 200
+              body   = inline("ok\n")
+            }
+          }
+        }
+      }
+
+      http_filters {
+        filter "envoy.filters.http.buffer" typed buffer.Buffer {
+          max_request_bytes = 1MiB
+        }
+
+        filter "envoy.filters.http.csrf" typed csrf.CsrfPolicy {
+          filter_enabled.default_value.numerator = 100
+        }
+
+        router {}
+      }
+    }
+  }
+}
+
+# Unchanged listener: hidden in Changes-Only mode, visible in Full Context mode.
+listener "internal_auth" {
+  address = "127.0.0.1:8081"
+
+  filter_chain {
+    http_connection_manager {
+      stat_prefix = "internal_auth_http"
+
+      route_config "internal_auth_routes" {
+        virtual_host "auth_vhost" {
+          domains = ["*"]
+
+          route "verify" {
+            match { prefix = "/auth/" }
+            forward {
+              cluster = "auth_service"
+              timeout = 2s
+            }
+          }
+        }
+      }
+
+      http_filters {
+        router {}
+      }
+    }
+  }
+}
+
+cluster "api_v2" {
+  type                        = STRICT_DNS
+  connect_timeout             = 2s
+  lb_policy                   = LEAST_REQUEST
+  per_connection_buffer_limit = 64KiB
+  health_check $shared_health_check
+
+  endpoints {
+    locality {
+      region = "us-west-2"
+      zone   = "us-west-2a"
+
+      endpoint "10.0.1.10:8080" { weight = 1 }
+      endpoint "10.0.1.11:8080" { weight = 2 }
+    }
+  }
+}
+
+cluster "legacy_monolith" {
+  type             = STATIC
+  connect_timeout  = 5s
+  lb_policy        = ROUND_ROBIN
+  circuit_breakers $legacy_circuit_breakers
+
+  endpoints {
+    locality {
+      endpoint "10.0.9.50:8000" {}
+    }
+  }
+}
+
+# Unchanged cluster: only comments/formatting differ in `after.ell`.
+cluster "auth_service" {
+  type            = STATIC
+  connect_timeout = 1s
+  lb_policy       = ROUND_ROBIN
+  health_check $shared_health_check
+
+  endpoints {
+    locality {
+      endpoint "10.0.2.10:9000" {}
+    }
+  }
+}

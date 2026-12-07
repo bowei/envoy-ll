@@ -1,0 +1,67 @@
+static_resources:
+  listeners:
+    - name: headers_listener
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8080
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: headers_http
+                route_config:
+                  name: headers_routes
+                  virtual_hosts:
+                    - name: vh
+                      domains:
+                        - "*"
+                      request_headers_to_add:
+                        - header:
+                            key: x-dup
+                            value: first
+                        - header:
+                            key: x-dup
+                            value: second
+                          append_action: APPEND_IF_EXISTS_OR_ADD
+                        - header:
+                            key: x-mixed
+                            value: overwrite-val
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: x-absent
+                            value: only-if-absent
+                          append_action: ADD_IF_ABSENT
+                        - header:
+                            key: x-empty-keep
+                            value: ""
+                          keep_empty_value: true
+                        - header:
+                            key: x-legacy-append
+                            value: legacy
+                          append: false
+                      request_headers_to_remove:
+                        - x-secret-internal
+                      response_headers_to_add:
+                        - header:
+                            key: x-resp-1
+                            value: v1
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: x-resp-2
+                            value: v2
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                      response_headers_to_remove:
+                        - server
+                      routes:
+                        - match:
+                            prefix: "/"
+                          direct_response:
+                            status: 200
+                            body:
+                              inline_string: "headers"
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

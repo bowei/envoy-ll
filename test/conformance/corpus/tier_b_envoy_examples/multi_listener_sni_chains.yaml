@@ -1,0 +1,142 @@
+static_resources:
+  listeners:
+    - name: multi_sni_https
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8443
+      listener_filters:
+        - name: envoy.filters.listener.tls_inspector
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+      filter_chains:
+        - name: tenant_a_chain
+          filter_chain_match:
+            server_names:
+              - "a.example.com"
+              - "*.a.example.com"
+            application_protocols:
+              - h2
+              - http/1.1
+            transport_protocol: tls
+          transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              common_tls_context:
+                tls_certificates:
+                  - certificate_chain:
+                      filename: /etc/certs/a.crt
+                    private_key:
+                      filename: /etc/certs/a.key
+                alpn_protocols:
+                  - h2
+                  - http/1.1
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: tenant_a_http
+                route_config:
+                  name: tenant_a_rc
+                  virtual_hosts:
+                    - name: tenant_a_vh
+                      domains:
+                        - "*"
+                      routes:
+                        - match:
+                            prefix: "/"
+                          route:
+                            cluster: tenant_a_cluster
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+        - name: tenant_b_chain
+          filter_chain_match:
+            server_names:
+              - "b.example.com"
+            source_prefix_ranges:
+              - address_prefix: 10.0.0.0
+                prefix_len: 8
+          transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              common_tls_context:
+                tls_certificates:
+                  - certificate_chain:
+                      filename: /etc/certs/b.crt
+                    private_key:
+                      filename: /etc/certs/b.key
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: tenant_b_http
+                route_config:
+                  name: tenant_b_rc
+                  virtual_hosts:
+                    - name: tenant_b_vh
+                      domains:
+                        - "*"
+                      routes:
+                        - match:
+                            prefix: "/"
+                          route:
+                            cluster: tenant_b_cluster
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+    - name: plaintext_redirect
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8080
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: http_redirect
+                route_config:
+                  name: redirect_rc
+                  virtual_hosts:
+                    - name: redirect_vh
+                      domains:
+                        - "*"
+                      routes:
+                        - match:
+                            prefix: "/"
+                          redirect:
+                            https_redirect: true
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: tenant_a_cluster
+      type: STATIC
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: tenant_a_cluster
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 10.5.0.10
+                      port_value: 8080
+    - name: tenant_b_cluster
+      type: STATIC
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: tenant_b_cluster
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 10.5.0.20
+                      port_value: 8080

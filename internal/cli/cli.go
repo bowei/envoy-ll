@@ -1,0 +1,663 @@
+// Package cli implements the Envoy Little Language (`ell`) command-line
+// interface: subcommand routing, flag parsing, atomic file I/O, exit-code
+// classification, and text/JSON/SARIF v2.1.0 diagnostic rendering.
+package cli
+
+import (
+	"bytes"
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"runtime"
+	"strings"
+
+	"github.com/envoy-little-lang/ell/internal/diag"
+	"github.com/envoy-little-lang/ell/internal/envoyio"
+)
+
+// Build metadata injected via -ldflags at build time (see Makefile).
+var (
+	Version         = "0.1.0-dev"
+	Commit          = "unknown"
+	BuildDate       = "unknown"
+	EnvoyAPIVersion = "v3 (go-control-plane v0.14.0 / envoy v1.40.0)"
+)
+
+// Canonical CLI exit codes (Proposal 05 §3.1).
+const (
+	ExitOK           = 0
+	ExitError        = 1
+	ExitUsage        = 2
+	ExitMismatch     = 3
+	ExitEnvoyFailure = 4
+)
+
+// Diagnostic codes owned by internal/cli (Proposal 05 §3.5).
+const (
+	CodeUsage                 = "E5001"
+	CodeDuplicateStdin        = "E5002"
+	CodeInvalidAdminURL       = "E5003"
+	CodeInvalidTLSConfig      = "E5004"
+	CodeMissingNodeID         = "E5005"
+	CodeFmtWriteStdin         = "E5006"
+	CodeMutuallyExclusive     = "E5007"
+	CodeDescriptorRead        = "E5008"
+	CodeDescriptorParse       = "E5009"
+	CodeLocalIO               = "E5010"
+	CodeMergeCommentsRead     = "E5011"
+	CodeMergeCommentsParse    = "E5012"
+	CodeSchemaNotFound        = "E5013"
+	CodeWarnAutoDetect        = "W5001"
+	CodeWarnUnmatchedComments = "W5002"
+	CodeInfoADSSecretsFetched = "I5101"
+)
+
+// DiagFormat selects the stderr diagnostic output format.
+type DiagFormat string
+
+const (
+	DiagFormatText  DiagFormat = "text"
+	DiagFormatJSON  DiagFormat = "json"
+	DiagFormatSARIF DiagFormat = "sarif"
+)
+
+// ParseDiagFormat parses and validates a --diag-format value.
+func ParseDiagFormat(s string) (DiagFormat, *diag.Diagnostic) {
+	f := DiagFormat(strings.ToLower(strings.TrimSpace(s)))
+	switch f {
+	case "", DiagFormatText:
+		return DiagFormatText, nil
+	case DiagFormatJSON:
+		return DiagFormatJSON, nil
+	case DiagFormatSARIF:
+		return DiagFormatSARIF, nil
+	default:
+		d := diag.Diagnostic{
+			Code:     CodeUsage,
+			Severity: diag.SeverityError,
+			Message:  fmt.Sprintf("invalid --diag-format %q", s),
+			Hint:     "supported values: text, json, sarif",
+		}
+		return "", &d
+	}
+}
+
+// ColorMode controls ANSI color emission for the text diagnostic renderer.
+type ColorMode string
+
+const (
+	ColorAuto   ColorMode = "auto"
+	ColorAlways ColorMode = "always"
+	ColorNever  ColorMode = "never"
+)
+
+// ParseColorMode parses and validates a --color value.
+func ParseColorMode(s string) (ColorMode, *diag.Diagnostic) {
+	m := ColorMode(strings.ToLower(strings.TrimSpace(s)))
+	switch m {
+	case "", ColorAuto:
+		return ColorAuto, nil
+	case ColorAlways:
+		return ColorAlways, nil
+	case ColorNever:
+		return ColorNever, nil
+	default:
+		d := diag.Diagnostic{
+			Code:     CodeUsage,
+			Severity: diag.SeverityError,
+			Message:  fmt.Sprintf("invalid --color mode %q", s),
+			Hint:     "supported values: auto, always, never",
+		}
+		return "", &d
+	}
+}
+
+// BuildInfo carries version metadata injected via -ldflags at build time.
+type BuildInfo struct {
+	Version         string `json:"version"`
+	Commit          string `json:"commit"`
+	BuildDate       string `json:"build_date,omitempty"`
+	GoVersion       string `json:"go_version"`
+	EnvoyAPIVersion string `json:"envoy_api_version"`
+}
+
+// DefaultBuildInfo returns BuildInfo populated from package-level ldflags vars
+// and runtime.Version().
+func DefaultBuildInfo() BuildInfo {
+	return BuildInfo{
+		Version:         Version,
+		Commit:          Commit,
+		BuildDate:       BuildDate,
+		GoVersion:       runtime.Version(),
+		EnvoyAPIVersion: EnvoyAPIVersion,
+	}
+}
+
+// IO encapsulates all process-level I/O and external runner dependencies for
+// deterministic in-process testing without global mutable state.
+type IO struct {
+	Stdin       io.Reader
+	Stdout      io.Writer
+	Stderr      io.Writer
+	StdoutIsTTY bool
+	StderrIsTTY bool
+	Env         func(key string) string
+	Build       BuildInfo
+
+	// Optional overrides for unit/integration testing; nil uses real internal/envoyio implementations.
+	NewAdminClient func(opts envoyio.AdminOptions) (envoyio.AdminFetcher, error)
+	NewADSClient   func(opts envoyio.ADSOptions) (envoyio.ADSFetcher, error)
+	NewValidator   func(opts envoyio.ValidatorOptions) envoyio.ConfigValidator
+}
+
+// DefaultIO wires os.Stdin/Stdout/Stderr, TTY detection, os.Getenv, and real
+// envoyio client implementations.
+func DefaultIO() IO {
+	return IO{
+		Stdin:       os.Stdin,
+		Stdout:      os.Stdout,
+		Stderr:      os.Stderr,
+		StdoutIsTTY: isTerminalFile(os.Stdout),
+		StderrIsTTY: isTerminalFile(os.Stderr),
+		Env:         os.Getenv,
+		Build:       DefaultBuildInfo(),
+	}
+}
+
+func isTerminalFile(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+func normalizeIO(in IO) IO {
+	out := in
+	if out.Stdin == nil {
+		out.Stdin = bytes.NewReader(nil)
+	}
+	if out.Stdout == nil {
+		out.Stdout = io.Discard
+	}
+	if out.Stderr == nil {
+		out.Stderr = io.Discard
+	}
+	if out.Env == nil {
+		out.Env = func(string) string { return "" }
+	}
+	def := DefaultBuildInfo()
+	if out.Build.Version == "" {
+		out.Build.Version = def.Version
+	}
+	if out.Build.Commit == "" {
+		out.Build.Commit = def.Commit
+	}
+	if out.Build.BuildDate == "" {
+		out.Build.BuildDate = def.BuildDate
+	}
+	if out.Build.GoVersion == "" {
+		out.Build.GoVersion = def.GoVersion
+	}
+	if out.Build.EnvoyAPIVersion == "" {
+		out.Build.EnvoyAPIVersion = def.EnvoyAPIVersion
+	}
+	if out.NewAdminClient == nil {
+		out.NewAdminClient = func(opts envoyio.AdminOptions) (envoyio.AdminFetcher, error) {
+			return envoyio.NewAdminClient(opts)
+		}
+	}
+	if out.NewADSClient == nil {
+		out.NewADSClient = func(opts envoyio.ADSOptions) (envoyio.ADSFetcher, error) {
+			return envoyio.NewADSClient(opts)
+		}
+	}
+	if out.NewValidator == nil {
+		out.NewValidator = func(opts envoyio.ValidatorOptions) envoyio.ConfigValidator {
+			return envoyio.NewEnvoyValidator(opts)
+		}
+	}
+	return out
+}
+
+type globalOpts struct {
+	diagFormat DiagFormat
+	colorMode  ColorMode
+}
+
+type runOutcome struct {
+	diags    []diag.Diagnostic
+	sources  map[string][]byte
+	mismatch bool
+	strict   bool
+	usageErr bool
+	envoyErr bool
+}
+
+// Run executes the ell CLI for the given arguments (excluding argv[0]) and
+// returns a deterministic exit code (0..4).
+func Run(ctx context.Context, args []string, ioCfg IO) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ioCfg = normalizeIO(ioCfg)
+
+	gopts := globalOpts{
+		diagFormat: DiagFormatText,
+		colorMode:  ColorAuto,
+	}
+
+	// Parse leading global flags before the subcommand name.
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a == "-h" || a == "--help" || a == "-help" {
+			printTopLevelUsage(ioCfg.Stdout)
+			return ExitOK
+		}
+		if a == "--version" || a == "-V" {
+			return runVersion(ctx, nil, ioCfg, gopts)
+		}
+		if a == "--diag-format" && i+1 < len(args) {
+			df, d := ParseDiagFormat(args[i+1])
+			if d != nil {
+				return finishOutcome(runOutcome{diags: []diag.Diagnostic{*d}, usageErr: true}, ioCfg, gopts)
+			}
+			gopts.diagFormat = df
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "--diag-format=") {
+			df, d := ParseDiagFormat(strings.TrimPrefix(a, "--diag-format="))
+			if d != nil {
+				return finishOutcome(runOutcome{diags: []diag.Diagnostic{*d}, usageErr: true}, ioCfg, gopts)
+			}
+			gopts.diagFormat = df
+			i++
+			continue
+		}
+		if a == "--color" && i+1 < len(args) {
+			cm, d := ParseColorMode(args[i+1])
+			if d != nil {
+				return finishOutcome(runOutcome{diags: []diag.Diagnostic{*d}, usageErr: true}, ioCfg, gopts)
+			}
+			gopts.colorMode = cm
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "--color=") {
+			cm, d := ParseColorMode(strings.TrimPrefix(a, "--color="))
+			if d != nil {
+				return finishOutcome(runOutcome{diags: []diag.Diagnostic{*d}, usageErr: true}, ioCfg, gopts)
+			}
+			gopts.colorMode = cm
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			d := diag.Diagnostic{
+				Code:     CodeUsage,
+				Severity: diag.SeverityError,
+				Message:  fmt.Sprintf("unknown flag %q", a),
+				Hint:     "run 'ell --help' for usage",
+			}
+			return finishOutcome(runOutcome{diags: []diag.Diagnostic{d}, usageErr: true}, ioCfg, gopts)
+		}
+		break
+	}
+
+	if i >= len(args) {
+		printTopLevelUsage(ioCfg.Stderr)
+		return ExitUsage
+	}
+
+	subcmd := args[i]
+	subArgs := args[i+1:]
+
+	switch subcmd {
+	case "help":
+		return runHelp(subArgs, ioCfg)
+	case "compile":
+		return runCompile(ctx, subArgs, ioCfg, gopts)
+	case "decompile":
+		return runDecompile(ctx, subArgs, ioCfg, gopts)
+	case "fmt":
+		return runFmt(ctx, subArgs, ioCfg, gopts)
+	case "view":
+		return runView(ctx, subArgs, ioCfg, gopts)
+	case "check":
+		return runCheck(ctx, subArgs, ioCfg, gopts)
+	case "diff":
+		return runDiff(ctx, subArgs, ioCfg, gopts)
+	case "inspect":
+		return runInspect(ctx, subArgs, ioCfg, gopts)
+	case "schema":
+		return runSchema(ctx, subArgs, ioCfg, gopts)
+	case "version":
+		return runVersion(ctx, subArgs, ioCfg, gopts)
+	default:
+		d := diag.Diagnostic{
+			Code:     CodeUsage,
+			Severity: diag.SeverityError,
+			Message:  fmt.Sprintf("unknown subcommand %q", subcmd),
+			Hint:     "available subcommands: compile, decompile, fmt, view, check, diff, inspect, schema, version",
+		}
+		return finishOutcome(runOutcome{diags: []diag.Diagnostic{d}, usageErr: true}, ioCfg, gopts)
+	}
+}
+
+func runHelp(args []string, ioCfg IO) int {
+	if len(args) == 0 {
+		printTopLevelUsage(ioCfg.Stdout)
+		return ExitOK
+	}
+	switch args[0] {
+	case "compile":
+		printCompileUsage(ioCfg.Stdout)
+	case "decompile":
+		printDecompileUsage(ioCfg.Stdout)
+	case "fmt":
+		printFmtUsage(ioCfg.Stdout)
+	case "view":
+		printViewUsage(ioCfg.Stdout)
+	case "check":
+		printCheckUsage(ioCfg.Stdout)
+	case "diff":
+		printDiffUsage(ioCfg.Stdout)
+	case "inspect":
+		printInspectUsage(ioCfg.Stdout)
+	case "schema":
+		printSchemaUsage(ioCfg.Stdout)
+	case "version":
+		printVersionUsage(ioCfg.Stdout)
+	default:
+		d := diag.Diagnostic{
+			Code:     CodeUsage,
+			Severity: diag.SeverityError,
+			Message:  fmt.Sprintf("unknown help topic %q", args[0]),
+			Hint:     "available subcommands: compile, decompile, fmt, view, check, diff, inspect, schema, version",
+		}
+		return finishOutcome(runOutcome{diags: []diag.Diagnostic{d}, usageErr: true}, ioCfg, globalOpts{
+			diagFormat: DiagFormatText,
+			colorMode:  ColorAuto,
+		})
+	}
+	return ExitOK
+}
+
+func printTopLevelUsage(w io.Writer) {
+	fmt.Fprint(w, `ell — Envoy Little Language (ELL <-> Envoy xDS v3)
+
+Usage:
+  ell [global-flags] <command> [flags] [arguments]
+
+Commands:
+  compile     Compile .ell source file(s) to Envoy xDS v3 YAML/JSON
+  decompile   Decompile Envoy xDS v3 YAML/JSON or /config_dump to canonical .ell
+  fmt         Format .ell source file(s) canonically
+  view        Render syntax-highlighted .ell source to the terminal
+  check       Validate .ell source file(s) without writing output
+  diff        Compare two configs (.ell or Envoy xDS) for semantic equivalence
+  inspect     Pull live Envoy Admin /config_dump or SotW ADS snapshot to .ell
+  schema      List or describe registered Envoy xDS v3 schemas
+  version     Print ell version, Go version, and Envoy xDS API version
+
+Global Flags:
+  --diag-format <text|json|sarif>  Diagnostic output format on stderr (default: text)
+  --color <auto|always|never>      ANSI color mode for text diagnostics (default: auto)
+  -h, --help                       Show help
+  --version                        Show version
+
+Run 'ell <command> --help' for command-specific flags.
+`)
+}
+
+// finishOutcome renders diagnostics to ioCfg.Stderr and returns the canonical
+// exit code according to Proposal 05 §2.2 strict precedence rules.
+func finishOutcome(out runOutcome, ioCfg IO, gopts globalOpts) int {
+	if out.strict {
+		for i := range out.diags {
+			if out.diags[i].Severity == diag.SeverityWarning {
+				out.diags[i].Severity = diag.SeverityError
+			}
+		}
+	}
+
+	renderer, err := NewDiagnosticRenderer(gopts.diagFormat, gopts.colorMode, ioCfg.StderrIsTTY, ioCfg.Env, ioCfg.Build)
+	if err != nil {
+		// Fallback to text renderer if invalid format leaked here.
+		renderer, _ = NewDiagnosticRenderer(DiagFormatText, ColorNever, false, ioCfg.Env, ioCfg.Build)
+	}
+
+	shouldRender := len(out.diags) > 0 || gopts.diagFormat == DiagFormatJSON || gopts.diagFormat == DiagFormatSARIF
+	if shouldRender {
+		_ = renderer.Render(ioCfg.Stderr, out.diags, out.sources)
+	}
+
+	return classifyExitCode(out)
+}
+
+// classifyExitCode resolves the final exit code using strict priority
+// (Proposal 05 §2.2):
+//  1. ExitUsage (2): usage/CLI flag/local I/O errors
+//  2. ExitEnvoyFailure (4): live Envoy HTTP/ADS or validator exec failures
+//  3. ExitError (1): language/schema/compile/decompile/validation/equiv errors
+//  4. ExitMismatch (3): fmt --check unformatted or diff !Equivalent
+//  5. ExitOK (0): success
+func classifyExitCode(out runOutcome) int {
+	var hasUsage bool
+	var hasEnvoyFailure bool
+	var hasError bool
+
+	if out.usageErr {
+		hasUsage = true
+	}
+	if out.envoyErr {
+		hasEnvoyFailure = true
+	}
+
+	for _, d := range out.diags {
+		if d.Severity == diag.SeverityWarning && out.strict {
+			hasError = true
+			continue
+		}
+		if d.Severity != diag.SeverityError {
+			continue
+		}
+		if isUsageDiagCode(d.Code) {
+			hasUsage = true
+			continue
+		}
+		if envoyio.IsEnvoyFailureCode(d.Code) {
+			hasEnvoyFailure = true
+			continue
+		}
+		hasError = true
+	}
+
+	switch {
+	case hasUsage:
+		return ExitUsage
+	case hasEnvoyFailure:
+		return ExitEnvoyFailure
+	case hasError:
+		return ExitError
+	case out.mismatch:
+		return ExitMismatch
+	default:
+		return ExitOK
+	}
+}
+
+func isUsageDiagCode(code string) bool {
+	if envoyio.IsUsageCode(code) {
+		return true
+	}
+	switch code {
+	case CodeUsage,
+		CodeDuplicateStdin,
+		CodeInvalidAdminURL,
+		CodeInvalidTLSConfig,
+		CodeMissingNodeID,
+		CodeFmtWriteStdin,
+		CodeMutuallyExclusive,
+		CodeDescriptorRead,
+		CodeLocalIO,
+		CodeMergeCommentsRead:
+		return true
+	default:
+		return false
+	}
+}
+
+// stringSliceFlag implements flag.Value for repeatable string flags such as
+// --descriptor-set a.pb --descriptor-set b.pb.
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	*s = append(*s, val)
+	return nil
+}
+
+// trackedBoolFlag implements flag.Value (with IsBoolFlag) and records whether
+// the flag was explicitly set on the command line.
+type trackedBoolFlag struct {
+	val bool
+	set bool
+}
+
+func (b *trackedBoolFlag) String() string {
+	if b.val {
+		return "true"
+	}
+	return "false"
+}
+
+func (b *trackedBoolFlag) Set(s string) error {
+	b.set = true
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "t", "true":
+		b.val = true
+		return nil
+	case "0", "f", "false":
+		b.val = false
+		return nil
+	default:
+		return fmt.Errorf("invalid boolean value %q", s)
+	}
+}
+
+func (b *trackedBoolFlag) IsBoolFlag() bool { return true }
+
+type boolFlag interface {
+	IsBoolFlag() bool
+}
+
+// parseFlagsInterspersed parses flags using Go's flag.FlagSet while allowing
+// flags to appear both before and after positional arguments (and honoring
+// "--" to end flag parsing and "-" as a stdin positional argument).
+func parseFlagsInterspersed(fs *flag.FlagSet, args []string) (positionals []string, helpRequested bool, err error) {
+	fs.SetOutput(io.Discard)
+
+	var flagArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positionals = append(positionals, args[i+1:]...)
+			break
+		}
+		if a == "-" || !strings.HasPrefix(a, "-") {
+			positionals = append(positionals, a)
+			continue
+		}
+
+		// Strip one or two leading dashes.
+		trimmed := strings.TrimPrefix(a, "-")
+		trimmed = strings.TrimPrefix(trimmed, "-")
+		if trimmed == "" {
+			positionals = append(positionals, a)
+			continue
+		}
+
+		name := trimmed
+		hasEq := false
+		if eqIdx := strings.IndexByte(trimmed, '='); eqIdx >= 0 {
+			name = trimmed[:eqIdx]
+			hasEq = true
+		}
+
+		if name == "h" || name == "help" {
+			return nil, true, nil
+		}
+
+		f := fs.Lookup(name)
+		if f == nil {
+			return nil, false, fmt.Errorf("unknown flag %q", a)
+		}
+
+		if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
+			flagArgs = append(flagArgs, a)
+			continue
+		}
+
+		if hasEq {
+			flagArgs = append(flagArgs, a)
+			continue
+		}
+
+		if i+1 >= len(args) {
+			return nil, false, fmt.Errorf("flag %q requires a value", a)
+		}
+		flagArgs = append(flagArgs, a, args[i+1])
+		i++
+	}
+
+	if err := fs.Parse(flagArgs); err != nil {
+		if err == flag.ErrHelp {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+	return positionals, false, nil
+}
+
+// registerCommonDiagFlags attaches --diag-format and --color to a subcommand's
+// FlagSet, defaulting to the global options already parsed before the subcommand.
+func registerCommonDiagFlags(fs *flag.FlagSet, gopts globalOpts) (diagFmt *string, colorMode *string) {
+	diagFmt = fs.String("diag-format", string(gopts.diagFormat), "diagnostic output format (text|json|sarif)")
+	colorMode = fs.String("color", string(gopts.colorMode), "ANSI color mode (auto|always|never)")
+	return diagFmt, colorMode
+}
+
+func resolveCommonDiagFlags(diagFmtStr, colorModeStr string, gopts globalOpts) (globalOpts, *diag.Diagnostic) {
+	df, d := ParseDiagFormat(diagFmtStr)
+	if d != nil {
+		return gopts, d
+	}
+	cm, d := ParseColorMode(colorModeStr)
+	if d != nil {
+		return gopts, d
+	}
+	return globalOpts{diagFormat: df, colorMode: cm}, nil
+}
+
+func usageErrorOutcome(msg, hint string) runOutcome {
+	return runOutcome{
+		diags: []diag.Diagnostic{{
+			Code:     CodeUsage,
+			Severity: diag.SeverityError,
+			Message:  msg,
+			Hint:     hint,
+		}},
+		usageErr: true,
+	}
+}

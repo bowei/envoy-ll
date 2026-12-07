@@ -1,0 +1,98 @@
+node:
+  id: mtls-edge-01
+  cluster: mtls-edge
+static_resources:
+  listeners:
+    - name: mtls_ingress
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8443
+      listener_filters:
+        - name: envoy.filters.listener.tls_inspector
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+      filter_chains:
+        - filter_chain_match:
+            server_names:
+              - secure.example.com
+          transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              require_client_certificate: true
+              common_tls_context:
+                tls_params:
+                  tls_minimum_protocol_version: TLSv1_2
+                  tls_maximum_protocol_version: TLSv1_3
+                tls_certificates:
+                  - certificate_chain:
+                      filename: /etc/envoy/certs/server.crt
+                    private_key:
+                      filename: /etc/envoy/certs/server.key
+                validation_context:
+                  trusted_ca:
+                    filename: /etc/envoy/certs/client-ca.crt
+                  match_typed_subject_alt_names:
+                    - san_type: DNS
+                      matcher:
+                        exact: client.example.com
+                alpn_protocols:
+                  - h2
+                  - http/1.1
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: mtls_http
+                route_config:
+                  name: mtls_routes
+                  virtual_hosts:
+                    - name: secure_vh
+                      domains:
+                        - secure.example.com
+                      routes:
+                        - match:
+                            prefix: "/"
+                          route:
+                            cluster: mtls_upstream
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: mtls_upstream
+      type: STRICT_DNS
+      connect_timeout: 3s
+      lb_policy: ROUND_ROBIN
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          sni: upstream.internal.example.com
+          common_tls_context:
+            tls_params:
+              tls_minimum_protocol_version: TLSv1_2
+            tls_certificates:
+              - certificate_chain:
+                  filename: /etc/envoy/certs/client.crt
+                private_key:
+                  filename: /etc/envoy/certs/client.key
+            validation_context:
+              trusted_ca:
+                filename: /etc/envoy/certs/upstream-ca.crt
+              match_typed_subject_alt_names:
+                - san_type: DNS
+                  matcher:
+                    exact: upstream.internal.example.com
+            alpn_protocols:
+              - h2
+      load_assignment:
+        cluster_name: mtls_upstream
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: upstream.internal.example.com
+                      port_value: 8443

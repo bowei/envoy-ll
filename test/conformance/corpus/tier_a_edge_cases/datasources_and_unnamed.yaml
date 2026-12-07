@@ -1,0 +1,53 @@
+static_resources:
+  listeners:
+    - address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8080
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: unnamed_ds
+                route_config:
+                  virtual_hosts:
+                    - name: vh_ds
+                      domains:
+                        - "*"
+                      routes:
+                        - match:
+                            prefix: "/inline-bytes"
+                          direct_response:
+                            status: 200
+                            body:
+                              inline_bytes: "aGVsbG8td29ybGQ="
+                        - match:
+                            prefix: "/env"
+                          direct_response:
+                            status: 200
+                            body:
+                              environment_variable: "ENVOY_HEALTH_BODY"
+                        - match:
+                            prefix: "/file-watched"
+                          direct_response:
+                            status: 200
+                            body:
+                              filename: /etc/envoy/body.txt
+                              watched_directory:
+                                path: /etc/envoy
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  secrets:
+    - name: sds_generic
+      generic_secret:
+        secret:
+          inline_string: "secret-token-value"
+    - name: sds_tls
+      tls_certificate:
+        certificate_chain:
+          filename: /etc/envoy/certs/tls.crt
+        private_key:
+          environment_variable: TLS_PRIVATE_KEY

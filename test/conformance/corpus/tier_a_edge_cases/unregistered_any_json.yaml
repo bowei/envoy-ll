@@ -1,0 +1,50 @@
+static_resources:
+  listeners:
+    - name: unregistered_any_listener
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8080
+      listener_filters:
+        - name: acme.listener.custom_inspector
+          typed_config:
+            "@type": type.googleapis.com/acme.listener.v1.CustomInspector
+            enabled: true
+            magic_id: 9007199254740993
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: unreg_any
+                route_config:
+                  name: unreg_routes
+                  virtual_hosts:
+                    - name: vh
+                      domains:
+                        - "*"
+                      typed_per_filter_config:
+                        acme.filters.http.audit:
+                          "@type": type.googleapis.com/acme.filters.http.audit.v1.RouteAuditOverride
+                          disabled: false
+                          quota: 18446744073709551615
+                          labels:
+                            - tier1
+                            - audit
+                      routes:
+                        - match:
+                            prefix: "/"
+                          direct_response:
+                            status: 204
+                http_filters:
+                  - name: acme.filters.http.audit
+                    typed_config:
+                      "@type": type.googleapis.com/acme.filters.http.audit.v1.AuditConfig
+                      mode: STRICT
+                      sample_rate: 100
+                      nested:
+                        flag: null
+                        exact_i64: 9007199254740993
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

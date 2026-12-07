@@ -1,0 +1,57 @@
+"@type": type.googleapis.com/envoy.config.listener.v3.Listener
+name: standalone_lis
+address:
+  socket_address:
+    address: 0.0.0.0
+    port_value: 8080
+filter_chains:
+  - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: standalone_http
+          rds:
+            route_config_name: standalone_rc
+            config_source:
+              ads: {}
+          http_filters:
+            - name: envoy.filters.http.router
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+---
+"@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
+name: standalone_rc
+virtual_hosts:
+  - name: app_vh
+    domains:
+      - "app.example.com"
+    routes:
+      - match:
+          prefix: "/"
+        route:
+          cluster: standalone_cluster
+---
+"@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+name: standalone_cluster
+type: EDS
+connect_timeout: 2s
+eds_cluster_config:
+  eds_config:
+    ads: {}
+---
+"@type": type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment
+cluster_name: standalone_cluster
+endpoints:
+  - lb_endpoints:
+      - endpoint:
+          address:
+            socket_address:
+              address: 10.10.0.5
+              port_value: 8080
+        load_balancing_weight: 10
+---
+"@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
+name: standalone_secret
+generic_secret:
+  secret:
+    inline_string: "standalone-key"

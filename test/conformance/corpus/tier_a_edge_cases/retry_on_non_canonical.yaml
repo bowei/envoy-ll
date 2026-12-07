@@ -1,0 +1,65 @@
+static_resources:
+  listeners:
+    - name: retry_listener
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8080
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: retry_http
+                route_config:
+                  name: retry_routes
+                  virtual_hosts:
+                    - name: vh
+                      domains:
+                        - "*"
+                      routes:
+                        - match:
+                            prefix: "/spaced"
+                          route:
+                            cluster: retry_backend
+                            retry_policy:
+                              retry_on: "5xx, reset"
+                              num_retries: 2
+                        - match:
+                            prefix: "/empty-token"
+                          route:
+                            cluster: retry_backend
+                            retry_policy:
+                              retry_on: "5xx,,connect-failure"
+                              num_retries: 3
+                        - match:
+                            prefix: "/trailing-comma"
+                          route:
+                            cluster: retry_backend
+                            retry_policy:
+                              retry_on: "gateway-error,"
+                              num_retries: 1
+                        - match:
+                            prefix: "/canonical"
+                          route:
+                            cluster: retry_backend
+                            retry_policy:
+                              retry_on: "5xx,connect-failure,retriable-4xx"
+                              num_retries: 4
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: retry_backend
+      type: STATIC
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: retry_backend
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 127.0.0.1
+                      port_value: 8081

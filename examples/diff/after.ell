@@ -1,0 +1,289 @@
+# API Gateway v2 configuration ("after" state for `ell diff` example).
+#
+# Demonstrates structural diffing against `before.ell`:
+#   - Structural equivalence: `60s == 1m`, `65536 == 64KiB`, formatting/comment changes ignored
+#   - Added/removed/modified resources reflected in the outline view
+#   - Forward and backward references across clusters, %type_alias, and %let bindings
+#   - Unchanged sections (`internal_auth`, `auth_service`) for Full Context vs Changes-Only toggle
+
+envoy_api = "v3"
+
+%type_alias {
+  buffer    = "envoy.extensions.filters.http.buffer.v3"
+  ratelimit = "envoy.extensions.filters.http.ratelimit.v3"
+}
+
+%let $default_retry = {
+  num_retries = 3
+  retry_on    = ["5xx", "reset", "connect-failure"]
+}
+
+%let $canary_circuit_breakers = {
+  default {
+    max_connections      = 4096
+    max_pending_requests = 4096
+  }
+}
+
+%let $shared_health_check = {
+  interval            = 10s
+  timeout             = 2s
+  unhealthy_threshold = 3
+  healthy_threshold   = 1
+  http { path = "/healthz" }
+}
+
+bootstrap {
+  node {
+    id      = "gateway-v2-prod"
+    cluster = "edge-gateway"
+  }
+
+  admin {
+    address = "127.0.0.1:9901"
+  }
+}
+
+listener "https_ingress" {
+  address = "0.0.0.0:8443"
+
+  listener_filter "tls_inspector" {}
+
+  filter_chain {
+    match { server_names = ["api.example.com"] }
+
+    tls {
+      certificate {
+        chain       = file("/etc/envoy/certs/api.crt")
+        private_key = file("/etc/envoy/certs/api.key")
+      }
+      alpn_protocols = ["h2", "http/1.1"]
+      min_version    = TLSv1_3
+    }
+
+    http_connection_manager {
+      stat_prefix         = "ingress_http"
+      use_remote_address  = true
+      # Structurally equivalent to `1m` in before.ell (produces no diff)
+      stream_idle_timeout = 60s
+
+      access_log "file" { path = "/dev/stdout" }
+
+      route_config "edge_routes" {
+        virtual_host "api_vhost" {
+          domains = ["api.example.com"]
+
+          route "users_api" {
+            match { prefix = "/v1/users" }
+            forward {
+              timeout = 5s
+              retry_policy $default_retry
+              weighted_clusters {
+                cluster "api_v2" {
+                  weight = 80
+                  response_headers {
+                    set { "x-track" = "stable" }
+                  }
+                }
+                cluster "api_canary" {
+                  weight = 20
+                  response_headers {
+                    set { "x-track" = "canary" }
+                  }
+                }
+              }
+            }
+          }
+
+          route "orders_api" {
+            match { prefix = "/v1/orders" }
+            forward {
+              cluster = "api_v2"
+              timeout = 10s
+              retry_policy $default_retry
+            }
+            request_headers {
+              add { "x-gateway-version" = "v2" }
+            }
+          }
+
+          route "search_api" {
+            match { prefix = "/v2/search" }
+            forward {
+              cluster = "search_service"
+              timeout = 3s
+            }
+          }
+
+          route "healthz" {
+            match { exact = "/healthz" }
+            direct_response {
+              status = 200
+              body   = inline("ok\n")
+            }
+          }
+        }
+      }
+
+      http_filters {
+        filter "envoy.filters.http.buffer" typed buffer.Buffer {
+          max_request_bytes = 2MiB
+        }
+
+        filter "envoy.filters.http.ratelimit" typed ratelimit.RateLimit {
+          domain = "production-api"
+          rate_limit_service = {
+            grpc_service.envoy_grpc.cluster_name = "ratelimit_service",
+            transport_api_version                = V3,
+          }
+          timeout = 250ms
+        }
+
+        router {}
+      }
+    }
+  }
+}
+
+# Unchanged listener: hidden in Changes-Only mode, visible in Full Context mode.
+listener "internal_auth" {
+  address = "127.0.0.1:8081"
+
+  filter_chain {
+    http_connection_manager {
+      stat_prefix = "internal_auth_http"
+
+      route_config "internal_auth_routes" {
+        virtual_host "auth_vhost" {
+          domains = ["*"]
+
+          route "verify" {
+            match { prefix = "/auth/" }
+            forward {
+              cluster = "auth_service"
+              timeout = 2s
+            }
+          }
+        }
+      }
+
+      http_filters {
+        router {}
+      }
+    }
+  }
+}
+
+# Newly added listener forwarding to `metrics_collector`.
+listener "metrics_ingress" {
+  address = "0.0.0.0:9090"
+
+  filter_chain {
+    http_connection_manager {
+      stat_prefix = "metrics_http"
+
+      route_config "metrics_routes" {
+        virtual_host "metrics_vhost" {
+          domains = ["*"]
+
+          route "prometheus" {
+            match { prefix = "/metrics" }
+            forward {
+              cluster = "metrics_collector"
+              timeout = 5s
+            }
+          }
+        }
+      }
+
+      http_filters {
+        router {}
+      }
+    }
+  }
+}
+
+cluster "api_v2" {
+  type                        = STRICT_DNS
+  connect_timeout             = 3s
+  lb_policy                   = LEAST_REQUEST
+  # Structurally equivalent to `64KiB` in before.ell (produces no diff)
+  per_connection_buffer_limit = 65536
+  health_check $shared_health_check
+
+  endpoints {
+    locality {
+      region = "us-west-2"
+      zone   = "us-west-2a"
+
+      endpoint "10.0.1.11:8080" { weight = 2 }
+      endpoint "10.0.1.12:8080" { weight = 3 }
+    }
+  }
+}
+
+cluster "api_canary" {
+  type             = STRICT_DNS
+  connect_timeout  = 2s
+  lb_policy        = LEAST_REQUEST
+  circuit_breakers $canary_circuit_breakers
+  health_check $shared_health_check
+
+  endpoints {
+    locality {
+      region = "us-west-2"
+      zone   = "us-west-2b"
+
+      endpoint "10.0.1.20:8080" { weight = 1 }
+    }
+  }
+}
+
+cluster "search_service" {
+  type            = STRICT_DNS
+  connect_timeout = 1s
+  lb_policy       = ROUND_ROBIN
+
+  endpoints {
+    locality {
+      endpoint "10.0.3.10:8080" {}
+    }
+  }
+}
+
+cluster "ratelimit_service" {
+  type            = STATIC
+  connect_timeout = 1s
+
+  endpoints {
+    locality {
+      endpoint "10.0.4.20:8081" {}
+    }
+  }
+}
+
+cluster "metrics_collector" {
+  type            = STATIC
+  connect_timeout = 2s
+
+  endpoints {
+    locality {
+      endpoint "10.0.5.30:9090" {}
+    }
+  }
+}
+
+# Re-formatted with extra comments, yet structurally identical to `before.ell` (no diff).
+cluster "auth_service" {
+  # Internal mTLS auth verifier
+  type            = STATIC
+  connect_timeout = 1s
+  lb_policy       = ROUND_ROBIN
+  health_check $shared_health_check
+
+  endpoints {
+    locality {
+      endpoint "10.0.2.10:9000" {}
+    }
+  }
+}

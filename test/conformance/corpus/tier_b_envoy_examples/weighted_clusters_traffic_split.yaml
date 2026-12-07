@@ -1,0 +1,90 @@
+static_resources:
+  listeners:
+    - name: canary_listener
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8080
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: canary_http
+                route_config:
+                  name: canary_routes
+                  virtual_hosts:
+                    - name: web_vh
+                      domains:
+                        - "www.example.com"
+                        - "example.com"
+                      routes:
+                        - name: force_https
+                          match:
+                            prefix: "/secure/"
+                          redirect:
+                            https_redirect: true
+                            response_code: MOVED_PERMANENTLY
+                        - name: legacy_redirect
+                          match:
+                            prefix: "/old-docs"
+                          redirect:
+                            path_redirect: "/docs"
+                            response_code: FOUND
+                        - name: canary_split
+                          match:
+                            prefix: "/api/"
+                          route:
+                            timeout: 15s
+                            weighted_clusters:
+                              clusters:
+                                - name: api_stable
+                                  weight: 90
+                                  response_headers_to_add:
+                                    - header:
+                                        key: x-track
+                                        value: stable
+                                      append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                                - name: api_canary
+                                  weight: 10
+                                  response_headers_to_add:
+                                    - header:
+                                        key: x-track
+                                        value: canary
+                                      append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - name: maintenance_fallback
+                          match:
+                            prefix: "/maintenance"
+                          direct_response:
+                            status: 503
+                            body:
+                              inline_string: "service temporarily unavailable\n"
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: api_stable
+      type: STATIC
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: api_stable
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 10.1.0.10
+                      port_value: 8080
+    - name: api_canary
+      type: STATIC
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: api_canary
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 10.1.0.11
+                      port_value: 8080

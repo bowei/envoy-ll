@@ -1,0 +1,52 @@
+listeners:
+  - name: snap_lis
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 8080
+    filter_chains:
+      - filters:
+          - name: envoy.filters.network.http_connection_manager
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+              stat_prefix: snap_http
+              rds:
+                route_config_name: snap_rc
+                config_source:
+                  ads: {}
+              http_filters:
+                - name: envoy.filters.http.router
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+routes:
+  - name: snap_rc
+    virtual_hosts:
+      - name: vh
+        domains:
+          - "*"
+        routes:
+          - match:
+              prefix: "/"
+            route:
+              cluster: snap_cluster
+clusters:
+  - name: snap_cluster
+    type: EDS
+    connect_timeout: 2s
+    eds_cluster_config:
+      eds_config:
+        ads: {}
+endpoints:
+  - cluster_name: snap_cluster
+    endpoints:
+      - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: 10.30.0.1
+                  port_value: 8080
+secrets:
+  - name: snap_secret
+    generic_secret:
+      secret:
+        inline_string: "snap-secret-val"

@@ -1,0 +1,69 @@
+node:
+  id: raw-merge-node
+  cluster: raw-merge-cluster
+stats_flush_interval: 10s
+static_resources:
+  listeners:
+    - name: raw_listener
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8443
+      stat_prefix: custom_listener_stat
+      filter_chains:
+        - name: chain_with_raw
+          transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              common_tls_context:
+                tls_params:
+                  cipher_suites:
+                    - ECDHE-ECDSA-AES128-GCM-SHA256
+                tls_certificates:
+                  - certificate_chain:
+                      filename: /etc/envoy/certs/server.crt
+                    private_key:
+                      filename: /etc/envoy/certs/server.key
+                alpn_protocols:
+                  - h2
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: raw_http
+                server_name: ell-edge
+                route_config:
+                  name: raw_routes
+                  virtual_hosts:
+                    - name: vh
+                      domains:
+                        - "*"
+                      routes:
+                        - match:
+                            prefix: "/"
+                          route:
+                            cluster: raw_backend
+                          metadata:
+                            filter_metadata:
+                              envoy.lb:
+                                canary: "true"
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: raw_backend
+      type: STRICT_DNS
+      connect_timeout: 3s
+      dns_lookup_family: V4_ONLY
+      respect_dns_ttl: true
+      load_assignment:
+        cluster_name: raw_backend
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 10.0.2.10
+                      port_value: 8080

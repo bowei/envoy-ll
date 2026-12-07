@@ -1,0 +1,33 @@
+static_resources:
+  listeners:
+    - name: udp_listener
+      address:
+        socket_address:
+          protocol: UDP
+          address: 0.0.0.0
+          port_value: 9001
+    - name: ipv6_compat_listener
+      address:
+        socket_address:
+          address: "::"
+          port_value: 9002
+          ipv4_compat: true
+    - name: pipe_mode_listener
+      address:
+        pipe:
+          path: /var/run/envoy/ingress.sock
+          mode: 438
+    - name: pipe_simple_listener
+      address:
+        pipe:
+          path: /var/run/envoy/simple.sock
+    - name: internal_listener
+      address:
+        envoy_internal_address:
+          server_listener_name: internal_ingress_server
+          endpoint_id: ep-1
+    - name: ipv6_shorthand_listener
+      address:
+        socket_address:
+          address: "::1"
+          port_value: 8080

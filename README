@@ -1,7 +1,111 @@
-Envoy little language
-=====================
+Envoy Little Language (ell)
+===========================
 
-Envoy configuration is extremely verbose (xDS).
+Envoy configuration (xDS) is notoriously verbose and deeply nested. Envoy
+Little Language (ell) is a compact, human-readable language and CLI tool for
+reading, writing, inspecting, and comparing Envoy xDS v3 configurations.
 
-Envoy little language is a little language that enables Envoy configuration to
-be read/written. Translation should be automatic (e.g. via a tool) and bidirectional.
+Translation between .ell files and Envoy xDS v3 formats (Bootstrap YAML/JSON,
+standalone resources, xDS snapshots, and Admin /config_dump) is automatic and
+bidirectional. Common Envoy structures use clean shorthand, built-in Envoy v3
+extensions are schema-aware, and custom or unknown extensions are preserved
+losslessly.
+
+Quick Start
+-----------
+
+Build the CLI (requires Go):
+
+  make build
+
+This builds bin/ell. Most file-based commands read from stdin when no file is
+given and write to stdout unless -o is specified. Run any command with --help
+for its full list of options:
+
+  ell --help
+  ell <command> --help
+
+Commands
+--------
+
+Translating configs:
+
+  decompile
+    Convert an Envoy xDS v3 file (YAML, JSON, xDS snapshot, or /config_dump)
+    into clean, canonical .ell. Input format is detected automatically.
+
+      ell decompile envoy.yaml -o envoy.ell
+
+  compile
+    Compile one or more .ell files into Envoy xDS v3 YAML or JSON (Bootstrap
+    YAML by default; also supports standalone resources and xDS snapshots).
+
+      ell compile envoy.ell -o envoy.yaml
+      ell compile envoy.ell --format xds-snapshot-yaml -o snapshot.yaml
+
+Working with .ell files:
+
+  fmt
+    Format .ell files into canonical style. Prints to stdout by default,
+    rewrites files in place with -w, or checks formatting with --check.
+
+      ell fmt -w envoy.ell
+      ell fmt --check envoy.ell
+
+  check
+    Validate .ell files for syntax, schema, and protobuf errors without
+    emitting output. Pass --validate-envoy to also run "envoy --mode validate"
+    against Bootstrap configs.
+
+      ell check envoy.ell
+      ell check --strict --validate-envoy envoy.ell
+
+  view
+    Render an .ell file with syntax highlighting in the terminal (supporting
+    color themes and line numbers), or export a standalone interactive HTML
+    viewer with collapsible blocks, cross-references, and embedded Envoy
+    proto documentation.
+
+      ell view -n envoy.ell
+      ell view --html -o envoy.html envoy.ell
+
+Inspecting and comparing:
+
+  inspect
+    Fetch live configuration from an Envoy Admin /config_dump endpoint or an
+    xDS ADS control plane and decompile it straight to .ell.
+
+      ell inspect --admin-url http://127.0.0.1:9901 -o live.ell
+      ell inspect --xds-server 127.0.0.1:18000 --node-id my-node
+
+  diff
+    Semantically compare any two Envoy configs (.ell or Envoy YAML/JSON, in
+    any combination), ignoring formatting, comments, and equivalent unit
+    spellings (such as 1m vs 60s). Outputs a text summary, JSON (--json), or
+    an interactive side-by-side HTML diff (--html).
+
+      ell diff before.ell after.ell
+      ell diff envoy.ell live.yaml
+      ell diff --html -o diff.html before.ell after.ell
+
+Exploring schemas and metadata:
+
+  schema
+    List built-in Envoy xDS v3 types or describe a type's fields along with a
+    starter .ell skeleton (also supports custom --descriptor-set files).
+
+      ell schema list envoy.extensions.filters.http
+      ell schema describe envoy.extensions.filters.http.buffer.v3.Buffer
+
+  version
+    Print the ell version, commit, Go toolchain version, and bundled Envoy
+    xDS API version.
+
+      ell version
+
+More Documentation
+------------------
+
+  docs/language-reference.html   Interactive language reference
+  examples/diff/                 Sample gateway upgrade diff walkthrough
+

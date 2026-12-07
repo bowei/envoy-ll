@@ -1,0 +1,55 @@
+static_resources:
+  listeners:
+    - name: dur_byte_listener
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8080
+      per_connection_buffer_limit_bytes: 65536
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: dur_byte
+                stream_idle_timeout: 0s
+                request_timeout: 1.500s
+                request_headers_timeout: 0.000250s
+                drain_timeout: 3600s
+                delayed_close_timeout: 0.000000001s
+                max_request_headers_kb: 64
+                route_config:
+                  name: dur_routes
+                  virtual_hosts:
+                    - name: vh
+                      domains:
+                        - "*"
+                      routes:
+                        - match:
+                            prefix: "/"
+                          route:
+                            cluster: dur_cluster
+                            timeout: 120s
+                            idle_timeout: 0.050s
+                http_filters:
+                  - name: envoy.filters.http.buffer
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer
+                      max_request_bytes: 1048576
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: dur_cluster
+      type: STATIC
+      connect_timeout: 0.500s
+      per_connection_buffer_limit_bytes: 1000
+      load_assignment:
+        cluster_name: dur_cluster
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 10.0.0.9
+                      port_value: 8080

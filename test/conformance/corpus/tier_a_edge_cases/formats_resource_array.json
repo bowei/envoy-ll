@@ -1,0 +1,43 @@
+[
+  {
+    "@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
+    "name": "json_array_rc",
+    "virtual_hosts": [
+      {
+        "name": "vh1",
+        "domains": ["api.internal"],
+        "routes": [
+          {
+            "match": { "prefix": "/api/" },
+            "route": { "cluster": "json_array_cluster" }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+    "name": "json_array_cluster",
+    "type": "STATIC",
+    "connect_timeout": "1s",
+    "load_assignment": {
+      "cluster_name": "json_array_cluster",
+      "endpoints": [
+        {
+          "lb_endpoints": [
+            {
+              "endpoint": {
+                "address": {
+                  "socket_address": {
+                    "address": "10.20.0.1",
+                    "port_value": 9000
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+]
