@@ -12,12 +12,14 @@ const SchemaVersion = 1
 // canonical protobuf full names (without any "type.googleapis.com/" prefix),
 // along with optional ELL language-level construct documentation.
 type DocIndex struct {
-	SchemaVersion int                    `json:"schema_version"`
-	EnvoyVersion  string                 `json:"envoy_version,omitempty"`
-	Sources       map[string]string      `json:"sources,omitempty"`
-	Messages      map[string]*MessageDoc `json:"messages,omitempty"`
-	Enums         map[string]*EnumDoc    `json:"enums,omitempty"`
-	Language      map[string]*LangDoc    `json:"language,omitempty"`
+	SchemaVersion int                          `json:"schema_version"`
+	EnvoyVersion  string                       `json:"envoy_version,omitempty"`
+	Sources       map[string]string            `json:"sources,omitempty"`
+	Messages      map[string]*MessageDoc       `json:"messages,omitempty"`
+	Enums         map[string]*EnumDoc          `json:"enums,omitempty"`
+	Language      map[string]*LangDoc          `json:"language,omitempty"`
+	Sugars        map[string]*SugarDoc         `json:"sugars,omitempty"`
+	FieldHints    map[string]map[string]string `json:"field_hints,omitempty"`
 }
 
 // LangDoc describes an ELL language-level construct (directive, keyword,
@@ -27,6 +29,42 @@ type LangDoc struct {
 	Category string `json:"category,omitempty"`
 	Syntax   string `json:"syntax,omitempty"`
 	Doc      string `json:"doc"`
+	Sugar    string `json:"sugar,omitempty"`
+}
+
+// SugarDoc describes an ELL syntactic sugar transformation that removes
+// protobuf nesting, wrapper boilerplate, or redundancy.
+type SugarDoc struct {
+	ID          string      `json:"id"`
+	Kind        string      `json:"kind"`                   // "flatten" | "unwrap" | "folded_header" | "dotted_key" | "alias" | "shorthand" | "synthetic" | "literal"
+	Tier        string      `json:"tier"`                   // "A" | "B" | "C" (drives card density in drawer)
+	Badge       string      `json:"badge"`                  // concise pill, e.g. "Flattens 4 levels", "Unwraps Any", "Field alias"
+	Title       string      `json:"title,omitempty"`        // heading when rendered standalone (synthetic blocks / literals)
+	ELLName     string      `json:"ell_name,omitempty"`     // ELL identifier (for "written as" chip when != proto field/message name)
+	ELLForm     string      `json:"ell_form,omitempty"`     // concise ELL form for Density A inline mapping strip
+	ProtoForm   string      `json:"proto_form,omitempty"`   // concise target summary for Density A inline mapping strip
+	Summary     string      `json:"summary"`                // 1-2 sentence explanation (supports inline markdown)
+	Path        []SugarStep `json:"path,omitempty"`         // clickable proto nesting ladder from enclosing message to target
+	Mappings    []SugarMap  `json:"mappings,omitempty"`     // flattened member table (Density C)
+	ExampleELL  string      `json:"example_ell,omitempty"`  // compact ELL snippet
+	ExampleYAML string      `json:"example_yaml,omitempty"` // equivalent desugared Envoy xDS YAML snippet
+	Fallback    string      `json:"fallback,omitempty"`     // guard / fallback rule (supports inline markdown)
+}
+
+// SugarStep is one hop in the proto hierarchy collapsed by a sugar rule.
+type SugarStep struct {
+	Field  string `json:"field,omitempty"`  // proto field name, e.g. "common_tls_context"
+	Type   string `json:"type,omitempty"`   // canonical proto FQN (clickable link when present in Messages/Enums)
+	Note   string `json:"note,omitempty"`   // e.g. "Any wrapper", `sets name = "envoy.filters.http.router"`
+	Target bool   `json:"target,omitempty"` // highlights the active leaf/target step
+}
+
+// SugarMap maps one flattened ELL member inside a sugared container block to its proto target.
+type SugarMap struct {
+	ELL       string `json:"ell"`
+	ProtoPath string `json:"proto_path"`
+	Type      string `json:"type,omitempty"`
+	Field     string `json:"field,omitempty"`
 }
 
 // MessageDoc holds documentation and field/oneof metadata for one protobuf message.

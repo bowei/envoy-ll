@@ -35,6 +35,7 @@ type parsedHTMLStats struct {
 	backrefsFor  []string
 	toggleRefs   []string
 	backrefsJSON map[string]diffBackrefGroup
+	dataflowJSON *dataflowGraph
 	inlineJS     string
 }
 
@@ -97,6 +98,12 @@ func validateDiffHTMLDocument(t *testing.T, htmlDoc string) parsedHTMLStats {
 				if _, err := protodocs.UnmarshalJSON([]byte(body)); err != nil {
 					t.Fatalf("invalid #ell-protodocs JSON: %v", err)
 				}
+			} else if strings.Contains(openTag, `id="ell-dataflow"`) {
+				var df dataflowGraph
+				if err := json.Unmarshal([]byte(body), &df); err != nil {
+					t.Fatalf("invalid #ell-dataflow JSON: %v\nbody: %s", err, body)
+				}
+				stats.dataflowJSON = &df
 			} else if !strings.Contains(openTag, `type="application/json"`) {
 				stats.inlineJS += body + "\n"
 			}
@@ -206,7 +213,76 @@ func validateDiffHTMLDocument(t *testing.T, htmlDoc string) parsedHTMLStats {
 		}
 	}
 
+	if stats.dataflowJSON == nil {
+		t.Errorf("missing #ell-dataflow JSON payload in document")
+	} else {
+		validateDataflowGraphIntegrity(t, stats.dataflowJSON, stats.ids)
+	}
+
 	return stats
+}
+
+func validateDataflowGraphIntegrity(t *testing.T, df *dataflowGraph, domIDs map[string]int) {
+	t.Helper()
+	nodeIDs := make(map[string]map[string]bool, len(df.Nodes))
+	subIDs := make(map[string]bool)
+	for _, n := range df.Nodes {
+		if n.ID == "" {
+			t.Errorf("#ell-dataflow node missing ID: %+v", n)
+			continue
+		}
+		if _, dup := nodeIDs[n.ID]; dup {
+			t.Errorf("#ell-dataflow duplicate node ID %q", n.ID)
+		}
+		subs := make(map[string]bool, len(n.SubNodes))
+		nodeIDs[n.ID] = subs
+		if n.Anchor != "" && domIDs[n.Anchor] == 0 {
+			t.Errorf("#ell-dataflow node %q (%s %q) anchor %q has no matching DOM id", n.ID, n.Kind, n.Name, n.Anchor)
+		}
+		for _, ra := range n.RefAnchors {
+			if ra != "" && domIDs[ra] == 0 {
+				t.Errorf("#ell-dataflow node %q refAnchor %q has no matching DOM id", n.ID, ra)
+			}
+		}
+		for _, sn := range n.SubNodes {
+			if sn.ID == "" {
+				t.Errorf("#ell-dataflow node %q has sub-node with empty ID", n.ID)
+				continue
+			}
+			if subIDs[sn.ID] {
+				t.Errorf("#ell-dataflow duplicate sub-node ID %q", sn.ID)
+			}
+			subIDs[sn.ID] = true
+			subs[sn.ID] = true
+			if sn.Anchor != "" && domIDs[sn.Anchor] == 0 {
+				t.Errorf("#ell-dataflow sub-node %q (%s %q on %q) anchor %q has no matching DOM id", sn.ID, sn.Kind, sn.Label, n.Name, sn.Anchor)
+			}
+		}
+	}
+	edgeIDs := make(map[string]bool, len(df.Edges))
+	for _, e := range df.Edges {
+		if e.ID == "" {
+			t.Errorf("#ell-dataflow edge missing ID: %+v", e)
+		} else if edgeIDs[e.ID] {
+			t.Errorf("#ell-dataflow duplicate edge ID %q", e.ID)
+		}
+		edgeIDs[e.ID] = true
+		fromSubs, okFrom := nodeIDs[e.FromNode]
+		if !okFrom {
+			t.Errorf("#ell-dataflow edge %q references unknown fromNode %q", e.ID, e.FromNode)
+		} else if e.FromSub != "" && !fromSubs[e.FromSub] {
+			t.Errorf("#ell-dataflow edge %q references unknown fromSub %q on node %q", e.ID, e.FromSub, e.FromNode)
+		}
+		toSubs, okTo := nodeIDs[e.ToNode]
+		if !okTo {
+			t.Errorf("#ell-dataflow edge %q references unknown toNode %q", e.ID, e.ToNode)
+		} else if e.ToSub != "" && !toSubs[e.ToSub] {
+			t.Errorf("#ell-dataflow edge %q references unknown toSub %q on node %q", e.ID, e.ToSub, e.ToNode)
+		}
+		if e.Anchor != "" && domIDs[e.Anchor] == 0 {
+			t.Errorf("#ell-dataflow edge %q (%s %s->%s) anchor %q has no matching DOM id", e.ID, e.Kind, e.FromNode, e.ToNode, e.Anchor)
+		}
+	}
 }
 
 func parseAndDiff(t *testing.T, leftSrc, rightSrc string) *elldiff.DocumentDiff {

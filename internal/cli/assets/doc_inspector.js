@@ -755,4 +755,17 @@
       closeDocDrawer();
     }
   });
+
+  if (typeof window !== "undefined") {
+    window.__ellOpenProtoDoc = function(typeName) {
+      if (!typeName) return;
+      if (protoDocsData.enums[typeName]) {
+        openDocView({ kind: "enum", type: typeName }, true);
+      } else if (protoDocsData.messages[typeName]) {
+        openDocView({ kind: "message", type: typeName }, true);
+      } else {
+        openDocView({ kind: "index" }, true);
+      }
+    };
+  }
 })();

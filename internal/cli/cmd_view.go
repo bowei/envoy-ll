@@ -185,7 +185,7 @@ Render a syntax-highlighted view of an .ell file (or stdin when omitted / '-')
 using ANSI console colors or as a standalone interactive HTML document.
 
 Flags:
-  --html                Render standalone HTML with collapsible sections, in-file links, and Envoy proto docs
+  --html                Render standalone HTML with collapsible sections, in-file links, dataflow graph, and Envoy proto docs
   --descriptor-set <pb> Additional FileDescriptorSet .pb with source info for custom proto docs (repeatable, --html only)
   -o <path>             Write output atomically to path (default: stdout)
   --theme <name>        Color theme: dark, light, monokai, nord, solarized, ansi16

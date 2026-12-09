@@ -33,7 +33,7 @@ Flags:
   --left-format <fmt>           Left input format: auto, ell, or WireFormat (default: auto)
   --right-format <fmt>          Right input format: auto, ell, or WireFormat (default: auto)
   --descriptor-set <pb>         Additional FileDescriptorSet .pb file (repeatable)
-  --html                        Emit standalone interactive HTML structural diff
+  --html                        Emit standalone interactive HTML structural diff with dataflow graph and proto docs
   -o <path>                     Write diff output atomically to path (default: stdout)
   --theme <name>                Color theme for --html: dark, light, monokai, nord, solarized, ansi16
                                 (default: $ELL_THEME or dark)

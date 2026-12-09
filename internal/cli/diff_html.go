@@ -674,6 +674,7 @@ type diffBackrefSlot struct {
 type diffHTMLRenderer struct {
 	syms            *diffSymbolIndex
 	docSess         *docSession
+	dfAnchors       *dfAnchorRegistry
 	buf             *strings.Builder
 	foldDepth       int
 	inWeightedClus  bool
@@ -688,10 +689,11 @@ type diffHTMLRenderer struct {
 	emittedDefs     map[string]bool
 }
 
-func newDiffHTMLRenderer(syms *diffSymbolIndex, docSess *docSession) *diffHTMLRenderer {
+func newDiffHTMLRenderer(syms *diffSymbolIndex, docSess *docSession, dfAnchors *dfAnchorRegistry) *diffHTMLRenderer {
 	return &diffHTMLRenderer{
 		syms:        syms,
 		docSess:     docSess,
+		dfAnchors:   dfAnchors,
 		buf:         new(strings.Builder),
 		emittedDefs: make(map[string]bool),
 	}
@@ -746,11 +748,28 @@ func (r *diffHTMLRenderer) claimDefID(d *diffDef) string {
 	if d == nil || d.anchor == "" {
 		return ""
 	}
-	if r.emittedDefs[d.anchor] {
+	return r.claimID(d.anchor)
+}
+
+func (r *diffHTMLRenderer) claimID(id string) string {
+	if id == "" || r.emittedDefs[id] {
 		return ""
 	}
-	r.emittedDefs[d.anchor] = true
-	return d.anchor
+	r.emittedDefs[id] = true
+	return id
+}
+
+func (r *diffHTMLRenderer) resolveItemDFAnchor(it *elldiff.ItemDiff, item syntax.Item) string {
+	if id := r.dfAnchors.lookupItem(it); id != "" {
+		return id
+	}
+	switch n := item.(type) {
+	case *syntax.Block:
+		return r.dfAnchors.lookupBlock(n)
+	case *syntax.Attribute:
+		return r.dfAnchors.lookupAttr(n)
+	}
+	return ""
 }
 
 func (r *diffHTMLRenderer) recordBackrefSlotAt(offset int, defID string) {
@@ -1377,7 +1396,11 @@ func (r *diffHTMLRenderer) renderModifiedItem(it *elldiff.ItemDiff, depth int, i
 			// Scalar / wholesale modified attribute (e.g. %type_alias entry or scalar attr):
 			// Attach unique defID on the enclosing .diff-node.diff-modified and splice backref badge once on B line.
 			defID := r.claimDefID(def)
-			r.openNodeDiv(elldiff.Modified, allowHunk, defID)
+			anchorID := defID
+			if anchorID == "" {
+				anchorID = r.claimID(r.resolveItemDFAnchor(it, ra))
+			}
+			r.openNodeDiv(elldiff.Modified, allowHunk, anchorID)
 			prevKey := r.attrKey
 			r.attrKey = la.KeyName()
 			r.renderCSTAttribute(la, nil, lineRemoved, la.Span.Start.Line, 0, 0, false, depth, indent, "", "", suffixHTML)
@@ -1391,8 +1414,12 @@ func (r *diffHTMLRenderer) renderModifiedItem(it *elldiff.ItemDiff, depth int, i
 		// Container-modified attribute: keep single key = prefix on opening line and diff the container value.
 		r.openNodeDiv(elldiff.Modified, false, "")
 		defID := r.claimDefID(def)
+		anchorID := defID
+		if anchorID == "" {
+			anchorID = r.claimID(r.resolveItemDFAnchor(it, ra))
+		}
 		var pfx strings.Builder
-		r.writeInlineToken(&pfx, &ra.Key, roleKey, lineCtx, la.Span.Start.Line, ra.Span.Start.Line, defID, nil, "", "")
+		r.writeInlineToken(&pfx, &ra.Key, roleKey, lineCtx, la.Span.Start.Line, ra.Span.Start.Line, anchorID, nil, "", "")
 		pfx.WriteByte(' ')
 		writeEscapedSpan(&pfx, "tok-punct", "=")
 		pfx.WriteByte(' ')
@@ -1493,8 +1520,12 @@ func (r *diffHTMLRenderer) renderModifiedItem(it *elldiff.ItemDiff, depth int, i
 			r.emitSimpleLine(lineRemoved, lb.Span.Start.Line, 0, indent, oldHdr.String(), "", allowHunk)
 
 			defID := r.claimDefID(def)
+			anchorID := defID
+			if anchorID == "" {
+				anchorID = r.claimID(r.resolveItemDFAnchor(it, rb))
+			}
 			var newHdr strings.Builder
-			r.writeBlockHeader(&newHdr, rb, lineAdded, 0, rb.Span.Start.Line, depth, defID)
+			r.writeBlockHeader(&newHdr, rb, lineAdded, 0, rb.Span.Start.Line, depth, anchorID)
 			newHdr.WriteString(` <span class="tok-punct">{}</span>`)
 			newHdr.WriteString(suffixHTML)
 			r.emitSimpleLine(lineAdded, 0, rb.Span.Start.Line, indent, newHdr.String(), defID, false)
@@ -1505,6 +1536,10 @@ func (r *diffHTMLRenderer) renderModifiedItem(it *elldiff.ItemDiff, depth int, i
 		// Normal Modified block with Children (and possibly HeaderChanged == true):
 		r.openNodeDiv(elldiff.Modified, false, "")
 		defID := r.claimDefID(def)
+		anchorID := defID
+		if anchorID == "" {
+			anchorID = r.claimID(r.resolveItemDFAnchor(it, rb))
+		}
 
 		headLK := lineCtx
 		headLA := lb.Span.Start.Line
@@ -1522,7 +1557,7 @@ func (r *diffHTMLRenderer) renderModifiedItem(it *elldiff.ItemDiff, depth int, i
 		}
 
 		var newHdr strings.Builder
-		r.writeBlockHeader(&newHdr, rb, headLK, headLA, headLB, depth, defID)
+		r.writeBlockHeader(&newHdr, rb, headLK, headLA, headLB, depth, anchorID)
 		newHdr.WriteByte(' ')
 
 		pushed := false
@@ -2071,9 +2106,13 @@ func (r *diffHTMLRenderer) renderCSTItem(
 			def = r.syms.attrDef[it]
 		}
 		defID := r.claimDefID(def)
+		anchorID := defID
+		if anchorID == "" {
+			anchorID = r.claimID(r.dfAnchors.lookupAttr(it))
+		}
 		prevKey := r.attrKey
 		r.attrKey = it.KeyName()
-		r.renderCSTAttribute(it, leftPeer, lk, lineA, lineB, lineOff, hasOff, depth, indent, defID, defID, suffixHTML)
+		r.renderCSTAttribute(it, leftPeer, lk, lineA, lineB, lineOff, hasOff, depth, indent, anchorID, defID, suffixHTML)
 		r.attrKey = prevKey
 
 	case *syntax.LetDecl:
@@ -2181,11 +2220,15 @@ func (r *diffHTMLRenderer) renderCSTBlock(
 	suffixHTML string,
 ) {
 	defID := r.claimDefID(def)
+	anchorID := defID
+	if anchorID == "" {
+		anchorID = r.claimID(r.dfAnchors.lookupBlock(blk))
+	}
 
 	// Block with $var body reference (single line)
 	if !blk.BodyRef.IsZero() {
 		var sb strings.Builder
-		r.writeBlockHeader(&sb, blk, lk, lineA, lineB, depth, defID)
+		r.writeBlockHeader(&sb, blk, lk, lineA, lineB, depth, anchorID)
 		sb.WriteByte(' ')
 		varName := syntax.VarName(blk.BodyRef)
 		target := r.syms.lookupTarget("let", varName, lk.refChange())
@@ -2202,7 +2245,7 @@ func (r *diffHTMLRenderer) renderCSTBlock(
 	// Empty block `{}` (single line)
 	if len(blk.Items) == 0 {
 		var sb strings.Builder
-		r.writeBlockHeader(&sb, blk, lk, lineA, lineB, depth, defID)
+		r.writeBlockHeader(&sb, blk, lk, lineA, lineB, depth, anchorID)
 		sb.WriteString(` <span class="tok-punct">{}</span>`)
 		sb.WriteString(suffixHTML)
 		r.emitSimpleLine(lk, lineA, lineB, indent, sb.String(), defID, false)
@@ -2210,7 +2253,7 @@ func (r *diffHTMLRenderer) renderCSTBlock(
 	}
 
 	var hdr strings.Builder
-	r.writeBlockHeader(&hdr, blk, lk, lineA, lineB, depth, defID)
+	r.writeBlockHeader(&hdr, blk, lk, lineA, lineB, depth, anchorID)
 	hdr.WriteByte(' ')
 
 	pushed := false
@@ -2272,7 +2315,8 @@ func (r *diffHTMLRenderer) renderCSTObjectEntry(
 		leftVal = leftPeer.Value
 	}
 	var pfx strings.Builder
-	r.writeInlineToken(&pfx, &ent.Key, roleKey, lk, lineA, lineB, "", nil, "", "")
+	entID := r.claimID(r.dfAnchors.lookupEntry(ent))
+	r.writeInlineToken(&pfx, &ent.Key, roleKey, lk, lineA, lineB, entID, nil, "", "")
 	pfx.WriteByte(' ')
 	writeEscapedSpan(&pfx, "tok-punct", "=")
 	pfx.WriteByte(' ')
@@ -2680,7 +2724,8 @@ func (r *diffHTMLRenderer) writeInlineExpr(b *strings.Builder, expr syntax.Expr,
 				b.WriteByte(' ')
 			}
 			ent := &e.Entries[i]
-			r.writeInlineToken(b, &ent.Key, roleKey, lk, lineA, lineB, "", nil, "", "")
+			entID := r.claimID(r.dfAnchors.lookupEntry(ent))
+			r.writeInlineToken(b, &ent.Key, roleKey, lk, lineA, lineB, entID, nil, "", "")
 			b.WriteByte(' ')
 			writeEscapedSpan(b, "tok-punct", "=")
 			b.WriteByte(' ')
@@ -3037,14 +3082,16 @@ func renderHTMLDiff(diff *elldiff.DocumentDiff, opts diffHTMLOptions) string {
 	}
 
 	syms := collectDiffSymbols(diff)
+	dfGraph, dfAnchors := extractDiffDataflow(diff, syms)
 	docSess := newDiffDocSession(diff, docs)
-	r := newDiffHTMLRenderer(syms, docSess)
+	r := newDiffHTMLRenderer(syms, docSess, dfAnchors)
 	r.renderDocument(diff)
 	codeHTML := spliceDiffBackrefBadges(r.buf.String(), r.backrefSlots, syms)
 	outlineHTML := buildDiffOutlineHTML(syms)
 	statusHTML := buildToolbarStatusHTML(diff, opts, len(syms.outline), r.linkCount)
 
 	protoDocsJSONBytes := docSess.MarshalPrunedJSON()
+	dataflowJSONBytes := dfGraph.MarshalJSONBytes()
 
 	// Build backreferences JSON payload for the floating popover.
 	// encoding/json.Marshal escapes '<', '>', '&' as \u003c/\u003e/\u0026.
@@ -3492,6 +3539,8 @@ a.sym-ref[data-target-diff="added"] { text-decoration-color: var(--diff-add-bord
 
 `)
 	doc.WriteString(docInspectorCSS)
+	doc.WriteString("\n")
+	doc.WriteString(dataflowGraphCSS)
 	doc.WriteString(`
 @media (max-width: 780px) {
   .sidebar { width: 220px; }
@@ -3527,6 +3576,9 @@ a.sym-ref[data-target-diff="added"] { text-decoration-color: var(--diff-add-bord
     <button id="btn-collapse-all" type="button">Collapse All</button>
     <button id="btn-line-nums" type="button">Line Numbers</button>
     `)
+	writeDataflowToolbarButton(&doc, dfGraph)
+	doc.WriteString(`
+    `)
 	writeDocToolbarButton(&doc)
 	doc.WriteString(`
     <select id="sel-theme" aria-label="Color theme">`)
@@ -3558,6 +3610,9 @@ a.sym-ref[data-target-diff="added"] { text-decoration-color: var(--diff-add-bord
 	writeDocDrawerHTML(&doc, "diff")
 	doc.WriteString(`
   </div>
+`)
+	writeDataflowPanelHTML(&doc, "diff")
+	doc.WriteString(`
 </div>
 <div id="backref-popover" class="backref-popover hidden" role="dialog" aria-label="Backreferences">
   <div class="backref-popover-head">
@@ -3571,6 +3626,8 @@ a.sym-ref[data-target-diff="added"] { text-decoration-color: var(--diff-add-bord
 	doc.WriteString(`</script>
 `)
 	writeProtoDocsScript(&doc, protoDocsJSONBytes)
+	doc.WriteString("\n")
+	writeDataflowScript(&doc, dataflowJSONBytes)
 	doc.WriteString(`
 <script>
 `)
@@ -3604,6 +3661,8 @@ a.sym-ref[data-target-diff="added"] { text-decoration-color: var(--diff-add-bord
   let activePopoverBtn = null;
   const backStack = [];
   const fwdStack = [];
+  const navListeners = [];
+  const modeListeners = [];
   let currentAnchor = (typeof location !== "undefined" && location.hash && location.hash.length > 1) ? location.hash.slice(1) : "";
   let currentChangeIdx = -1;
 
@@ -3728,6 +3787,7 @@ a.sym-ref[data-target-diff="added"] { text-decoration-color: var(--diff-add-bord
       emptyBanner.classList.toggle("hidden", !(changesOnly && !hasChanges));
     }
     applyOutlineFilters();
+    modeListeners.forEach(function(fn) { try { fn(changesOnly ? "changes" : "full"); } catch (_) {} });
   }
 
   function closePopover() {
@@ -3827,6 +3887,7 @@ a.sym-ref[data-target-diff="added"] { text-decoration-color: var(--diff-add-bord
     expandAncestors(el);
     flashElement(el);
     currentAnchor = id;
+    navListeners.forEach(function(fn) { try { fn(id); } catch (_) {} });
   }
 
   function navigateTo(targetId, originId) {
@@ -3999,11 +4060,30 @@ a.sym-ref[data-target-diff="added"] { text-decoration-color: var(--diff-add-bord
     filterInput.addEventListener("input", applyOutlineFilters);
   }
 
+  if (typeof window !== "undefined") {
+    window.__ellNav = {
+      navigateTo: navigateTo,
+      jumpToTarget: jumpToTarget,
+      getCurrentAnchor: function() { return currentAnchor; },
+      onNavigate: function(fn) { if (typeof fn === "function") navListeners.push(fn); },
+      onDiffModeChange: function(fn) { if (typeof fn === "function") modeListeners.push(fn); },
+      openProtoDoc: function(typeName) {
+        if (typeof window.__ellOpenProtoDoc === "function") window.__ellOpenProtoDoc(typeName);
+      }
+    };
+    if (typeof window.dispatchEvent === "function" && typeof Event === "function") {
+      window.dispatchEvent(new Event("ell:nav-ready"));
+    }
+  }
+
   updateNavButtons();
   if (currentAnchor) {
     jumpToTarget(currentAnchor);
   }
 })();
+`)
+	doc.WriteString(dataflowGraphJS)
+	doc.WriteString(`
 </script>
 </body>
 </html>

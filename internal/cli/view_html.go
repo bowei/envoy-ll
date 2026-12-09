@@ -337,6 +337,7 @@ func (idx *htmlSymbolIndex) lookupStringRef(kind stringRefKind, val string) stri
 type htmlRenderer struct {
 	syms            *htmlSymbolIndex
 	docSess         *docSession
+	dfAnchors       *dfAnchorRegistry
 	buf             strings.Builder
 	lineNo          int
 	atLineStart     bool
@@ -349,10 +350,11 @@ type htmlRenderer struct {
 	backrefSlots    []backrefSlot
 }
 
-func newHTMLRenderer(syms *htmlSymbolIndex, docSess *docSession) *htmlRenderer {
+func newHTMLRenderer(syms *htmlSymbolIndex, docSess *docSession, dfAnchors *dfAnchorRegistry) *htmlRenderer {
 	return &htmlRenderer{
 		syms:        syms,
 		docSess:     docSess,
+		dfAnchors:   dfAnchors,
 		lineNo:      1,
 		atLineStart: true,
 	}
@@ -686,17 +688,21 @@ func (r *htmlRenderer) writeFoldedDelimiter(openTok, closeTok *syntax.Token, emi
 func (r *htmlRenderer) writeItem(item syntax.Item, depth int) {
 	switch it := item.(type) {
 	case *syntax.Attribute:
-		defID := r.syms.attrAnchor[it]
+		symDefID := r.syms.attrAnchor[it]
+		anchorID := symDefID
+		if anchorID == "" {
+			anchorID = r.dfAnchors.lookupAttr(it)
+		}
 		keySlot := ""
 		valSlot := ""
-		if defID != "" {
+		if symDefID != "" {
 			if _, ok := it.Value.(*syntax.LiteralExpr); ok {
-				valSlot = defID
+				valSlot = symDefID
 			} else {
-				keySlot = defID
+				keySlot = symDefID
 			}
 		}
-		r.writeTokenFull(&it.Key, roleKey, defID, "", "", "", keySlot)
+		r.writeTokenFull(&it.Key, roleKey, anchorID, "", "", "", keySlot)
 		r.writeToken(&it.Equals, rolePunct)
 		refKind := refKindForAttrKey(it.KeyName())
 		if refKind == strRefNone && r.inStringValType && it.KeyName() == "value" {
@@ -731,7 +737,11 @@ func (r *htmlRenderer) writeItem(item syntax.Item, depth int) {
 		}
 
 	case *syntax.Block:
-		defID := r.syms.blockAnchor[it]
+		symDefID := r.syms.blockAnchor[it]
+		anchorID := symDefID
+		if anchorID == "" {
+			anchorID = r.dfAnchors.lookupBlock(it)
+		}
 		typeRole := roleBlockType
 		if it.Type.Kind == syntax.TokenDirective {
 			typeRole = roleDirective
@@ -739,10 +749,10 @@ func (r *htmlRenderer) writeItem(item syntax.Item, depth int) {
 			typeRole = roleKeyword
 		}
 		typeSlot := ""
-		if defID != "" && len(it.Labels) == 0 {
-			typeSlot = defID
+		if symDefID != "" && len(it.Labels) == 0 {
+			typeSlot = symDefID
 		}
-		r.writeTokenFull(&it.Type, typeRole, defID, "", "", "", typeSlot)
+		r.writeTokenFull(&it.Type, typeRole, anchorID, "", "", "", typeSlot)
 
 		lblRole := roleLabel
 		if isTypeKeywordBlock(it.Type.Raw) {
@@ -773,8 +783,8 @@ func (r *htmlRenderer) writeItem(item syntax.Item, depth int) {
 				}
 			}
 			lblSlot := ""
-			if defID != "" && i == len(it.Labels)-1 {
-				lblSlot = defID
+			if symDefID != "" && i == len(it.Labels)-1 {
+				lblSlot = symDefID
 			}
 			r.writeTokenFull(lbl, role, "", refID, refTitle, refSnippet, lblSlot)
 		}
@@ -914,7 +924,8 @@ func (r *htmlRenderer) writeExpr(expr syntax.Expr, refKind stringRefKind) {
 		r.writeFoldedDelimiter(&e.LBrace, &e.RBrace, func() {
 			for i := range e.Entries {
 				ent := &e.Entries[i]
-				r.writeToken(&ent.Key, roleKey)
+				entID := r.dfAnchors.lookupEntry(ent)
+				r.writeTokenFull(&ent.Key, roleKey, entID, "", "", "", "")
 				r.writeToken(&ent.Equals, rolePunct)
 				prevKey := r.attrKey
 				r.attrKey = ent.KeyName()
@@ -1039,8 +1050,9 @@ func renderHTMLELLWithDocs(file *syntax.File, title string, themeName string, sh
 		themeName = "dark"
 	}
 	syms := collectHTMLSymbols(file)
+	dfGraph, dfAnchors := extractFileDataflow(file, syms)
 	docSess := newFileDocSession(file, docs)
-	r := newHTMLRenderer(syms, docSess)
+	r := newHTMLRenderer(syms, docSess, dfAnchors)
 	if file != nil {
 		for _, item := range file.Items {
 			r.writeItem(item, 0)
@@ -1054,6 +1066,7 @@ func renderHTMLELLWithDocs(file *syntax.File, title string, themeName string, sh
 	}
 
 	protoDocsJSONBytes := docSess.MarshalPrunedJSON()
+	dataflowJSONBytes := dfGraph.MarshalJSONBytes()
 
 	// Build outline sidebar HTML grouped by category in canonical order.
 	var outlineBuf strings.Builder
@@ -1435,6 +1448,8 @@ a.sym-ref:hover { text-decoration-style: solid; background: var(--flash); }
 
 `)
 	doc.WriteString(docInspectorCSS)
+	doc.WriteString("\n")
+	doc.WriteString(dataflowGraphCSS)
 	doc.WriteString(`
 @media (max-width: 780px) {
   .sidebar { width: 200px; }
@@ -1457,6 +1472,9 @@ a.sym-ref:hover { text-decoration-style: solid; background: var(--flash); }
     <button id="btn-collapse-top" type="button" title="Collapse top-level blocks">Collapse Top</button>
     <button id="btn-collapse-all" type="button">Collapse All</button>
     <button id="btn-line-nums" type="button">Line Numbers</button>
+    `)
+	writeDataflowToolbarButton(&doc, dfGraph)
+	doc.WriteString(`
     `)
 	writeDocToolbarButton(&doc)
 	doc.WriteString(`
@@ -1484,6 +1502,9 @@ a.sym-ref:hover { text-decoration-style: solid; background: var(--flash); }
 	writeDocDrawerHTML(&doc, "file")
 	doc.WriteString(`
   </div>
+`)
+	writeDataflowPanelHTML(&doc, "view")
+	doc.WriteString(`
 </div>
 <div id="backref-popover" class="backref-popover hidden" role="dialog" aria-label="Backreferences">
   <div class="backref-popover-head">
@@ -1497,6 +1518,8 @@ a.sym-ref:hover { text-decoration-style: solid; background: var(--flash); }
 	doc.WriteString(`</script>
 `)
 	writeProtoDocsScript(&doc, protoDocsJSONBytes)
+	doc.WriteString("\n")
+	writeDataflowScript(&doc, dataflowJSONBytes)
 	doc.WriteString(`
 <script>
 `)
@@ -1522,6 +1545,7 @@ a.sym-ref:hover { text-decoration-style: solid; background: var(--flash); }
   let activePopoverBtn = null;
   const backStack = [];
   const fwdStack = [];
+  const navListeners = [];
   let currentAnchor = location.hash.length > 1 ? location.hash.slice(1) : "";
 
   function updateNavButtons() {
@@ -1644,6 +1668,7 @@ a.sym-ref:hover { text-decoration-style: solid; background: var(--flash); }
     el.classList.add("jump-flash");
     setTimeout(function() { el.classList.remove("jump-flash"); }, 1400);
     currentAnchor = id;
+    navListeners.forEach(function(fn) { try { fn(id); } catch (_) {} });
   }
 
   function navigateTo(targetId, originId) {
@@ -1779,11 +1804,29 @@ a.sym-ref:hover { text-decoration-style: solid; background: var(--flash); }
     });
   }
 
+  if (typeof window !== "undefined") {
+    window.__ellNav = {
+      navigateTo: navigateTo,
+      jumpToTarget: jumpToTarget,
+      getCurrentAnchor: function() { return currentAnchor; },
+      onNavigate: function(fn) { if (typeof fn === "function") navListeners.push(fn); },
+      openProtoDoc: function(typeName) {
+        if (typeof window.__ellOpenProtoDoc === "function") window.__ellOpenProtoDoc(typeName);
+      }
+    };
+    if (typeof window.dispatchEvent === "function" && typeof Event === "function") {
+      window.dispatchEvent(new Event("ell:nav-ready"));
+    }
+  }
+
   updateNavButtons();
   if (location.hash.length > 1) {
     jumpToTarget(location.hash.slice(1));
   }
 })();
+`)
+	doc.WriteString(dataflowGraphJS)
+	doc.WriteString(`
 </script>
 </body>
 </html>
