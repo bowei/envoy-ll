@@ -2,13 +2,16 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
 	"html"
 	"sort"
 	"strings"
 
 	"github.com/envoy-little-lang/ell/internal/diag"
 	"github.com/envoy-little-lang/ell/internal/elldiff"
+	"github.com/envoy-little-lang/ell/internal/ir"
 	"github.com/envoy-little-lang/ell/internal/protodocs"
+	"github.com/envoy-little-lang/ell/internal/schema"
 	"github.com/envoy-little-lang/ell/internal/syntax"
 )
 
@@ -37,15 +40,21 @@ func loadProtoDocs(descriptorSets []string) (*protodocs.DocIndex, []diag.Diagnos
 // or an ELL language-level construct to attach to an HTML token via data-doc-*
 // attributes.
 type docRef struct {
-	Type    string   // canonical proto message or enum full name
-	Field   string   // optional field name on Type (when Type is a message)
-	EnumVal string   // optional enum value name on Type (when Type is an enum)
-	Present []string // sorted canonical proto field names set in this struct/field instance
-	Lang    string   // ELL language-level construct key (e.g. "%type_alias", "%let", "typed", "sds")
+	Type     string   // canonical proto message or enum full name
+	Field    string   // optional field name on Type (when Type is a message)
+	EnumVal  string   // optional enum value name on Type (when Type is an enum)
+	Present  []string // sorted canonical proto field names set in this struct/field instance
+	Lang     string   // ELL language-level construct key (e.g. "%type_alias", "%let", "typed", "sds")
+	Sugar    string   // optional ELL sugar transformation ID (key into DocIndex.Sugars)
+	SugarVal string   // optional compact instance payload for live expansion (e.g. "0.0.0.0:8443")
 }
 
 func (d docRef) isEmpty() bool {
-	return d.Type == "" && d.Lang == ""
+	return d.Type == "" && d.Lang == "" && d.Sugar == ""
+}
+
+func (d docRef) isSugar() bool {
+	return d.Sugar != "" || isSugarLang(d.Lang)
 }
 
 func langDocFor(name string) docRef {
@@ -62,6 +71,7 @@ var ellLanguageDocs = map[string]*protodocs.LangDoc{
 		Name:     "%type_alias",
 		Category: "directive",
 		Syntax:   "%type_alias {\n  <alias> = \"<protobuf.package.prefix>\"\n}",
+		Sugar:    "lang.type_alias",
 		Doc: `Declares file-local shorthand aliases for Envoy protobuf package prefixes so [typed](lang:typed) blocks can reference messages concisely as ` + "`<alias>.<Message>`" + ` instead of full protobuf names or type URLs.
 
 * Must appear at the top level of the file with no block labels.
@@ -74,6 +84,7 @@ var ellLanguageDocs = map[string]*protodocs.LangDoc{
 		Name:     "%let",
 		Category: "directive",
 		Syntax:   "%let $<name> = <value_or_block_body>",
+		Sugar:    "lang.let",
 		Doc: `Declares a file-local named constant, expression, or reusable block body that can be referenced anywhere in the same file as ` + "`$<name>`" + `.
 
 * **Value reference:** assign ` + "`$<name>`" + ` to any attribute or list/object entry (e.g., ` + "`dns_cache_config = $dns_cache_config`" + `).
@@ -136,6 +147,7 @@ Stores the raw serialized protobuf bytes in ` + "`value_base64`" + ` so binary r
 		Name:     "sds",
 		Category: "builtin",
 		Syntax:   `sds("<secret_name>"[, typed core.ConfigSource { ... }])`,
+		Sugar:    "lang.sds",
 		Doc: `Constructs an Envoy Secret Discovery Service reference ([SdsSecretConfig](proto:envoy.extensions.transport_sockets.tls.v3.SdsSecretConfig)).
 
 * **1 argument:** ` + "`sds(\"cert_name\")`" + ` references a secret by name using Envoy's default ADS/inline SDS config.
@@ -145,24 +157,28 @@ Stores the raw serialized protobuf bytes in ` + "`value_base64`" + ` so binary r
 		Name:     "file",
 		Category: "builtin",
 		Syntax:   `file("<path>")`,
+		Sugar:    "lang.file",
 		Doc:      `Constructs an Envoy [DataSource](proto:envoy.config.core.v3.DataSource) reading content from a local filesystem path (` + "`filename`" + `).`,
 	},
 	"inline": {
 		Name:     "inline",
 		Category: "builtin",
 		Syntax:   `inline("<text>")`,
+		Sugar:    "lang.inline",
 		Doc:      `Constructs an Envoy [DataSource](proto:envoy.config.core.v3.DataSource) with UTF-8 string content (` + "`inline_string`" + `).`,
 	},
 	"inline_bytes": {
 		Name:     "inline_bytes",
 		Category: "builtin",
 		Syntax:   `inline_bytes("<base64>")`,
+		Sugar:    "lang.inline_bytes",
 		Doc:      `Constructs an Envoy [DataSource](proto:envoy.config.core.v3.DataSource) with base64-encoded binary content (` + "`inline_bytes`" + `).`,
 	},
 	"env": {
 		Name:     "env",
 		Category: "builtin",
 		Syntax:   `env("<VAR_NAME>")`,
+		Sugar:    "lang.env",
 		Doc:      `Constructs an Envoy [DataSource](proto:envoy.config.core.v3.DataSource) reading content from an environment variable (` + "`environment_variable`" + `).`,
 	},
 	"enum": {
@@ -239,6 +255,10 @@ var tier1ChildBlockTypes = map[string]map[string]string{
 		"network_filter":          "envoy.config.listener.v3.Filter",
 		"filter":                  "envoy.config.listener.v3.Filter",
 	},
+	"envoy.config.listener.v3.FilterChainMatch": {
+		"prefix_range":        "envoy.config.core.v3.CidrRange",
+		"source_prefix_range": "envoy.config.core.v3.CidrRange",
+	},
 	"envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager": {
 		"route_config":                 "envoy.config.route.v3.RouteConfiguration",
 		"rds":                          "envoy.extensions.filters.network.http_connection_manager.v3.Rds",
@@ -248,6 +268,9 @@ var tier1ChildBlockTypes = map[string]map[string]string{
 		"common_http_protocol_options": "envoy.config.core.v3.HttpProtocolOptions",
 		"http2_protocol_options":       "envoy.config.core.v3.Http2ProtocolOptions",
 		"tracing":                      "envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.Tracing",
+	},
+	"envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.Tracing": {
+		"provider": "envoy.config.trace.v3.Tracing.Http",
 	},
 	"envoy.extensions.filters.network.http_connection_manager.v3.HttpFilter": {
 		"filter":          "envoy.extensions.filters.network.http_connection_manager.v3.HttpFilter",
@@ -266,7 +289,11 @@ var tier1ChildBlockTypes = map[string]map[string]string{
 	"envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy": {
 		"access_log":        "envoy.config.accesslog.v3.AccessLog",
 		"weighted_clusters": "envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy.WeightedCluster",
+		"weighted_cluster":  "envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy.WeightedCluster",
 		"tunneling_config":  "envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy.TunnelingConfig",
+	},
+	"envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy.WeightedCluster": {
+		"cluster": "envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy.WeightedCluster.ClusterWeight",
 	},
 	"envoy.config.accesslog.v3.AccessLog": {
 		"file":       "envoy.extensions.access_loggers.file.v3.FileAccessLog",
@@ -337,8 +364,9 @@ var tier1ChildBlockTypes = map[string]map[string]string{
 		"protocol_option":           "envoy.extensions.upstreams.http.v3.HttpProtocolOptions",
 	},
 	"envoy.config.cluster.v3.CircuitBreakers": {
-		"default": "envoy.config.cluster.v3.CircuitBreakers.Thresholds",
-		"high":    "envoy.config.cluster.v3.CircuitBreakers.Thresholds",
+		"default":   "envoy.config.cluster.v3.CircuitBreakers.Thresholds",
+		"high":      "envoy.config.cluster.v3.CircuitBreakers.Thresholds",
+		"threshold": "envoy.config.cluster.v3.CircuitBreakers.Thresholds",
 	},
 	"envoy.config.core.v3.HealthCheck": {
 		"http":   "envoy.config.core.v3.HealthCheck.HttpHealthCheck",
@@ -374,6 +402,10 @@ var tier1ChildBlockTypes = map[string]map[string]string{
 		"combined_validation_context": "envoy.extensions.transport_sockets.tls.v3.CommonTlsContext.CombinedCertificateValidationContext",
 		"common_tls_context":          "envoy.extensions.transport_sockets.tls.v3.CommonTlsContext",
 	},
+	"envoy.extensions.transport_sockets.tls.v3.CertificateValidationContext": {
+		"match_typed_subject_alt_name":  "envoy.extensions.transport_sockets.tls.v3.SubjectAltNameMatcher",
+		"match_typed_subject_alt_names": "envoy.extensions.transport_sockets.tls.v3.SubjectAltNameMatcher",
+	},
 	"envoy.extensions.transport_sockets.tls.v3.Secret": {
 		"certificate":         "envoy.extensions.transport_sockets.tls.v3.TlsCertificate",
 		"tls_certificate":     "envoy.extensions.transport_sockets.tls.v3.TlsCertificate",
@@ -391,6 +423,7 @@ var tier1ChildBlockTypes = map[string]map[string]string{
 var tier1AttrFieldTargets = map[string]map[string]docRef{
 	"envoy.config.listener.v3.Listener": {
 		"per_connection_buffer_limit": {Type: "envoy.config.listener.v3.Listener", Field: "per_connection_buffer_limit_bytes"},
+		"additional_address":          {Type: "envoy.config.listener.v3.Listener", Field: "additional_addresses"},
 	},
 	"envoy.config.cluster.v3.Cluster": {
 		"per_connection_buffer_limit": {Type: "envoy.config.cluster.v3.Cluster", Field: "per_connection_buffer_limit_bytes"},
@@ -398,7 +431,10 @@ var tier1AttrFieldTargets = map[string]map[string]docRef{
 	},
 	"envoy.config.core.v3.Address": {
 		"ip":            {Type: "envoy.config.core.v3.SocketAddress", Field: "address"},
+		"address":       {Type: "envoy.config.core.v3.SocketAddress", Field: "address"},
 		"port":          {Type: "envoy.config.core.v3.SocketAddress", Field: "port_value"},
+		"port_value":    {Type: "envoy.config.core.v3.SocketAddress", Field: "port_value"},
+		"named_port":    {Type: "envoy.config.core.v3.SocketAddress", Field: "named_port"},
 		"ipv4_compat":   {Type: "envoy.config.core.v3.SocketAddress", Field: "ipv4_compat"},
 		"protocol":      {Type: "envoy.config.core.v3.SocketAddress", Field: "protocol"},
 		"resolver_name": {Type: "envoy.config.core.v3.SocketAddress", Field: "resolver_name"},
@@ -410,10 +446,28 @@ var tier1AttrFieldTargets = map[string]map[string]docRef{
 	"envoy.config.route.v3.RouteAction": {
 		"host_rewrite": {Type: "envoy.config.route.v3.RouteAction", Field: "host_rewrite_literal"},
 	},
+	"envoy.config.endpoint.v3.LocalityLbEndpoints": {
+		"region":   {Type: "envoy.config.core.v3.Locality", Field: "region"},
+		"zone":     {Type: "envoy.config.core.v3.Locality", Field: "zone"},
+		"sub_zone": {Type: "envoy.config.core.v3.Locality", Field: "sub_zone"},
+		"weight":   {Type: "envoy.config.endpoint.v3.LocalityLbEndpoints", Field: "load_balancing_weight"},
+	},
 	"envoy.config.endpoint.v3.LbEndpoint": {
 		"weight":   {Type: "envoy.config.endpoint.v3.LbEndpoint", Field: "load_balancing_weight"},
 		"hostname": {Type: "envoy.config.endpoint.v3.Endpoint", Field: "hostname"},
 		"address":  {Type: "envoy.config.endpoint.v3.Endpoint", Field: "address"},
+	},
+	"envoy.extensions.transport_sockets.tls.v3.TlsCertificate": {
+		"chain": {Type: "envoy.extensions.transport_sockets.tls.v3.TlsCertificate", Field: "certificate_chain"},
+	},
+	"envoy.extensions.transport_sockets.tls.v3.TlsSessionTicketKeys": {
+		"key": {Type: "envoy.extensions.transport_sockets.tls.v3.TlsSessionTicketKeys", Field: "keys"},
+	},
+	"envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager": {
+		"filter_name": {Type: "envoy.config.listener.v3.Filter", Field: "name"},
+	},
+	"envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy": {
+		"filter_name": {Type: "envoy.config.listener.v3.Filter", Field: "name"},
 	},
 	"envoy.extensions.access_loggers.file.v3.FileAccessLog": {
 		"name":         {Type: "envoy.config.accesslog.v3.AccessLog", Field: "name"},
@@ -569,8 +623,9 @@ var tier1ChildBlockFieldNames = map[string]map[string]string{
 		"protocol_option":           "typed_extension_protocol_options",
 	},
 	"envoy.config.cluster.v3.CircuitBreakers": {
-		"default": "thresholds",
-		"high":    "thresholds",
+		"default":   "thresholds",
+		"high":      "thresholds",
+		"threshold": "thresholds",
 	},
 	"envoy.config.core.v3.HealthCheck": {
 		"http":   "http_health_check",
@@ -606,6 +661,14 @@ var tier1ChildBlockFieldNames = map[string]map[string]string{
 		"combined_validation_context": "common_tls_context",
 		"common_tls_context":          "common_tls_context",
 	},
+	"envoy.config.listener.v3.FilterChainMatch": {
+		"prefix_range":        "prefix_ranges",
+		"source_prefix_range": "source_prefix_ranges",
+	},
+	"envoy.extensions.transport_sockets.tls.v3.CertificateValidationContext": {
+		"match_typed_subject_alt_name":  "match_typed_subject_alt_names",
+		"match_typed_subject_alt_names": "match_typed_subject_alt_names",
+	},
 	"envoy.extensions.transport_sockets.tls.v3.Secret": {
 		"certificate":         "tls_certificate",
 		"tls_certificate":     "tls_certificate",
@@ -622,6 +685,9 @@ var tier1ChildBlockFieldNames = map[string]map[string]string{
 var tier1FlattenedOwnerField = map[string]map[string]string{
 	"envoy.config.core.v3.Address": {
 		"envoy.config.core.v3.SocketAddress": "socket_address",
+	},
+	"envoy.config.endpoint.v3.LocalityLbEndpoints": {
+		"envoy.config.core.v3.Locality": "locality",
 	},
 	"envoy.config.endpoint.v3.LbEndpoint": {
 		"envoy.config.endpoint.v3.Endpoint": "endpoint",
@@ -690,6 +756,27 @@ func collectItemsInto(
 					collectLetRefInto(docs, msgType, md, syntax.VarName(it.BodyRef), letDecls, visitedLets, seen)
 				} else {
 					collectItemsInto(docs, msgType, md, it.Items, letDecls, visitedLets, seen)
+				}
+				continue
+			}
+			if raw == "request_headers" || raw == "response_headers" {
+				prefix := "request_headers_to_"
+				if raw == "response_headers" {
+					prefix = "response_headers_to_"
+				}
+				for _, child := range it.Items {
+					switch ch := child.(type) {
+					case *syntax.Block:
+						if ch.Type.Raw == "add" || ch.Type.Raw == "set" || ch.Type.Raw == "header" {
+							if md.Fields[prefix+"add"] != nil {
+								seen[prefix+"add"] = true
+							}
+						}
+					case *syntax.Attribute:
+						if ch.KeyName() == "remove" && md.Fields[prefix+"remove"] != nil {
+							seen[prefix+"remove"] = true
+						}
+					}
 				}
 				continue
 			}
@@ -922,6 +1009,14 @@ func resolveChildBlockType(
 	// concrete access logger config message (FileAccessLog, StdoutAccessLog, StderrAccessLog).
 	if raw == "access_log" && foldedType == "" {
 		if t, ok := accessLogLabelTypes[firstBlockLabel(blk)]; ok {
+			return t, ""
+		}
+	}
+
+	// Tier-1 listener_filter "<short_name>" { ... } dispatches its body to the
+	// concrete listener filter config message (TlsInspector, HttpInspector, ProxyProtocol).
+	if raw == "listener_filter" && foldedType == "" {
+		if t, ok := listenerFilterLabelTypes[firstBlockLabel(blk)]; ok {
 			return t, ""
 		}
 	}
@@ -1222,23 +1317,25 @@ func (a *docAnnotations) setDotted(tok *syntax.Token, refs []docRef) {
 }
 
 // docSession holds the pre-computed CST doc annotations and tracks which proto
-// messages, enums, and ELL language constructs were actually emitted so the
-// embedded #ell-protodocs JSON payload can be pruned cleanly.
+// messages, enums, ELL language constructs, and ELL sugar transformations were
+// actually emitted so the embedded #ell-protodocs JSON payload can be pruned cleanly.
 type docSession struct {
-	docs      *protodocs.DocIndex
-	ann       *docAnnotations
-	usedMsgs  map[string]bool
-	usedEnums map[string]bool
-	usedLang  map[string]bool
+	docs       *protodocs.DocIndex
+	ann        *docAnnotations
+	usedMsgs   map[string]bool
+	usedEnums  map[string]bool
+	usedLang   map[string]bool
+	usedSugars map[string]bool
 }
 
 func newDocSession(docs *protodocs.DocIndex, ann *docAnnotations) *docSession {
 	return &docSession{
-		docs:      docs,
-		ann:       ann,
-		usedMsgs:  make(map[string]bool),
-		usedEnums: make(map[string]bool),
-		usedLang:  make(map[string]bool),
+		docs:       docs,
+		ann:        ann,
+		usedMsgs:   make(map[string]bool),
+		usedEnums:  make(map[string]bool),
+		usedLang:   make(map[string]bool),
+		usedSugars: make(map[string]bool),
 	}
 }
 
@@ -1313,35 +1410,102 @@ func (s *docSession) Lookup(tok *syntax.Token) tokenDoc {
 	return s.ann.tokens[tok]
 }
 
-// Record validates ref against the loaded docs/language registry and records it
+func (s *docSession) recordTypeIfKnown(fqn string) {
+	if s == nil || s.docs == nil || fqn == "" {
+		return
+	}
+	if s.docs.Messages[fqn] != nil {
+		s.usedMsgs[fqn] = true
+	} else if s.docs.Enums[fqn] != nil {
+		s.usedEnums[fqn] = true
+	}
+}
+
+func (s *docSession) recordSugar(sugarID, sugarVal string) bool {
+	if sugarID == "" {
+		return false
+	}
+	sd, ok := ellSugarDocs[sugarID]
+	if !ok {
+		return false
+	}
+	s.usedSugars[sugarID] = true
+	for _, st := range sd.Path {
+		s.recordTypeIfKnown(st.Type)
+	}
+	for _, mp := range sd.Mappings {
+		s.recordTypeIfKnown(mp.Type)
+	}
+	// For live folded headers ("wrapperKw|wrapperType|label|foldedKw|innerType")
+	// and byte-size literals ("raw|bytes|wrapperType"), ensure dynamically
+	// referenced proto types are included in the pruned bundle so links resolve.
+	if sugarID == "folded_ext" && sugarVal != "" {
+		parts := strings.Split(sugarVal, "|")
+		if len(parts) >= 2 {
+			s.recordTypeIfKnown(parts[1])
+		}
+		if len(parts) >= 5 {
+			s.recordTypeIfKnown(parts[4])
+		}
+	} else if sugarID == "literal.bytesize" && sugarVal != "" {
+		parts := strings.Split(sugarVal, "|")
+		if len(parts) >= 3 {
+			s.recordTypeIfKnown(parts[2])
+		}
+	} else if sugarID == "literal.duration" {
+		s.recordTypeIfKnown("google.protobuf.Duration")
+	}
+	return true
+}
+
+// Record validates ref against the loaded docs/language/sugar registry and records it
 // as used for JSON pruning. Returns true if ref should be emitted as .has-doc.
 func (s *docSession) Record(ref docRef) bool {
 	if s == nil || ref.isEmpty() {
 		return false
 	}
 	if ref.Lang != "" {
-		if _, ok := ellLanguageDocs[ref.Lang]; ok {
+		if ld, ok := ellLanguageDocs[ref.Lang]; ok {
 			s.usedLang[ref.Lang] = true
+			if ld.Sugar != "" {
+				s.recordSugar(ld.Sugar, "")
+			}
+			if ref.Sugar != "" {
+				s.recordSugar(ref.Sugar, ref.SugarVal)
+			}
 			return true
 		}
 		return false
 	}
-	if s.docs == nil {
+	if ref.Type != "" {
+		if s.docs == nil {
+			return false
+		}
+		if md := s.docs.Messages[ref.Type]; md != nil {
+			if ref.Field != "" && md.Fields[ref.Field] == nil {
+				return false
+			}
+			s.usedMsgs[ref.Type] = true
+			if ref.Sugar != "" {
+				s.recordSugar(ref.Sugar, ref.SugarVal)
+			}
+			return true
+		}
+		if ed := s.docs.Enums[ref.Type]; ed != nil {
+			if ref.EnumVal != "" && ed.Values[ref.EnumVal] == nil {
+				return false
+			}
+			s.usedEnums[ref.Type] = true
+			if ref.Sugar != "" {
+				s.recordSugar(ref.Sugar, ref.SugarVal)
+			}
+			return true
+		}
 		return false
 	}
-	if md := s.docs.Messages[ref.Type]; md != nil {
-		if ref.Field != "" && md.Fields[ref.Field] == nil {
-			return false
-		}
-		s.usedMsgs[ref.Type] = true
-		return true
-	}
-	if ed := s.docs.Enums[ref.Type]; ed != nil {
-		if ref.EnumVal != "" && ed.Values[ref.EnumVal] == nil {
-			return false
-		}
-		s.usedEnums[ref.Type] = true
-		return true
+	// Pure synthetic sugar construct or standalone literal (Type == "" && Lang == "").
+	if ref.Sugar != "" {
+		return s.recordSugar(ref.Sugar, ref.SugarVal)
 	}
 	return false
 }
@@ -1372,6 +1536,30 @@ func (s *docSession) MarshalPrunedJSON() []byte {
 			}
 		}
 	}
+	if len(s.usedSugars) > 0 {
+		pruned.Sugars = make(map[string]*protodocs.SugarDoc, len(s.usedSugars))
+		for k := range s.usedSugars {
+			if sd, ok := ellSugarDocs[k]; ok {
+				pruned.Sugars[k] = sd
+			}
+		}
+	}
+	// Prune reverse field hints (proto field -> ELL sugar name) to messages
+	// present in the pruned payload.
+	if len(pruned.Messages) > 0 {
+		var hints map[string]map[string]string
+		for msgName := range pruned.Messages {
+			if fh, ok := ellFieldHints[msgName]; ok && len(fh) > 0 {
+				if hints == nil {
+					hints = make(map[string]map[string]string)
+				}
+				hints[msgName] = fh
+			}
+		}
+		if len(hints) > 0 {
+			pruned.FieldHints = hints
+		}
+	}
 	data, _ := json.Marshal(pruned)
 	if len(data) == 0 {
 		return []byte("{}")
@@ -1383,28 +1571,73 @@ func writeDocAttrs(b *strings.Builder, ref docRef) {
 	if ref.Lang != "" {
 		b.WriteString(` data-doc-lang="`)
 		b.WriteString(html.EscapeString(ref.Lang))
-		b.WriteString(`" title="Inspect ELL language docs"`)
+		b.WriteByte('"')
+		if ref.Sugar != "" {
+			b.WriteString(` data-doc-sugar="`)
+			b.WriteString(html.EscapeString(ref.Sugar))
+			b.WriteByte('"')
+		}
+		if ref.SugarVal != "" {
+			b.WriteString(` data-doc-sugar-val="`)
+			b.WriteString(html.EscapeString(ref.SugarVal))
+			b.WriteByte('"')
+		}
+		b.WriteString(` title="`)
+		b.WriteString(html.EscapeString(docTooltip(ref)))
+		b.WriteByte('"')
 		return
 	}
-	b.WriteString(` data-doc-type="`)
-	b.WriteString(html.EscapeString(ref.Type))
+	if ref.Type != "" {
+		b.WriteString(` data-doc-type="`)
+		b.WriteString(html.EscapeString(ref.Type))
+		b.WriteByte('"')
+		if ref.Field != "" {
+			b.WriteString(` data-doc-field="`)
+			b.WriteString(html.EscapeString(ref.Field))
+			b.WriteByte('"')
+		}
+		if ref.EnumVal != "" {
+			b.WriteString(` data-doc-enum-val="`)
+			b.WriteString(html.EscapeString(ref.EnumVal))
+			b.WriteByte('"')
+		}
+		if len(ref.Present) > 0 {
+			b.WriteString(` data-doc-present="`)
+			b.WriteString(html.EscapeString(strings.Join(ref.Present, ",")))
+			b.WriteByte('"')
+		}
+	}
+	if ref.Sugar != "" {
+		b.WriteString(` data-doc-sugar="`)
+		b.WriteString(html.EscapeString(ref.Sugar))
+		b.WriteByte('"')
+	}
+	if ref.SugarVal != "" {
+		b.WriteString(` data-doc-sugar-val="`)
+		b.WriteString(html.EscapeString(ref.SugarVal))
+		b.WriteByte('"')
+	}
+	b.WriteString(` title="`)
+	b.WriteString(html.EscapeString(docTooltip(ref)))
 	b.WriteByte('"')
-	if ref.Field != "" {
-		b.WriteString(` data-doc-field="`)
-		b.WriteString(html.EscapeString(ref.Field))
-		b.WriteByte('"')
+}
+
+func docTooltip(ref docRef) string {
+	if ref.Sugar != "" {
+		if sd, ok := ellSugarDocs[ref.Sugar]; ok && sd.Badge != "" {
+			return fmt.Sprintf("ELL sugar (%s) — click for transformation & docs", sd.Badge)
+		}
+		return "ELL syntactic sugar — click for transformation & docs"
 	}
-	if ref.EnumVal != "" {
-		b.WriteString(` data-doc-enum-val="`)
-		b.WriteString(html.EscapeString(ref.EnumVal))
-		b.WriteByte('"')
+	if ref.Lang != "" {
+		if ld, ok := ellLanguageDocs[ref.Lang]; ok && ld.Sugar != "" {
+			if sd, ok := ellSugarDocs[ld.Sugar]; ok && sd.Badge != "" {
+				return fmt.Sprintf("ELL %s (%s) — click for docs", ld.Category, sd.Badge)
+			}
+		}
+		return "Inspect ELL language docs"
 	}
-	if len(ref.Present) > 0 {
-		b.WriteString(` data-doc-present="`)
-		b.WriteString(html.EscapeString(strings.Join(ref.Present, ",")))
-		b.WriteByte('"')
-	}
-	b.WriteString(` title="Inspect Envoy proto docs"`)
+	return "Inspect Envoy proto docs"
 }
 
 func extractFileAliasesAndLets(items []syntax.Item) (map[string]string, map[string]*syntax.LetDecl) {
@@ -1439,6 +1672,158 @@ func extractFileAliasesAndLets(items []syntax.Item) (map[string]string, map[stri
 	return aliases, letDecls
 }
 
+const (
+	synHeadersReqPrefix  = "__ell_headers_req:"
+	synHeadersRespPrefix = "__ell_headers_resp:"
+	synHeadersTunnel     = "__ell_headers_tunnel"
+	synHeaderItem        = "__ell_header_item"
+	synPerFilterCfg      = "__ell_per_filter_cfg"
+)
+
+func isHeaderMutationContainer(curType string) bool {
+	switch curType {
+	case "envoy.config.route.v3.RouteConfiguration",
+		"envoy.config.route.v3.VirtualHost",
+		"envoy.config.route.v3.Route",
+		"envoy.config.route.v3.WeightedCluster.ClusterWeight":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPerFilterConfigContainer(curType string) bool {
+	switch curType {
+	case "envoy.config.route.v3.VirtualHost",
+		"envoy.config.route.v3.Route",
+		"envoy.config.route.v3.WeightedCluster.ClusterWeight":
+		return true
+	default:
+		return false
+	}
+}
+
+func exprStringLiteral(expr syntax.Expr) (string, bool) {
+	switch e := expr.(type) {
+	case *syntax.LiteralExpr:
+		if e.Kind == syntax.LiteralString {
+			return e.StrVal, true
+		}
+	case *syntax.ConcatStringExpr:
+		return e.Value, true
+	}
+	return "", false
+}
+
+func isNumericLiteral(expr syntax.Expr) bool {
+	lit, ok := expr.(*syntax.LiteralExpr)
+	return ok && (lit.Kind == syntax.LiteralInt || lit.Kind == syntax.LiteralFloat)
+}
+
+func isAddressFlattenedBlock(blk *syntax.Block) bool {
+	if blk == nil {
+		return false
+	}
+	for _, child := range blk.Items {
+		attr, ok := child.(*syntax.Attribute)
+		if !ok {
+			continue
+		}
+		switch attr.KeyName() {
+		case "ip", "port", "address", "port_value", "named_port", "ipv4_compat", "protocol", "resolver_name":
+			return true
+		}
+	}
+	return false
+}
+
+func foldedWrapperLabel(blk *syntax.Block, aliasPkg map[string]string) string {
+	if blk == nil || len(blk.Labels) == 0 {
+		return ""
+	}
+	lbl := blk.Labels[0]
+	if lbl.Kind == syntax.TokenQualifiedIdent {
+		if t := resolveTypeLabel(lbl, aliasPkg); t != "" {
+			return t
+		}
+		return lbl.Raw
+	}
+	if s, err := syntax.UnquoteString(lbl); err == nil {
+		return s
+	}
+	return lbl.Raw
+}
+
+func resolveAttrSugar(curType, key string, val syntax.Expr, inRaw bool) (string, string) {
+	if inRaw || curType == "" || key == "" {
+		return "", ""
+	}
+	// Value-sensitive Tier-1 attribute sugars.
+	switch key {
+	case "address":
+		if curType == "envoy.config.listener.v3.Listener" || curType == "envoy.config.bootstrap.v3.Admin" || curType == "envoy.config.endpoint.v3.LbEndpoint" {
+			if s, ok := exprStringLiteral(val); ok {
+				if strings.HasPrefix(s, "unix://") {
+					return "addr.unix_string", s
+				}
+				return "addr.tcp_string", s
+			}
+		}
+	case "additional_address":
+		if curType == "envoy.config.listener.v3.Listener" {
+			if s, ok := exprStringLiteral(val); ok {
+				return "addr.additional_string", s
+			}
+		}
+	case "watched_directory":
+		if curType == "envoy.extensions.transport_sockets.tls.v3.TlsCertificate" ||
+			curType == "envoy.extensions.transport_sockets.tls.v3.CertificateValidationContext" ||
+			curType == "envoy.config.core.v3.DataSource" {
+			if s, ok := exprStringLiteral(val); ok {
+				return "watched_directory.string", s
+			}
+		}
+	case "retry_on":
+		if curType == "envoy.config.route.v3.RetryPolicy" {
+			if _, isList := val.(*syntax.ListExpr); isList {
+				return "retry.retry_on_list", ""
+			}
+		}
+	case "body":
+		if curType == "envoy.config.route.v3.DirectResponseAction" {
+			if s, ok := exprStringLiteral(val); ok {
+				return "direct_response.body_string", s
+			}
+		}
+	case "random_sampling":
+		if curType == "envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.Tracing" {
+			if isNumericLiteral(val) {
+				return "tracing.random_sampling", ""
+			}
+		}
+	case "metadata":
+		if curType == "envoy.config.route.v3.Route" || curType == "envoy.config.endpoint.v3.LbEndpoint" {
+			if _, isObj := val.(*syntax.ObjectExpr); isObj {
+				return "metadata.flattened", ""
+			}
+		}
+	case "generic_secret":
+		if curType == "envoy.extensions.transport_sockets.tls.v3.Secret" {
+			return "secret.generic_secret", ""
+		}
+	case "session_ticket_keys":
+		if curType == "envoy.extensions.transport_sockets.tls.v3.Secret" {
+			return "secret.session_ticket_keys", ""
+		}
+	}
+	if m, ok := tier1AttrSugarIDs[curType]; ok {
+		if sid := m[key]; sid != "" {
+			return sid, ""
+		}
+	}
+	return "", ""
+}
+
 // annotateFileDocsInto walks file once and populates ann with the resolved
 // docstring annotation for every relevant CST token pointer.
 func annotateFileDocsInto(
@@ -1453,10 +1838,10 @@ func annotateFileDocsInto(
 		return
 	}
 
-	var walkItem func(item syntax.Item, curType string, depth int)
-	var walkExpr func(expr syntax.Expr, expectedType string, expectedIsMap bool)
+	var walkItem func(item syntax.Item, curType string, depth int, inRaw bool)
+	var walkExpr func(expr syntax.Expr, expectedType string, expectedIsMap bool, inRaw bool)
 
-	annotateKeyAndRefs := func(keyTok *syntax.Token, refs []docRef, nextType string, nextIsMap bool, val syntax.Expr) {
+	annotateKeyAndRefs := func(keyTok *syntax.Token, refs []docRef, nextType string, nextIsMap bool, val syntax.Expr, allowDottedFallback bool) {
 		for i := 0; i < len(refs)-1; i++ {
 			if !refs[i].isEmpty() && refs[i+1].Field != "" {
 				refs[i].Present = []string{refs[i+1].Field}
@@ -1468,26 +1853,84 @@ func annotateFileDocsInto(
 			}
 		}
 		if keyTok.Kind == syntax.TokenQualifiedIdent {
+			hasResolved := false
+			for i := range refs {
+				if !refs[i].isEmpty() {
+					hasResolved = true
+					if refs[i].Sugar == "" {
+						refs[i].Sugar = "dotted_key"
+					}
+				}
+			}
+			if !hasResolved && allowDottedFallback {
+				parts := strings.Split(keyTok.Raw, ".")
+				refs = make([]docRef, len(parts))
+				for i := range refs {
+					refs[i] = docRef{Sugar: "dotted_key"}
+				}
+			}
 			ann.setDotted(keyTok, refs)
 		} else if len(refs) == 1 {
 			ann.setSingle(keyTok, refs[0])
 		}
 	}
 
-	walkItem = func(item syntax.Item, curType string, depth int) {
+	walkItem = func(item syntax.Item, curType string, depth int, inRaw bool) {
 		switch it := item.(type) {
 		case *syntax.Attribute:
 			var valExpectedType string
 			var valExpectedIsMap bool
-			if curType != "" && it.Key.Kind != syntax.TokenInvalid && docs != nil {
+
+			// Synthetic header mutation containers (request_headers / response_headers / headers_to_add)
+			if strings.HasPrefix(curType, synHeadersReqPrefix) || strings.HasPrefix(curType, synHeadersRespPrefix) {
+				if it.KeyName() == "remove" {
+					parentType := strings.TrimPrefix(curType, synHeadersReqPrefix)
+					fieldName := "request_headers_to_remove"
+					if strings.HasPrefix(curType, synHeadersRespPrefix) {
+						parentType = strings.TrimPrefix(curType, synHeadersRespPrefix)
+						fieldName = "response_headers_to_remove"
+					}
+					ann.setSingle(&it.Key, docRef{Type: parentType, Field: fieldName, Sugar: "headers.remove"})
+				}
+				walkExpr(it.Value, "", false, inRaw)
+				return
+			}
+			if curType == synHeadersTunnel {
+				walkExpr(it.Value, "", false, inRaw)
+				return
+			}
+			if curType == synHeaderItem {
+				if it.KeyName() == "value" {
+					ann.setSingle(&it.Key, docRef{
+						Type:  "envoy.config.core.v3.HeaderValue",
+						Field: "value",
+						Sugar: "headers.header_value",
+					})
+					walkExpr(it.Value, "", false, inRaw)
+					return
+				}
+				// Delegate other fields (append_action, append, keep_empty_value) to HeaderValueOption.
+				curType = "envoy.config.core.v3.HeaderValueOption"
+			}
+
+			if curType != "" && !strings.HasPrefix(curType, "__ell_") && it.Key.Kind != syntax.TokenInvalid && docs != nil {
 				refs, nextType, nextIsMap := resolveFieldChain(docs, curType, it.KeyName())
 				valExpectedType = nextType
 				valExpectedIsMap = nextIsMap
-				annotateKeyAndRefs(&it.Key, refs, nextType, nextIsMap, it.Value)
+				if len(refs) == 1 && !refs[0].isEmpty() {
+					if sid, sval := resolveAttrSugar(curType, it.KeyName(), it.Value, inRaw); sid != "" {
+						refs[0].Sugar = sid
+						refs[0].SugarVal = sval
+					}
+				}
+				annotateKeyAndRefs(&it.Key, refs, nextType, nextIsMap, it.Value, false)
 			} else if curType == "" && depth == 0 && it.KeyName() == "envoy_api" {
 				ann.setSingle(&it.Key, langDocFor("envoy_api"))
+			} else if curType == "" && depth > 0 && it.Key.Kind == syntax.TokenQualifiedIdent {
+				// Dotted keys inside unregistered `any` blocks still get dotted-path sugar docs.
+				annotateKeyAndRefs(&it.Key, nil, "", false, it.Value, true)
 			}
-			walkExpr(it.Value, valExpectedType, valExpectedIsMap)
+			walkExpr(it.Value, valExpectedType, valExpectedIsMap, inRaw)
 
 		case *syntax.LetDecl:
 			ann.setSingle(&it.Directive, langDocFor("%let"))
@@ -1495,18 +1938,95 @@ func annotateFileDocsInto(
 			if name := it.VarName(); name != "" {
 				letType = letTypes[name]
 			}
-			walkExpr(it.Value, letType, false)
+			walkExpr(it.Value, letType, false, false)
 
 		case *syntax.Block:
 			if it.Type.Kind == syntax.TokenDirective {
 				ann.setSingle(&it.Type, langDocFor(it.Type.Raw))
 				for _, child := range it.Items {
-					walkItem(child, "", depth+1)
+					walkItem(child, "", depth+1, false)
 				}
 				return
 			}
 
-			childType, foldedType := resolveChildBlockType(docs, curType, it, depth, aliasPkg)
+			// Synthetic header mutation blocks (request_headers / response_headers / headers_to_add).
+			if !inRaw && (it.Type.Raw == "request_headers" || it.Type.Raw == "response_headers") && isHeaderMutationContainer(curType) {
+				sugarID := "headers.request"
+				childCtx := synHeadersReqPrefix + curType
+				if it.Type.Raw == "response_headers" {
+					sugarID = "headers.response"
+					childCtx = synHeadersRespPrefix + curType
+				}
+				ann.setSingle(&it.Type, docRef{Sugar: sugarID})
+				if it.BodyRef.IsZero() {
+					for _, child := range it.Items {
+						walkItem(child, childCtx, depth+1, false)
+					}
+				}
+				return
+			}
+			if !inRaw && it.Type.Raw == "headers_to_add" && curType == "envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy.TunnelingConfig" {
+				ann.setSingle(&it.Type, docRef{
+					Type:  "envoy.config.core.v3.HeaderValueOption",
+					Sugar: "headers.tunneling",
+				})
+				if it.BodyRef.IsZero() {
+					for _, child := range it.Items {
+						walkItem(child, synHeadersTunnel, depth+1, false)
+					}
+				}
+				return
+			}
+			if strings.HasPrefix(curType, synHeadersReqPrefix) || strings.HasPrefix(curType, synHeadersRespPrefix) || curType == synHeadersTunnel {
+				switch it.Type.Raw {
+				case "add":
+					ann.setSingle(&it.Type, docRef{Sugar: "headers.add"})
+					return
+				case "set":
+					ann.setSingle(&it.Type, docRef{Sugar: "headers.set"})
+					return
+				case "header":
+					hvoType := "envoy.config.core.v3.HeaderValueOption"
+					var present []string
+					if docs != nil && it.BodyRef.IsZero() {
+						present = collectPresentFieldsInItems(docs, hvoType, it.Items, letDecls)
+						if firstBlockLabel(it) != "" {
+							present = unionSortedStrings(present, []string{"header"})
+						}
+					}
+					ann.setSingle(&it.Type, docRef{Type: hvoType, Present: present, Sugar: "headers.header"})
+					if it.BodyRef.IsZero() {
+						for _, child := range it.Items {
+							walkItem(child, synHeaderItem, depth+1, false)
+						}
+					}
+					return
+				}
+			}
+
+			// typed_per_filter_config block form on VirtualHost / Route / ClusterWeight.
+			if !inRaw && it.Type.Raw == "typed_per_filter_config" && isPerFilterConfigContainer(curType) {
+				ann.setSingle(&it.Type, docRef{
+					Type:  curType,
+					Field: "typed_per_filter_config",
+					Sugar: "route.typed_per_filter_config",
+				})
+				if it.BodyRef.IsZero() {
+					for _, child := range it.Items {
+						walkItem(child, synPerFilterCfg, depth+1, false)
+					}
+				}
+				return
+			}
+
+			effCurType := curType
+			if curType == synHeaderItem {
+				effCurType = "envoy.config.core.v3.HeaderValueOption"
+			} else if curType == synPerFilterCfg {
+				effCurType = ""
+			}
+
+			childType, foldedType := resolveChildBlockType(docs, effCurType, it, depth, aliasPkg)
 			var bodyPresent []string
 			if childType != "" && docs != nil {
 				if !it.BodyRef.IsZero() {
@@ -1514,21 +2034,74 @@ func annotateFileDocsInto(
 				} else {
 					bodyPresent = collectPresentFieldsInItems(docs, childType, it.Items, letDecls)
 				}
+				// endpoint "<addr>" {} populates LbEndpoint.endpoint via its block label.
+				if it.Type.Raw == "endpoint" && childType == "envoy.config.endpoint.v3.LbEndpoint" && firstBlockLabel(it) != "" {
+					bodyPresent = unionSortedStrings(bodyPresent, []string{"endpoint"})
+				}
+			}
+
+			// Compute folded header context when block uses `<wrapper> "<name>" typed|any|any_raw <Type> { ... }`.
+			var foldedVal string
+			var wrapperType string
+			if !it.FoldedType.IsZero() {
+				if effCurType != "" {
+					if children, ok := tier1ChildBlockTypes[effCurType]; ok {
+						wrapperType = children[it.Type.Raw]
+					}
+				}
+				lblName := foldedWrapperLabel(it, aliasPkg)
+				innerName := foldedType
+				if innerName == "" && len(it.FoldedLabels) > 0 {
+					innerName = resolveTypeLabel(it.FoldedLabels[0], aliasPkg)
+				}
+				foldedVal = strings.Join([]string{it.Type.Raw, wrapperType, lblName, it.FoldedType.Raw, innerName}, "|")
 			}
 
 			var blockKeyDoc docRef
 			if _, isLangKw := ellLanguageDocs[it.Type.Raw]; isLangKw && (isTypeKeywordBlock(it.Type.Raw) || it.Type.Raw == "raw" || it.Type.Raw == "unknown_fields") {
 				blockKeyDoc = docRef{Lang: it.Type.Raw}
 			} else if !isTypeKeywordBlock(it.Type.Raw) && it.Type.Raw != "raw" {
-				if foldedType != "" && curType != "" {
-					if children, ok := tier1ChildBlockTypes[curType]; ok {
-						if t := children[it.Type.Raw]; t != "" {
-							blockKeyDoc = docRef{Type: t}
-						}
+				if !it.FoldedType.IsZero() {
+					if wrapperType != "" {
+						blockKeyDoc = docRef{Type: wrapperType, Sugar: "folded_ext", SugarVal: foldedVal}
+					} else if curType == synPerFilterCfg && it.Type.Raw == "filter" {
+						blockKeyDoc = docRef{Sugar: "folded_ext", SugarVal: foldedVal}
 					}
 				}
 				if blockKeyDoc.isEmpty() && childType != "" {
 					blockKeyDoc = docRef{Type: childType, Present: bodyPresent}
+				}
+				// Attach Tier-1 block-level sugar IDs when outside `raw {}`.
+				if !inRaw && blockKeyDoc.Sugar == "" {
+					if !it.FoldedType.IsZero() {
+						blockKeyDoc.Sugar = "folded_ext"
+						blockKeyDoc.SugarVal = foldedVal
+					} else if it.Type.Raw == "access_log" {
+						if lbl := firstBlockLabel(it); accessLogLabelTypes[lbl] != "" {
+							blockKeyDoc.Sugar = "access_log." + lbl
+						}
+					} else if it.Type.Raw == "listener_filter" {
+						if lbl := firstBlockLabel(it); listenerFilterLabelTypes[lbl] != "" {
+							blockKeyDoc.Sugar = "listener_filter." + lbl
+						}
+					} else if it.Type.Raw == "address" && childType == "envoy.config.core.v3.Address" && isAddressFlattenedBlock(it) {
+						blockKeyDoc.Sugar = "addr.socket_block"
+					} else if depth == 0 {
+						if sid := tier1TopBlockSugars[it.Type.Raw]; sid != "" {
+							blockKeyDoc.Sugar = sid
+						}
+					} else if effCurType != "" {
+						if m, ok := tier1ChildBlockSugars[effCurType]; ok {
+							if sid := m[it.Type.Raw]; sid != "" {
+								blockKeyDoc.Sugar = sid
+								if sid == "endpoints.endpoint" {
+									if lbl := firstBlockLabel(it); lbl != "" {
+										blockKeyDoc.SugarVal = lbl
+									}
+								}
+							}
+						}
+					}
 				}
 			}
 			ann.setSingle(&it.Type, blockKeyDoc)
@@ -1547,7 +2120,10 @@ func annotateFileDocsInto(
 				}
 			}
 			if !it.FoldedType.IsZero() {
-				ann.setSingle(&it.FoldedType, langDocFor(it.FoldedType.Raw))
+				ftDoc := langDocFor(it.FoldedType.Raw)
+				ftDoc.Sugar = "folded_ext"
+				ftDoc.SugarVal = foldedVal
+				ann.setSingle(&it.FoldedType, ftDoc)
 				for i := range it.FoldedLabels {
 					fl := &it.FoldedLabels[i]
 					var flDoc docRef
@@ -1559,26 +2135,31 @@ func annotateFileDocsInto(
 					if flDoc.Type == childType {
 						flDoc.Present = bodyPresent
 					}
+					if docs != nil && flDoc.Type != "" && docs.Messages[flDoc.Type] != nil {
+						flDoc.Sugar = "folded_ext"
+						flDoc.SugarVal = foldedVal
+					}
 					ann.setSingle(fl, flDoc)
 				}
 			}
 			if !it.BodyRef.IsZero() {
 				return
 			}
+			childInRaw := inRaw || it.Type.Raw == "raw"
 			for _, child := range it.Items {
-				walkItem(child, childType, depth+1)
+				walkItem(child, childType, depth+1, childInRaw)
 			}
 		}
 	}
 
-	walkExpr = func(expr syntax.Expr, expectedType string, expectedIsMap bool) {
+	walkExpr = func(expr syntax.Expr, expectedType string, expectedIsMap bool, inRaw bool) {
 		if expr == nil {
 			return
 		}
 		switch e := expr.(type) {
 		case *syntax.BlockBodyExpr:
 			for _, child := range e.Items {
-				walkItem(child, expectedType, 1)
+				walkItem(child, expectedType, 1, inRaw)
 			}
 
 		case *syntax.IdentExpr:
@@ -1588,9 +2169,33 @@ func annotateFileDocsInto(
 				}
 			}
 
+		case *syntax.DurationExpr:
+			sec, nanos := e.Seconds, e.Nanos
+			if sec == 0 && nanos == 0 && e.Token.Raw != "" && e.Token.Raw != "0s" {
+				if dv, err := ir.ParseDurationLiteral(e.Token.Raw); err == nil {
+					sec, nanos = dv.Seconds, dv.Nanos
+				}
+			}
+			ann.setSingle(&e.Token, docRef{
+				Sugar:    "literal.duration",
+				SugarVal: fmt.Sprintf("%s|%d|%d", e.Token.Raw, sec, nanos),
+			})
+
+		case *syntax.ByteSizeExpr:
+			b := e.Bytes
+			if b == 0 && e.Token.Raw != "" && e.Token.Raw[0] != '0' {
+				if parsed, err := schema.ParseByteSizeLiteral(e.Token.Raw); err == nil {
+					b = parsed
+				}
+			}
+			ann.setSingle(&e.Token, docRef{
+				Sugar:    "literal.bytesize",
+				SugarVal: fmt.Sprintf("%s|%d|%s", e.Token.Raw, b, expectedType),
+			})
+
 		case *syntax.ListExpr:
 			for _, elem := range e.Elements {
-				walkExpr(elem, expectedType, false)
+				walkExpr(elem, expectedType, false, inRaw)
 			}
 
 		case *syntax.ObjectExpr:
@@ -1602,15 +2207,17 @@ func annotateFileDocsInto(
 					refs, nt, nm := resolveObjectEntry(docs, expectedType, expectedIsMap, ent.KeyName())
 					nextType = nt
 					nextIsMap = nm
-					annotateKeyAndRefs(&ent.Key, refs, nt, nm, ent.Value)
+					annotateKeyAndRefs(&ent.Key, refs, nt, nm, ent.Value, false)
+				} else if expectedType == "" && ent.Key.Kind == syntax.TokenQualifiedIdent {
+					annotateKeyAndRefs(&ent.Key, nil, "", false, ent.Value, true)
 				}
-				walkExpr(ent.Value, nextType, nextIsMap)
+				walkExpr(ent.Value, nextType, nextIsMap, inRaw)
 			}
 
 		case *syntax.CallExpr:
 			ann.setSingle(&e.Callee, langDocFor(e.Callee.Raw))
 			for _, arg := range e.Args {
-				walkExpr(arg, "", false)
+				walkExpr(arg, "", false, inRaw)
 			}
 
 		case *syntax.InlineBlockExpr:
@@ -1643,13 +2250,13 @@ func annotateFileDocsInto(
 				return
 			}
 			for _, child := range e.Items {
-				walkItem(child, inlineType, 1)
+				walkItem(child, inlineType, 1, inRaw)
 			}
 		}
 	}
 
 	for _, item := range file.Items {
-		walkItem(item, "", 0)
+		walkItem(item, "", 0, false)
 	}
 }
 

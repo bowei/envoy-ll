@@ -724,6 +724,9 @@ func (r *diffHTMLRenderer) writeEscapedSpanWithDoc(b *strings.Builder, class, te
 	}
 	if hasDoc {
 		b.WriteString("has-doc")
+		if ref.isSugar() {
+			b.WriteString(" has-sugar")
+		}
 	}
 	b.WriteByte('"')
 	if hasDoc {
@@ -996,6 +999,10 @@ func (r *diffHTMLRenderer) writeInlineQualifiedType(b *strings.Builder, raw stri
 
 func (r *diffHTMLRenderer) writeInlineDottedKey(b *strings.Builder, raw string, refs []docRef) {
 	parts := strings.Split(raw, ".")
+	wrap := len(parts) > 1
+	if wrap {
+		b.WriteString(`<span class="doc-dotted-chain">`)
+	}
 	for i, p := range parts {
 		if i > 0 {
 			writeEscapedSpan(b, "tok-punct", ".")
@@ -1005,6 +1012,9 @@ func (r *diffHTMLRenderer) writeInlineDottedKey(b *strings.Builder, raw string, 
 			segRef = refs[i]
 		}
 		r.writeEscapedSpanWithDoc(b, "tok-key", p, segRef)
+	}
+	if wrap {
+		b.WriteString(`</span>`)
 	}
 }
 

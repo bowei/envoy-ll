@@ -435,6 +435,9 @@ func (r *htmlRenderer) writeSpanWithDoc(class, text string, ref docRef) {
 		} else {
 			effClass = "has-doc"
 		}
+		if ref.isSugar() {
+			effClass += " has-sugar"
+		}
 	}
 	if !strings.ContainsRune(text, '\n') {
 		r.ensureLinePrefix()
@@ -625,6 +628,11 @@ func (r *htmlRenderer) writeQualifiedType(raw string, ref docRef) {
 
 func (r *htmlRenderer) writeDottedKey(raw string, refs []docRef) {
 	parts := strings.Split(raw, ".")
+	wrap := len(parts) > 1
+	if wrap {
+		r.ensureLinePrefix()
+		r.buf.WriteString(`<span class="doc-dotted-chain">`)
+	}
 	for i, p := range parts {
 		if i > 0 {
 			r.writeSpan("tok-punct", ".")
@@ -634,6 +642,9 @@ func (r *htmlRenderer) writeDottedKey(raw string, refs []docRef) {
 			segRef = refs[i]
 		}
 		r.writeSpanWithDoc("tok-key", p, segRef)
+	}
+	if wrap {
+		r.buf.WriteString(`</span>`)
 	}
 }
 

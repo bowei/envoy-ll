@@ -13,6 +13,8 @@ var docInspectorCSS string
 var docInspectorJS string
 
 func writeDocToolbarButton(b *strings.Builder) {
+	b.WriteString(`<button id="btn-sugar-highlight" type="button" aria-pressed="false" title="Highlight ELL syntactic sugar constructs in code">Highlight Sugar</button>`)
+	b.WriteString("\n    ")
 	b.WriteString(`<button id="btn-proto-docs" type="button" title="Browse Envoy proto docstrings">Proto Docs</button>`)
 }
 
