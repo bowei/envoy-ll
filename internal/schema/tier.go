@@ -1,6 +1,9 @@
 package schema
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 // SupportTier classifies every protobuf message type URL under the ADR-003
 // Three-Tier coverage model.
@@ -81,10 +84,42 @@ var explicitTier2TypedStructs = map[string]struct{}{
 	"udpa.type.v1.TypedStruct": {},
 }
 
+// ExtensionMapping records a bidirectional mapping between an ELL short name,
+// canonical Envoy v3 extension name, and protobuf full name.
+type ExtensionMapping struct {
+	ShortName     string
+	CanonicalName string
+	FullName      string
+}
+
 type extensionMapping struct {
 	shortName     string
 	canonicalName string
 	fullName      string
+}
+
+// Tier1FullNames returns the sorted list of canonical Envoy v3 protobuf full
+// names classified as Tier1Sugared.
+func Tier1FullNames() []string {
+	out := make([]string, 0, len(tier1FullNames))
+	for k := range tier1FullNames {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// CanonicalExtensions returns a copy of the canonical extension mapping table.
+func CanonicalExtensions() []ExtensionMapping {
+	out := make([]ExtensionMapping, len(canonicalExtensionTable))
+	for i, m := range canonicalExtensionTable {
+		out[i] = ExtensionMapping{
+			ShortName:     m.shortName,
+			CanonicalName: m.canonicalName,
+			FullName:      m.fullName,
+		}
+	}
+	return out
 }
 
 // canonicalExtensionTable is the single source of truth for bidirectional

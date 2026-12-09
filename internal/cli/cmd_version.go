@@ -72,5 +72,8 @@ func runVersion(_ context.Context, args []string, ioCfg IO, gopts globalOpts) in
 		info.GoVersion,
 		info.EnvoyAPIVersion,
 	)
+	if info.EnvoyProtoCommit != "" {
+		fmt.Fprintf(ioCfg.Stdout, "envoy-sha: %s\n", info.EnvoyProtoCommit)
+	}
 	return ExitOK
 }

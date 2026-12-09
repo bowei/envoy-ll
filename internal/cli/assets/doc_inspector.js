@@ -76,8 +76,10 @@
 
   function envoyDocsURLForFile(filePath) {
     if (!filePath) return "";
-    if (filePath.indexOf("envoy/") === 0 || filePath.indexOf("xds/") === 0 || filePath.indexOf("udpa/") === 0) {
-      return "https://www.envoyproxy.io/docs/envoy/latest/api-v3/" + filePath.replace(/\.proto$/, ".proto.html");
+    if (filePath.indexOf("envoy/") === 0) {
+      const ver = protoDocsData.envoy_docs_version || "latest";
+      const rel = filePath.slice("envoy/".length).replace(/\.proto$/, ".proto.html");
+      return "https://www.envoyproxy.io/docs/envoy/" + ver + "/api-v3/" + rel;
     }
     return "";
   }

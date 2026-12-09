@@ -683,7 +683,10 @@ func findEnvoyBinary() string {
 func TestConformanceC5EnvoyOracle(t *testing.T) {
 	envoyBin := findEnvoyBinary()
 	if envoyBin == "" {
-		t.Skip("I6001: skipping C-5 live Envoy validation oracle (set ELL_ENVOY_BIN or install 'envoy' on PATH to enable)")
+		if strings.TrimSpace(os.Getenv("ELL_REQUIRE_ENVOY_ORACLE")) == "1" {
+			t.Fatal("ELL_REQUIRE_ENVOY_ORACLE=1 is set, but no Envoy binary was found via ELL_ENVOY_BIN, ELL_CONFORMANCE_ENVOY_BIN, or PATH")
+		}
+		t.Skip("I6001: skipping C-5 live Envoy validation oracle (set ELL_ENVOY_BIN or run 'make test-envoy-oracle' to enable)")
 	}
 
 	ctx := context.Background()

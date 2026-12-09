@@ -105,6 +105,20 @@ func (ft *fieldTracker) hasUnknownBytes() bool {
 	return len(ft.msg.GetUnknown()) > 0
 }
 
+// ReservedTier1Keys returns a deep copy of the Tier-1 reserved keyword table
+// mapping Envoy v3 protobuf full names to reserved ELL block/attribute names.
+func ReservedTier1Keys() map[string]map[string]bool {
+	out := make(map[string]map[string]bool, len(reservedTier1Keys))
+	for msg, keys := range reservedTier1Keys {
+		cp := make(map[string]bool, len(keys))
+		for k, v := range keys {
+			cp[k] = v
+		}
+		out[string(msg)] = cp
+	}
+	return out
+}
+
 // reservedTier1Keys maps each Tier-1 Envoy v3 protobuf message full name to the
 // set of ELL attribute/block names reserved by Tier-1 sugar (or universal escape
 // blocks). Any residual proto field whose name is NOT in this set is emitted

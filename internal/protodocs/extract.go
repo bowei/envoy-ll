@@ -10,8 +10,10 @@ import (
 
 // ExtractOptions controls how ExtractFromDescriptorSet populates a DocIndex.
 type ExtractOptions struct {
-	EnvoyVersion string
-	Sources      map[string]string
+	EnvoyVersion        string
+	EnvoyReleaseVersion string
+	EnvoyDocsVersion    string
+	Sources             map[string]string
 	// AllowedFiles, when non-empty, restricts extraction to FileDescriptorProto
 	// entries whose Name is present in AllowedFiles.
 	AllowedFiles map[string]bool
@@ -25,6 +27,8 @@ func ExtractFromDescriptorSet(fds *descriptorpb.FileDescriptorSet, opts ExtractO
 	}
 	idx := NewDocIndex()
 	idx.EnvoyVersion = opts.EnvoyVersion
+	idx.EnvoyReleaseVersion = opts.EnvoyReleaseVersion
+	idx.EnvoyDocsVersion = opts.EnvoyDocsVersion
 	for k, v := range opts.Sources {
 		idx.Sources[k] = v
 	}

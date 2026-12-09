@@ -15,6 +15,7 @@ import (
 
 	"github.com/envoy-little-lang/ell/internal/diag"
 	"github.com/envoy-little-lang/ell/internal/envoyio"
+	"github.com/envoy-little-lang/ell/internal/envoyver"
 )
 
 // Build metadata injected via -ldflags at build time (see Makefile).
@@ -22,7 +23,7 @@ var (
 	Version         = "0.1.0-dev"
 	Commit          = "unknown"
 	BuildDate       = "unknown"
-	EnvoyAPIVersion = "v3 (go-control-plane v0.14.0 / envoy v1.40.0)"
+	EnvoyAPIVersion = envoyver.DisplayVersion()
 )
 
 // Canonical CLI exit codes (Proposal 05 §3.1).
@@ -114,24 +115,31 @@ func ParseColorMode(s string) (ColorMode, *diag.Diagnostic) {
 	}
 }
 
-// BuildInfo carries version metadata injected via -ldflags at build time.
+// BuildInfo carries version metadata injected via -ldflags at build time and
+// pinned Envoy xDS v3 coordinates from internal/envoyver.
 type BuildInfo struct {
-	Version         string `json:"version"`
-	Commit          string `json:"commit"`
-	BuildDate       string `json:"build_date,omitempty"`
-	GoVersion       string `json:"go_version"`
-	EnvoyAPIVersion string `json:"envoy_api_version"`
+	Version                    string `json:"version"`
+	Commit                     string `json:"commit"`
+	BuildDate                  string `json:"build_date,omitempty"`
+	GoVersion                  string `json:"go_version"`
+	EnvoyAPIVersion            string `json:"envoy_api_version"`
+	EnvoyReleaseVersion        string `json:"envoy_release_version,omitempty"`
+	GoControlPlaneEnvoyVersion string `json:"go_control_plane_envoy_version,omitempty"`
+	EnvoyProtoCommit           string `json:"envoy_proto_commit,omitempty"`
 }
 
-// DefaultBuildInfo returns BuildInfo populated from package-level ldflags vars
-// and runtime.Version().
+// DefaultBuildInfo returns BuildInfo populated from package-level ldflags vars,
+// internal/envoyver, and runtime.Version().
 func DefaultBuildInfo() BuildInfo {
 	return BuildInfo{
-		Version:         Version,
-		Commit:          Commit,
-		BuildDate:       BuildDate,
-		GoVersion:       runtime.Version(),
-		EnvoyAPIVersion: EnvoyAPIVersion,
+		Version:                    Version,
+		Commit:                     Commit,
+		BuildDate:                  BuildDate,
+		GoVersion:                  runtime.Version(),
+		EnvoyAPIVersion:            EnvoyAPIVersion,
+		EnvoyReleaseVersion:        envoyver.EnvoyReleaseVersion,
+		GoControlPlaneEnvoyVersion: envoyver.GoControlPlaneEnvoyVersion,
+		EnvoyProtoCommit:           envoyver.ShortEnvoyProtoCommit(),
 	}
 }
 
@@ -206,6 +214,15 @@ func normalizeIO(in IO) IO {
 	}
 	if out.Build.EnvoyAPIVersion == "" {
 		out.Build.EnvoyAPIVersion = def.EnvoyAPIVersion
+	}
+	if out.Build.EnvoyReleaseVersion == "" {
+		out.Build.EnvoyReleaseVersion = def.EnvoyReleaseVersion
+	}
+	if out.Build.GoControlPlaneEnvoyVersion == "" {
+		out.Build.GoControlPlaneEnvoyVersion = def.GoControlPlaneEnvoyVersion
+	}
+	if out.Build.EnvoyProtoCommit == "" {
+		out.Build.EnvoyProtoCommit = def.EnvoyProtoCommit
 	}
 	if out.NewAdminClient == nil {
 		out.NewAdminClient = func(opts envoyio.AdminOptions) (envoyio.AdminFetcher, error) {

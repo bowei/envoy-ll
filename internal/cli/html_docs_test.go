@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/envoy-little-lang/ell/internal/elldiff"
+	"github.com/envoy-little-lang/ell/internal/envoyver"
 	"github.com/envoy-little-lang/ell/internal/protodocs"
 	"github.com/envoy-little-lang/ell/internal/syntax"
 	"google.golang.org/protobuf/proto"
@@ -626,11 +627,23 @@ assert(langLink, "expected clickable cross-link inside typed lang doc");
 langLink.click();
 assert(docDrawerTitle.textContent !== "typed", "clicking cross-link navigates to target doc");
 
-// 4. Message token opens Cluster view with Only set toggle.
+// 4. Message token opens Cluster view with Only set toggle and pinned Envoy docs link.
 const clusterTok = code.querySelector('.has-doc[data-doc-type="envoy.config.cluster.v3.Cluster"]');
 assert(clusterTok, "expected Cluster token");
 clusterTok.click();
 assert(docDrawerTitle.textContent === "Cluster", "expected Cluster title");
+const expectedEnvoyDocsVer = ` + "`" + envoyver.EnvoyDocsVersion + "`" + `;
+const parsedDocs = JSON.parse(doc.getElementById("ell-protodocs").textContent);
+assert(
+  parsedDocs.envoy_docs_version === expectedEnvoyDocsVer,
+  "expected envoy_docs_version=" + expectedEnvoyDocsVer + ", got " + parsedDocs.envoy_docs_version
+);
+const fileMetaLink = docDrawerBody.querySelector(".doc-file-meta a.doc-link");
+assert(fileMetaLink, "expected external Envoy API docs link in Cluster footer");
+assert(
+  fileMetaLink.getAttribute("href") === "https://www.envoyproxy.io/docs/envoy/" + expectedEnvoyDocsVer + "/api-v3/config/cluster/v3/cluster.proto.html",
+  "unexpected Envoy API docs href: " + fileMetaLink.getAttribute("href")
+);
 const onlySetToggle = docDrawerBody.querySelector('[data-doc-fields-toggle="true"]');
 assert(onlySetToggle && onlySetToggle.textContent.indexOf("Only set") === 0, "message token uses Only set toggle");
 const fullCount = docDrawerBody.querySelectorAll(".doc-member").length;

@@ -12,14 +12,16 @@ const SchemaVersion = 1
 // canonical protobuf full names (without any "type.googleapis.com/" prefix),
 // along with optional ELL language-level construct documentation.
 type DocIndex struct {
-	SchemaVersion int                          `json:"schema_version"`
-	EnvoyVersion  string                       `json:"envoy_version,omitempty"`
-	Sources       map[string]string            `json:"sources,omitempty"`
-	Messages      map[string]*MessageDoc       `json:"messages,omitempty"`
-	Enums         map[string]*EnumDoc          `json:"enums,omitempty"`
-	Language      map[string]*LangDoc          `json:"language,omitempty"`
-	Sugars        map[string]*SugarDoc         `json:"sugars,omitempty"`
-	FieldHints    map[string]map[string]string `json:"field_hints,omitempty"`
+	SchemaVersion       int                          `json:"schema_version"`
+	EnvoyVersion        string                       `json:"envoy_version,omitempty"`
+	EnvoyReleaseVersion string                       `json:"envoy_release_version,omitempty"`
+	EnvoyDocsVersion    string                       `json:"envoy_docs_version,omitempty"`
+	Sources             map[string]string            `json:"sources,omitempty"`
+	Messages            map[string]*MessageDoc       `json:"messages,omitempty"`
+	Enums               map[string]*EnumDoc          `json:"enums,omitempty"`
+	Language            map[string]*LangDoc          `json:"language,omitempty"`
+	Sugars              map[string]*SugarDoc         `json:"sugars,omitempty"`
+	FieldHints          map[string]map[string]string `json:"field_hints,omitempty"`
 }
 
 // LangDoc describes an ELL language-level construct (directive, keyword,
@@ -130,6 +132,8 @@ func (idx *DocIndex) Merge(overlay *DocIndex) *DocIndex {
 	out := NewDocIndex()
 	if idx != nil {
 		out.EnvoyVersion = idx.EnvoyVersion
+		out.EnvoyReleaseVersion = idx.EnvoyReleaseVersion
+		out.EnvoyDocsVersion = idx.EnvoyDocsVersion
 		for k, v := range idx.Sources {
 			out.Sources[k] = v
 		}
@@ -143,6 +147,12 @@ func (idx *DocIndex) Merge(overlay *DocIndex) *DocIndex {
 	if overlay != nil {
 		if overlay.EnvoyVersion != "" {
 			out.EnvoyVersion = overlay.EnvoyVersion
+		}
+		if overlay.EnvoyReleaseVersion != "" {
+			out.EnvoyReleaseVersion = overlay.EnvoyReleaseVersion
+		}
+		if overlay.EnvoyDocsVersion != "" {
+			out.EnvoyDocsVersion = overlay.EnvoyDocsVersion
 		}
 		for k, v := range overlay.Sources {
 			out.Sources[k] = v
@@ -173,6 +183,8 @@ func (idx *DocIndex) Subset(rootMessages []string, rootEnums []string, msgDepth 
 		return out
 	}
 	out.EnvoyVersion = idx.EnvoyVersion
+	out.EnvoyReleaseVersion = idx.EnvoyReleaseVersion
+	out.EnvoyDocsVersion = idx.EnvoyDocsVersion
 
 	type queueItem struct {
 		name  string

@@ -8,6 +8,7 @@ import (
 	"github.com/envoy-little-lang/ell/internal/protodocs"
 	"github.com/envoy-little-lang/ell/internal/schema"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
 )
 
@@ -268,5 +269,137 @@ func TestExtractFromSyntheticDescriptorSet(t *testing.T) {
 	ev := extracted.Enums["acme.custom.v1.Mode"].Values["MODE_STRICT"]
 	if ev == nil || ev.Doc != "Enforce strict checks." {
 		t.Fatalf("MODE_STRICT unexpected: %+v", ev)
+	}
+}
+
+func TestBundledProtoDocsFieldParity(t *testing.T) {
+	idx, err := protodocs.Bundled()
+	if err != nil {
+		t.Fatalf("Bundled() error: %v", err)
+	}
+	reg, err := schema.NewRegistry(schema.RegistryOptions{})
+	if err != nil {
+		t.Fatalf("NewRegistry() error: %v", err)
+	}
+
+	types := reg.ListTypes("")
+	mds := make([]protoreflect.MessageDescriptor, 0, len(types))
+	for _, ti := range types {
+		if md, _, ok := reg.DescribeType(ti.FullName); ok && md != nil {
+			mds = append(mds, md)
+		}
+	}
+
+	mismatches := protodocs.VerifyDescriptorParity(idx, mds, protodocs.DefaultParityOptions())
+	if len(mismatches) > 0 {
+		limit := min(20, len(mismatches))
+		t.Fatalf("protodocs/SchemaRegistry parity failed with %d mismatch(es) (first %d):\n  %s",
+			len(mismatches), limit, strings.Join(mismatches[:limit], "\n  "))
+	}
+}
+
+func TestCanonicalExtensionsMatchProtoMeta(t *testing.T) {
+	idx, err := protodocs.Bundled()
+	if err != nil {
+		t.Fatalf("Bundled() error: %v", err)
+	}
+
+	// Cluster.typed_extension_protocol_options uses the protobuf full name as its
+	// canonical map key rather than the [#extension:] name declared on the proto.
+	knownMapKeyOverrides := map[string]string{
+		"envoy.extensions.upstreams.http.v3.HttpProtocolOptions": "envoy.extensions.upstreams.http.v3.HttpProtocolOptions",
+	}
+
+	checked := 0
+	for _, ext := range schema.CanonicalExtensions() {
+		md := idx.Messages[ext.FullName]
+		if md == nil {
+			t.Errorf("canonicalExtensionTable message %q missing from bundled protodocs", ext.FullName)
+			continue
+		}
+		if md.Extension == "" || ext.CanonicalName == "" {
+			continue
+		}
+		if wantOverride, ok := knownMapKeyOverrides[ext.FullName]; ok && ext.CanonicalName == wantOverride {
+			checked++
+			continue
+		}
+		checked++
+		if md.Extension != ext.CanonicalName {
+			t.Errorf("canonicalExtensionTable[%q].CanonicalName = %q, but Envoy proto [#extension:] declares %q",
+				ext.FullName, ext.CanonicalName, md.Extension)
+		}
+	}
+	if checked < 20 {
+		t.Fatalf("expected >= 20 extensions with [#extension:] metadata verified, got %d", checked)
+	}
+}
+
+func TestDiffDocIndex(t *testing.T) {
+	oldIdx := protodocs.NewDocIndex()
+	oldIdx.EnvoyVersion = "v1.40.0"
+	oldIdx.Messages["envoy.config.cluster.v3.Cluster"] = &protodocs.MessageDoc{
+		Fields: map[string]*protodocs.FieldDoc{
+			"name":            {Type: "string"},
+			"connect_timeout": {Type: "google.protobuf.Duration", TypeRef: "google.protobuf.Duration"},
+			"removed_field":   {Type: "bool"},
+		},
+	}
+
+	newIdx := protodocs.NewDocIndex()
+	newIdx.EnvoyVersion = "v1.41.0"
+	newIdx.Messages["envoy.config.cluster.v3.Cluster"] = &protodocs.MessageDoc{
+		Fields: map[string]*protodocs.FieldDoc{
+			"name":               {Type: "string"},
+			"connect_timeout":    {Type: "google.protobuf.Duration", TypeRef: "google.protobuf.Duration", Deprecated: true},
+			"tls":                {Type: "string"}, // collides with reservedTier1Keys
+			"max_buffer_window":  {Type: "uint32"}, // byte-size candidate
+		},
+	}
+	newIdx.Messages["envoy.extensions.filters.http.demo.v3.Demo"] = &protodocs.MessageDoc{
+		Extension:         "envoy.filters.http.demo",
+		ExtensionCategory: "envoy.filters.http",
+		Fields: map[string]*protodocs.FieldDoc{
+			"enabled": {Type: "bool"},
+		},
+	}
+
+	diff := protodocs.DiffDocIndex(oldIdx, newIdx, protodocs.DiffOptions{
+		Tier1Messages: map[string]bool{
+			"envoy.config.cluster.v3.Cluster": true,
+		},
+		ReservedTier1Keys: map[string]map[string]bool{
+			"envoy.config.cluster.v3.Cluster": {"tls": true},
+		},
+	})
+
+	if len(diff.AddedMessages) != 1 || diff.AddedMessages[0] != "envoy.extensions.filters.http.demo.v3.Demo" {
+		t.Errorf("AddedMessages = %v", diff.AddedMessages)
+	}
+	if len(diff.NewExtensions) != 1 || diff.NewExtensions[0].Extension != "envoy.filters.http.demo" {
+		t.Errorf("NewExtensions = %+v", diff.NewExtensions)
+	}
+	if len(diff.RemovedFields) != 1 || diff.RemovedFields[0].Field != "removed_field" {
+		t.Errorf("RemovedFields = %+v", diff.RemovedFields)
+	}
+	if len(diff.DeprecatedFields) != 1 || diff.DeprecatedFields[0].Field != "connect_timeout" {
+		t.Errorf("DeprecatedFields = %+v", diff.DeprecatedFields)
+	}
+	if len(diff.ReservedCollisions) != 1 || !strings.Contains(diff.ReservedCollisions[0], "Cluster.tls") {
+		t.Errorf("ReservedCollisions = %v", diff.ReservedCollisions)
+	}
+	if len(diff.ByteSizeCandidates) != 1 || diff.ByteSizeCandidates[0].Field != "max_buffer_window" {
+		t.Errorf("ByteSizeCandidates = %+v", diff.ByteSizeCandidates)
+	}
+	md := diff.FormatMarkdown()
+	for _, want := range []string{
+		"# Envoy Schema Upgrade Report (v1.40.0 -> v1.41.0)",
+		"ACTION REQUIRED",
+		"envoy.filters.http.demo",
+		"max_buffer_window",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("FormatMarkdown() missing %q:\n%s", want, md)
+		}
 	}
 }

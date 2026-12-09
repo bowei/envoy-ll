@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/envoy-little-lang/ell/internal/diag"
+	"github.com/envoy-little-lang/ell/internal/envoyver"
 	"github.com/envoy-little-lang/ell/internal/schema"
 )
 
@@ -204,7 +205,18 @@ func (v *EnvoyValidator) Validate(ctx context.Context, configBytes []byte, forma
 			}}
 		}
 		// Clean non-zero exit (e.g., exit 1): Envoy rejected the Bootstrap configuration.
-		return []diag.Diagnostic{parseEnvoyValidationFailure(stderrBuf.String(), stdoutBuf.String(), tmpPath, v.opts.LogicalName, exitErr.ExitCode())}
+		d := parseEnvoyValidationFailure(stderrBuf.String(), stdoutBuf.String(), tmpPath, v.opts.LogicalName, exitErr.ExitCode())
+		if len(v.opts.ExtraArgs) == 0 {
+			if binVer := probeEnvoyVersion(ctx, binPath); binVer != "" && !envoyVersionMatchesPinned(binVer, envoyver.EnvoyReleaseVersion) {
+				skewNote := fmt.Sprintf("local envoy binary is %s while ell is pinned to Envoy %s", binVer, envoyver.EnvoyReleaseVersion)
+				if d.Hint != "" {
+					d.Hint = d.Hint + "; " + skewNote
+				} else {
+					d.Hint = skewNote
+				}
+			}
+		}
+		return []diag.Diagnostic{d}
 	}
 
 	// Spawn / exec error (e.g., EACCES, ENOEXEC).
@@ -302,7 +314,38 @@ var (
 
 	// Matches unregistered extension error.
 	unregisteredImplRe = regexp.MustCompile(`Didn't find a registered implementation for\s+`)
+
+	// Matches Envoy --version output like `version: <sha>/1.40.0/Clean/RELEASE/BoringSSL`
+	envoyVersionLineRe = regexp.MustCompile(`/[0-9]+\.[0-9]+\.[0-9]+`)
 )
+
+func probeEnvoyVersion(ctx context.Context, binPath string) string {
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(probeCtx, binPath, "--version").CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	if m := envoyVersionLineRe.FindString(string(out)); m != "" {
+		return "v" + strings.TrimPrefix(m, "/")
+	}
+	return ""
+}
+
+func envoyVersionMatchesPinned(actual, pinned string) bool {
+	a := strings.TrimPrefix(strings.TrimSpace(actual), "v")
+	p := strings.TrimPrefix(strings.TrimSpace(pinned), "v")
+	if a == "" || p == "" {
+		return true
+	}
+	// Match on major.minor so patch releases (e.g. 1.40.2 vs 1.40.0) stay quiet.
+	aParts := strings.Split(a, ".")
+	pParts := strings.Split(p, ".")
+	if len(aParts) >= 2 && len(pParts) >= 2 {
+		return aParts[0] == pParts[0] && aParts[1] == pParts[1]
+	}
+	return a == p
+}
 
 func parseEnvoyValidationFailure(stderr, stdout, tmpPath, logicalName string, exitCode int) diag.Diagnostic {
 	raw := strings.TrimSpace(stderr)

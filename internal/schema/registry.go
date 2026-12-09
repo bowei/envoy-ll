@@ -752,6 +752,36 @@ func (r *SchemaRegistry) NormalizeTypeURL(nameOrURL string) string {
 	return typeURLPrefix + fullName
 }
 
+// ListFilePaths returns all registered .proto file paths (including enum-only
+// files with no message declarations) sorted deterministically.
+func (r *SchemaRegistry) ListFilePaths() []string {
+	if r == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	r.base.files.RangeFiles(func(fd protoreflect.FileDescriptor) bool {
+		if p := fd.Path(); p != "" {
+			seen[p] = true
+		}
+		return true
+	})
+	r.mu.RLock()
+	r.localFiles.RangeFiles(func(fd protoreflect.FileDescriptor) bool {
+		if p := fd.Path(); p != "" {
+			seen[p] = true
+		}
+		return true
+	})
+	r.mu.RUnlock()
+
+	out := make([]string, 0, len(seen))
+	for p := range seen {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // ListTypes returns all registered message types matching filterPrefix (matched
 // against FullName, stripping any type URL prefix on filterPrefix) sorted
 // deterministically by FullName.

@@ -4,11 +4,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"sort"
 	"strings"
 
+	"github.com/envoy-little-lang/ell/internal/decompiler"
 	"github.com/envoy-little-lang/ell/internal/protodocs"
 	"github.com/envoy-little-lang/ell/internal/schema"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 type stringList []string
@@ -21,22 +22,40 @@ func (s *stringList) Set(v string) error {
 
 func main() {
 	var (
-		listRegistryFiles bool
-		descriptorSets    stringList
-		sourcesFlags      stringList
-		envoyVersion      string
-		matchRegistry     bool
-		outJSON           string
-		outGzip           string
+		listRegistryFiles   bool
+		descriptorSets      stringList
+		sourcesFlags        stringList
+		envoyVersion        string
+		envoyReleaseVersion string
+		envoyDocsVersion    string
+		matchRegistry       bool
+		verifyRegistryMatch bool
+		outJSON             string
+		outGzip             string
+		diffFrom            string
+		diffTo              string
 	)
 	flag.BoolVar(&listRegistryFiles, "list-registry-files", false, "print all unique .proto file paths registered in SchemaRegistry, one per line")
 	flag.Var(&descriptorSets, "descriptor-set", "input binary FileDescriptorSet .pb built with --include_source_info (repeatable)")
 	flag.Var(&sourcesFlags, "source", "source metadata entry in key=value form (repeatable)")
-	flag.StringVar(&envoyVersion, "envoy-version", "", "Envoy API version label (e.g., v1.40.0)")
+	flag.StringVar(&envoyVersion, "envoy-version", "", "go-control-plane/envoy module version label (e.g., v1.40.0)")
+	flag.StringVar(&envoyReleaseVersion, "envoy-release-version", "", "pinned Envoy proxy release version label (e.g., v1.40.0)")
+	flag.StringVar(&envoyDocsVersion, "envoy-docs-version", "", "Envoy docs URL version segment (e.g., v1.40.0)")
 	flag.BoolVar(&matchRegistry, "match-registry", false, "restrict output to .proto files registered in SchemaRegistry")
+	flag.BoolVar(&verifyRegistryMatch, "verify-registry-match", false, "fail if extracted messages, fields, or enum values diverge from SchemaRegistry")
 	flag.StringVar(&outJSON, "out-json", "", "write uncompressed JSON output to this path")
 	flag.StringVar(&outGzip, "out-gzip", "", "write deterministic gzipped JSON output to this path")
+	flag.StringVar(&diffFrom, "diff-from", "", "generate a Markdown schema upgrade report comparing this old .json.gz against --diff-to (or bundled docs)")
+	flag.StringVar(&diffTo, "diff-to", "", "new .json.gz path for --diff-from (defaults to internal/protodocs/envoy_v3_docs.json.gz)")
 	flag.Parse()
+
+	if diffFrom != "" {
+		if err := runSchemaDiff(diffFrom, diffTo); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if listRegistryFiles {
 		files, err := registryProtoFiles()
@@ -54,8 +73,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "error: at least one --descriptor-set is required")
 		os.Exit(2)
 	}
-	if outJSON == "" && outGzip == "" {
-		fmt.Fprintln(os.Stderr, "error: at least one of --out-json or --out-gzip is required")
+	if outJSON == "" && outGzip == "" && !verifyRegistryMatch {
+		fmt.Fprintln(os.Stderr, "error: at least one of --out-json, --out-gzip, or --verify-registry-match is required")
 		os.Exit(2)
 	}
 
@@ -84,21 +103,49 @@ func main() {
 
 	merged := protodocs.NewDocIndex()
 	merged.EnvoyVersion = envoyVersion
+	merged.EnvoyReleaseVersion = envoyReleaseVersion
+	merged.EnvoyDocsVersion = envoyDocsVersion
 	for k, v := range sources {
 		merged.Sources[k] = v
 	}
 
 	for _, dsPath := range descriptorSets {
 		part, err := protodocs.ExtractFromDescriptorSetFile(dsPath, protodocs.ExtractOptions{
-			EnvoyVersion: envoyVersion,
-			Sources:      sources,
-			AllowedFiles: allowed,
+			EnvoyVersion:        envoyVersion,
+			EnvoyReleaseVersion: envoyReleaseVersion,
+			EnvoyDocsVersion:    envoyDocsVersion,
+			Sources:             sources,
+			AllowedFiles:        allowed,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
 		merged = merged.Merge(part)
+	}
+
+	if verifyRegistryMatch {
+		mds, err := registryMessageDescriptors()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error loading SchemaRegistry descriptors: %v\n", err)
+			os.Exit(1)
+		}
+		mismatches := protodocs.VerifyDescriptorParity(merged, mds, protodocs.DefaultParityOptions())
+		if len(mismatches) > 0 {
+			fmt.Fprintf(os.Stderr, "error: protodocs/SchemaRegistry parity check failed with %d mismatch(es) (check ENVOY_PROTO_COMMIT and transitive commits in build/envoy-version.env):\n", len(mismatches))
+			limit := len(mismatches)
+			if limit > 30 {
+				limit = 30
+			}
+			for _, mm := range mismatches[:limit] {
+				fmt.Fprintf(os.Stderr, "  - %s\n", mm)
+			}
+			if len(mismatches) > limit {
+				fmt.Fprintf(os.Stderr, "  ... and %d more\n", len(mismatches)-limit)
+			}
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "verified 1:1 message, field, and enum parity against SchemaRegistry (%d descriptors)\n", len(mds))
 	}
 
 	if outJSON != "" {
@@ -127,7 +174,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "wrote %s (%d bytes)\n", outGzip, len(gz))
 	}
 
-	// Print summary stats and coverage against SchemaRegistry.
+	// Print summary stats.
 	nonEmptyMsgs := 0
 	totalFields := 0
 	nonEmptyFields := 0
@@ -146,21 +193,64 @@ func main() {
 		len(merged.Messages), nonEmptyMsgs, totalFields, nonEmptyFields, len(merged.Enums))
 }
 
+func runSchemaDiff(fromPath, toPath string) error {
+	oldBytes, err := os.ReadFile(fromPath)
+	if err != nil {
+		return fmt.Errorf("read --diff-from %q: %w", fromPath, err)
+	}
+	oldIdx, err := protodocs.UnmarshalGzip(oldBytes)
+	if err != nil {
+		return fmt.Errorf("unmarshal --diff-from %q: %w", fromPath, err)
+	}
+
+	var newIdx *protodocs.DocIndex
+	if toPath == "" {
+		newIdx, err = protodocs.Bundled()
+		if err != nil {
+			return fmt.Errorf("load bundled protodocs: %w", err)
+		}
+	} else {
+		newBytes, err := os.ReadFile(toPath)
+		if err != nil {
+			return fmt.Errorf("read --diff-to %q: %w", toPath, err)
+		}
+		newIdx, err = protodocs.UnmarshalGzip(newBytes)
+		if err != nil {
+			return fmt.Errorf("unmarshal --diff-to %q: %w", toPath, err)
+		}
+	}
+
+	tier1 := make(map[string]bool)
+	for _, name := range schema.Tier1FullNames() {
+		tier1[name] = true
+	}
+	diff := protodocs.DiffDocIndex(oldIdx, newIdx, protodocs.DiffOptions{
+		Tier1Messages:     tier1,
+		ReservedTier1Keys: decompiler.ReservedTier1Keys(),
+	})
+	fmt.Print(diff.FormatMarkdown())
+	return nil
+}
+
 func registryProtoFiles() ([]string, error) {
 	reg, err := schema.NewRegistry(schema.RegistryOptions{})
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[string]bool)
-	for _, ti := range reg.ListTypes("") {
-		if ti.FilePath != "" {
-			seen[ti.FilePath] = true
+	return reg.ListFilePaths(), nil
+}
+
+func registryMessageDescriptors() ([]protoreflect.MessageDescriptor, error) {
+	reg, err := schema.NewRegistry(schema.RegistryOptions{})
+	if err != nil {
+		return nil, err
+	}
+	types := reg.ListTypes("")
+	out := make([]protoreflect.MessageDescriptor, 0, len(types))
+	for _, ti := range types {
+		if md, _, ok := reg.DescribeType(ti.FullName); ok && md != nil {
+			out = append(out, md)
 		}
 	}
-	out := make([]string, 0, len(seen))
-	for f := range seen {
-		out = append(out, f)
-	}
-	sort.Strings(out)
 	return out, nil
 }

@@ -337,3 +337,22 @@ func TestPascalFieldToSnake(t *testing.T) {
 		}
 	}
 }
+
+func TestEnvoyVersionMatchesPinned(t *testing.T) {
+	cases := []struct {
+		actual, pinned string
+		want           bool
+	}{
+		{"v1.40.0", "v1.40.0", true},
+		{"v1.40.2", "v1.40.0", true},
+		{"1.40.0", "v1.40.0", true},
+		{"v1.39.6", "v1.40.0", false},
+		{"v1.41.0", "v1.40.0", false},
+		{"", "v1.40.0", true},
+	}
+	for _, tc := range cases {
+		if got := envoyVersionMatchesPinned(tc.actual, tc.pinned); got != tc.want {
+			t.Errorf("envoyVersionMatchesPinned(%q, %q) = %v, want %v", tc.actual, tc.pinned, got, tc.want)
+		}
+	}
+}
