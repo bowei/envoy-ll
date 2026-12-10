@@ -11,7 +11,6 @@ import (
 	"github.com/envoy-little-lang/ell/internal/schema"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/anypb"
-	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -105,24 +104,13 @@ func (l *liftContext) liftMapValue(fd protoreflect.FieldDescriptor, m protorefle
 
 	entries := make([]ir.FieldEntry, len(items))
 	for i, it := range items {
-		elemPath := joinMapPath(stripLastSegment(protoPath, string(fd.Name())), string(fd.Name()), keyKind, it.keyStr)
+		elemPath := schema.JoinProtoMapKey(protoPath, keyKind, it.keyStr)
 		entries[i] = ir.FieldEntry{
 			Name:  it.keyStr,
 			Value: l.liftSingularValue(valFD, it.val, elemPath, inRawBlock),
 		}
 	}
 	return &ir.ObjectValue{Entries: entries}
-}
-
-func stripLastSegment(protoPath, fieldName string) string {
-	if protoPath == fieldName {
-		return ""
-	}
-	suffix := "." + fieldName
-	if len(protoPath) > len(suffix) && protoPath[len(protoPath)-len(suffix):] == suffix {
-		return protoPath[:len(protoPath)-len(suffix)]
-	}
-	return ""
 }
 
 func stringifyMapKey(kind protoreflect.Kind, k protoreflect.MapKey) string {
@@ -206,12 +194,19 @@ func (l *liftContext) liftNestedMessageValue(parentFD protoreflect.FieldDescript
 
 	case "google.protobuf.BoolValue":
 		if len(msg.GetUnknown()) == 0 {
-			return &ir.BoolValue{Val: readWrapperBool(msg)}
+			var b bool
+			if v, ok := readWrapperValue(msg); ok {
+				b = v.Bool()
+			}
+			return &ir.BoolValue{Val: b}
 		}
 
 	case "google.protobuf.Int32Value", "google.protobuf.Int64Value":
 		if len(msg.GetUnknown()) == 0 {
-			iv := readWrapperInt(msg)
+			var iv int64
+			if v, ok := readWrapperValue(msg); ok {
+				iv = v.Int()
+			}
 			if iv > 0 && l.opts.PreserveByteUnits && parentFD != nil && l.reg.IsByteSizeField(parentFD) {
 				if raw, ok := schema.FormatByteSizeCanonical(uint64(iv)); ok {
 					return &ir.ByteSizeValue{Bytes: uint64(iv), Raw: raw}
@@ -222,7 +217,10 @@ func (l *liftContext) liftNestedMessageValue(parentFD protoreflect.FieldDescript
 
 	case "google.protobuf.UInt32Value", "google.protobuf.UInt64Value":
 		if len(msg.GetUnknown()) == 0 {
-			uv := readWrapperUint(msg)
+			var uv uint64
+			if v, ok := readWrapperValue(msg); ok {
+				uv = v.Uint()
+			}
 			if uv > 0 && l.opts.PreserveByteUnits && parentFD != nil && l.reg.IsByteSizeField(parentFD) {
 				if raw, ok := schema.FormatByteSizeCanonical(uv); ok {
 					return &ir.ByteSizeValue{Bytes: uv, Raw: raw}
@@ -233,17 +231,29 @@ func (l *liftContext) liftNestedMessageValue(parentFD protoreflect.FieldDescript
 
 	case "google.protobuf.FloatValue", "google.protobuf.DoubleValue":
 		if len(msg.GetUnknown()) == 0 {
-			return &ir.FloatValue{Val: readWrapperFloat(msg)}
+			var f float64
+			if v, ok := readWrapperValue(msg); ok {
+				f = v.Float()
+			}
+			return &ir.FloatValue{Val: f}
 		}
 
 	case "google.protobuf.StringValue":
 		if len(msg.GetUnknown()) == 0 {
-			return &ir.StringValue{Val: readWrapperString(msg)}
+			var s string
+			if v, ok := readWrapperValue(msg); ok {
+				s = v.String()
+			}
+			return &ir.StringValue{Val: s}
 		}
 
 	case "google.protobuf.BytesValue":
 		if len(msg.GetUnknown()) == 0 {
-			return &ir.StringValue{Val: base64.StdEncoding.EncodeToString(readWrapperBytes(msg))}
+			var raw []byte
+			if v, ok := readWrapperValue(msg); ok {
+				raw = v.Bytes()
+			}
+			return &ir.StringValue{Val: base64.StdEncoding.EncodeToString(raw)}
 		}
 
 	case "google.protobuf.Empty":
@@ -310,98 +320,38 @@ func (l *liftContext) liftNestedMessageValue(parentFD protoreflect.FieldDescript
 	return &ir.ObjectValue{Entries: entries}
 }
 
-func (l *liftContext) liftReflectDuration(msg protoreflect.Message, protoPath string) ir.Value {
-	var sec int64
-	var nanos int32
-	if d, ok := msg.Interface().(*durationpb.Duration); ok {
-		sec = d.GetSeconds()
-		nanos = d.GetNanos()
-	} else {
-		fields := msg.Descriptor().Fields()
-		if fd := fields.ByName("seconds"); fd != nil && msg.Has(fd) {
-			sec = msg.Get(fd).Int()
-		}
-		if fd := fields.ByName("nanos"); fd != nil && msg.Has(fd) {
-			nanos = int32(msg.Get(fd).Int())
-		}
+func readSecondsNanos(msg protoreflect.Message) (sec int64, nanos int32) {
+	fields := msg.Descriptor().Fields()
+	if fd := fields.ByName("seconds"); fd != nil && msg.Has(fd) {
+		sec = msg.Get(fd).Int()
 	}
+	if fd := fields.ByName("nanos"); fd != nil && msg.Has(fd) {
+		nanos = int32(msg.Get(fd).Int())
+	}
+	return sec, nanos
+}
+
+func (l *liftContext) liftReflectDuration(msg protoreflect.Message, protoPath string) ir.Value {
+	sec, nanos := readSecondsNanos(msg)
 	return l.normalizeDuration(sec, nanos, protoPath)
 }
 
 func (l *liftContext) liftReflectTimestamp(msg protoreflect.Message) ir.Value {
-	var sec int64
-	var nanos int32
-	if ts, ok := msg.Interface().(*timestamppb.Timestamp); ok {
-		sec = ts.GetSeconds()
-		nanos = ts.GetNanos()
-	} else {
-		fields := msg.Descriptor().Fields()
-		if fd := fields.ByName("seconds"); fd != nil && msg.Has(fd) {
-			sec = msg.Get(fd).Int()
-		}
-		if fd := fields.ByName("nanos"); fd != nil && msg.Has(fd) {
-			nanos = int32(msg.Get(fd).Int())
-		}
-	}
+	sec, nanos := readSecondsNanos(msg)
 	t := (&timestamppb.Timestamp{Seconds: sec, Nanos: nanos}).AsTime().UTC()
 	return &ir.StringValue{Val: t.Format("2006-01-02T15:04:05.999999999Z")}
 }
 
 func messageToAny(msg protoreflect.Message) *anypb.Any {
-	if a, ok := msg.Interface().(*anypb.Any); ok {
-		return a
-	}
-	fields := msg.Descriptor().Fields()
-	var a anypb.Any
-	if fd := fields.ByName("type_url"); fd != nil && msg.Has(fd) {
-		a.TypeUrl = msg.Get(fd).String()
-	}
-	if fd := fields.ByName("value"); fd != nil && msg.Has(fd) {
-		a.Value = msg.Get(fd).Bytes()
-	}
-	return &a
+	typeURL, val := schema.ReadAnyFields(msg)
+	return &anypb.Any{TypeUrl: typeURL, Value: val}
 }
 
-func readWrapperBool(msg protoreflect.Message) bool {
+func readWrapperValue(msg protoreflect.Message) (protoreflect.Value, bool) {
 	if fd := msg.Descriptor().Fields().ByName("value"); fd != nil && msg.Has(fd) {
-		return msg.Get(fd).Bool()
+		return msg.Get(fd), true
 	}
-	return false
-}
-
-func readWrapperInt(msg protoreflect.Message) int64 {
-	if fd := msg.Descriptor().Fields().ByName("value"); fd != nil && msg.Has(fd) {
-		return msg.Get(fd).Int()
-	}
-	return 0
-}
-
-func readWrapperUint(msg protoreflect.Message) uint64 {
-	if fd := msg.Descriptor().Fields().ByName("value"); fd != nil && msg.Has(fd) {
-		return msg.Get(fd).Uint()
-	}
-	return 0
-}
-
-func readWrapperFloat(msg protoreflect.Message) float64 {
-	if fd := msg.Descriptor().Fields().ByName("value"); fd != nil && msg.Has(fd) {
-		return msg.Get(fd).Float()
-	}
-	return 0
-}
-
-func readWrapperString(msg protoreflect.Message) string {
-	if fd := msg.Descriptor().Fields().ByName("value"); fd != nil && msg.Has(fd) {
-		return msg.Get(fd).String()
-	}
-	return ""
-}
-
-func readWrapperBytes(msg protoreflect.Message) []byte {
-	if fd := msg.Descriptor().Fields().ByName("value"); fd != nil && msg.Has(fd) {
-		return msg.Get(fd).Bytes()
-	}
-	return nil
+	return protoreflect.Value{}, false
 }
 
 // --- google.protobuf.Struct / Value / ListValue lifting ---
@@ -414,22 +364,6 @@ func liftStructPB(st *structpb.Struct) *ir.ObjectValue {
 }
 
 func liftStructReflect(msg protoreflect.Message) *ir.ObjectValue {
-	if st, ok := msg.Interface().(*structpb.Struct); ok {
-		keys := make([]string, 0, len(st.GetFields()))
-		for k := range st.GetFields() {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		entries := make([]ir.FieldEntry, len(keys))
-		for i, k := range keys {
-			entries[i] = ir.FieldEntry{
-				Name:  k,
-				Value: liftStructPBValue(st.Fields[k]),
-			}
-		}
-		return &ir.ObjectValue{Entries: entries}
-	}
-
 	fd := msg.Descriptor().Fields().ByName("fields")
 	if fd == nil || !msg.Has(fd) {
 		return &ir.ObjectValue{}
@@ -455,35 +389,9 @@ func liftStructReflect(msg protoreflect.Message) *ir.ObjectValue {
 	return &ir.ObjectValue{Entries: entries}
 }
 
-func liftStructPBValue(v *structpb.Value) ir.Value {
-	if v == nil {
-		return &ir.NullValue{}
-	}
-	switch k := v.Kind.(type) {
-	case *structpb.Value_NullValue:
-		return &ir.NullValue{}
-	case *structpb.Value_NumberValue:
-		return structNumberToIR(k.NumberValue)
-	case *structpb.Value_StringValue:
-		return &ir.StringValue{Val: k.StringValue}
-	case *structpb.Value_BoolValue:
-		return &ir.BoolValue{Val: k.BoolValue}
-	case *structpb.Value_StructValue:
-		return liftStructPB(k.StructValue)
-	case *structpb.Value_ListValue:
-		elems := make([]ir.Value, len(k.ListValue.GetValues()))
-		for i, el := range k.ListValue.GetValues() {
-			elems[i] = liftStructPBValue(el)
-		}
-		return &ir.ListValue{Elements: elems}
-	default:
-		return &ir.NullValue{}
-	}
-}
-
 func liftStructValueReflect(msg protoreflect.Message) ir.Value {
-	if v, ok := msg.Interface().(*structpb.Value); ok {
-		return liftStructPBValue(v)
+	if !msg.IsValid() {
+		return &ir.NullValue{}
 	}
 	fields := msg.Descriptor().Fields()
 	if fd := fields.ByName("null_value"); fd != nil && msg.Has(fd) {
@@ -508,12 +416,8 @@ func liftStructValueReflect(msg protoreflect.Message) ir.Value {
 }
 
 func liftStructListReflect(msg protoreflect.Message) ir.Value {
-	if lv, ok := msg.Interface().(*structpb.ListValue); ok {
-		elems := make([]ir.Value, len(lv.GetValues()))
-		for i, el := range lv.GetValues() {
-			elems[i] = liftStructPBValue(el)
-		}
-		return &ir.ListValue{Elements: elems}
+	if !msg.IsValid() {
+		return &ir.ListValue{}
 	}
 	fd := msg.Descriptor().Fields().ByName("values")
 	if fd == nil || !msg.Has(fd) {

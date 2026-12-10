@@ -91,11 +91,7 @@ func (c *diagCollector) hasErrors() bool {
 // promoteStrict promotes all SeverityWarning diagnostics to SeverityError.
 // SeverityInfo diagnostics (I3001-I3003) are never promoted.
 func (c *diagCollector) promoteStrict() {
-	for i := range c.diags {
-		if c.diags[i].Severity == diag.SeverityWarning {
-			c.diags[i].Severity = diag.SeverityError
-		}
-	}
+	diag.PromoteWarnings(c.diags)
 }
 
 func (c *diagCollector) sorted() []diag.Diagnostic {

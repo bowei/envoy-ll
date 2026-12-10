@@ -1,8 +1,10 @@
 package diag
 
 import (
+	"cmp"
+	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -89,6 +91,58 @@ func (d Diagnostic) String() string {
 	return b.String()
 }
 
+// ParseSeverity parses a canonical severity name ("error", "warning", "info"),
+// case-insensitively.
+func ParseSeverity(s string) (Severity, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "error":
+		return SeverityError, true
+	case "warning":
+		return SeverityWarning, true
+	case "info":
+		return SeverityInfo, true
+	default:
+		return 0, false
+	}
+}
+
+// MarshalJSON encodes Severity as its canonical lowercase string name.
+func (s Severity) MarshalJSON() ([]byte, error) {
+	return json.Marshal(s.String())
+}
+
+// UnmarshalJSON decodes Severity from either a canonical string name or a
+// numeric uint8 value.
+func (s *Severity) UnmarshalJSON(data []byte) error {
+	var str string
+	if err := json.Unmarshal(data, &str); err == nil {
+		if parsed, ok := ParseSeverity(str); ok {
+			*s = parsed
+		} else {
+			*s = 0
+		}
+		return nil
+	}
+	var num uint8
+	if err := json.Unmarshal(data, &num); err != nil {
+		return err
+	}
+	*s = Severity(num)
+	return nil
+}
+
+// WithHint returns a copy of d with Hint set.
+func (d Diagnostic) WithHint(hint string) Diagnostic {
+	d.Hint = hint
+	return d
+}
+
+// WithProtoPath returns a copy of d with ProtoPath set.
+func (d Diagnostic) WithProtoPath(protoPath string) Diagnostic {
+	d.ProtoPath = protoPath
+	return d
+}
+
 // HasErrors reports whether any diagnostic in diags has SeverityError.
 func HasErrors(diags []Diagnostic) bool {
 	for _, d := range diags {
@@ -99,30 +153,39 @@ func HasErrors(diags []Diagnostic) bool {
 	return false
 }
 
+// HasWarnings reports whether any diagnostic in diags has SeverityWarning.
+func HasWarnings(diags []Diagnostic) bool {
+	for _, d := range diags {
+		if d.Severity == SeverityWarning {
+			return true
+		}
+	}
+	return false
+}
+
+// PromoteWarnings promotes all SeverityWarning diagnostics in diags to
+// SeverityError in place. SeverityInfo diagnostics are never promoted.
+func PromoteWarnings(diags []Diagnostic) {
+	for i := range diags {
+		if diags[i].Severity == SeverityWarning {
+			diags[i].Severity = SeverityError
+		}
+	}
+}
+
 // Sort sorts diagnostics deterministically in-place by:
 // (Span.File, Span.Start.Offset, Span.End.Offset, ProtoPath, Severity, Code, Message).
 func Sort(diags []Diagnostic) {
-	sort.SliceStable(diags, func(i, j int) bool {
-		a, b := diags[i], diags[j]
-		if a.Span.File != b.Span.File {
-			return a.Span.File < b.Span.File
-		}
-		if a.Span.Start.Offset != b.Span.Start.Offset {
-			return a.Span.Start.Offset < b.Span.Start.Offset
-		}
-		if a.Span.End.Offset != b.Span.End.Offset {
-			return a.Span.End.Offset < b.Span.End.Offset
-		}
-		if a.ProtoPath != b.ProtoPath {
-			return a.ProtoPath < b.ProtoPath
-		}
-		if a.Severity != b.Severity {
-			return a.Severity < b.Severity
-		}
-		if a.Code != b.Code {
-			return a.Code < b.Code
-		}
-		return a.Message < b.Message
+	slices.SortStableFunc(diags, func(a, b Diagnostic) int {
+		return cmp.Or(
+			cmp.Compare(a.Span.File, b.Span.File),
+			cmp.Compare(a.Span.Start.Offset, b.Span.Start.Offset),
+			cmp.Compare(a.Span.End.Offset, b.Span.End.Offset),
+			cmp.Compare(a.ProtoPath, b.ProtoPath),
+			cmp.Compare(a.Severity, b.Severity),
+			cmp.Compare(a.Code, b.Code),
+			cmp.Compare(a.Message, b.Message),
+		)
 	})
 }
 

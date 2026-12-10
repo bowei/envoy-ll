@@ -3,16 +3,15 @@ package compiler
 import (
 	"context"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 
 	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	"github.com/envoy-little-lang/ell/internal/diag"
 	"github.com/envoy-little-lang/ell/internal/schema"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // runProtoSemanticChecks performs descriptor-driven semantic cross-reference
@@ -151,7 +150,7 @@ func runProtoSemanticChecks(
 	// Check that a Bootstrap declaring an internal_listener registers the
 	// mandatory envoy.bootstrap.internal_listener bootstrap extension.
 	if isBootstrapFmt && hasAnyBootstrap && firstInternalListenerPath != "" && !hasBootstrapInternalExt {
-		var prov *ProvenanceTable
+		var prov *provenanceTable
 		if firstInternalListenerEnvIdx < len(emitRes.provenances) {
 			prov = emitRes.provenances[firstInternalListenerEnvIdx]
 		}
@@ -172,7 +171,7 @@ func runProtoSemanticChecks(
 		if env == nil || env.Message == nil {
 			continue
 		}
-		var prov *ProvenanceTable
+		var prov *provenanceTable
 		if i < len(emitRes.provenances) {
 			prov = emitRes.provenances[i]
 		}
@@ -181,15 +180,13 @@ func runProtoSemanticChecks(
 			overlayPaths[ov.ProtoPath] = true
 		}
 
-		var walk func(m protoreflect.Message, path string, anyDepth int)
-		walk = func(m protoreflect.Message, path string, anyDepth int) {
-			if !m.IsValid() || anyDepth > maxValidateAnyDepth {
-				return
-			}
+		schema.WalkProtoMessages(env.Message.ProtoReflect(), "", schema.WalkProtoOptions{
+			Reg:          opts.Registry,
+			SkipAnyPaths: overlayPaths,
+			MaxAnyDepth:  maxValidateAnyDepth,
+		}, func(m protoreflect.Message, path string, _ bool) bool {
 			md := m.Descriptor()
-			fullName := md.FullName()
-
-			switch fullName {
+			switch md.FullName() {
 			case "envoy.config.core.v3.GrpcService.EnvoyGrpc":
 				if fd := md.Fields().ByName("cluster_name"); fd != nil && m.Has(fd) {
 					name := m.Get(fd).String()
@@ -236,73 +233,12 @@ func runProtoSemanticChecks(
 						}
 					}
 				}
-
-			case "google.protobuf.Any":
-				if overlayPaths[path] {
-					return
-				}
-				if a, ok := m.Interface().(*anypb.Any); ok && a != nil && a.TypeUrl != "" {
-					if mt, found := opts.Registry.FindMessageByURL(a.TypeUrl); found {
-						child := mt.New().Interface()
-						if err := proto.Unmarshal(a.Value, child); err == nil {
-							walk(child.ProtoReflect(), path, anyDepth+1)
-						}
-					}
-				}
-				return
 			}
-
-			// Deterministic ascending field-number traversal.
-			fds := md.Fields()
-			for j := 0; j < fds.Len(); j++ {
-				fd := fds.Get(j)
-				if !m.Has(fd) {
-					continue
-				}
-				fp := joinProtoPath(path, string(fd.Name()))
-				switch {
-				case fd.IsList():
-					if fd.Kind() != protoreflect.MessageKind {
-						continue
-					}
-					list := m.Get(fd).List()
-					for k := 0; k < list.Len(); k++ {
-						walk(list.Get(k).Message(), joinProtoIndex(fp, k), anyDepth)
-					}
-				case fd.IsMap():
-					if fd.MapValue().Kind() != protoreflect.MessageKind {
-						continue
-					}
-					mp := m.Get(fd).Map()
-					type mkv struct {
-						k protoreflect.MapKey
-						s string
-						v protoreflect.Value
-					}
-					var items []mkv
-					mp.Range(func(k protoreflect.MapKey, v protoreflect.Value) bool {
-						items = append(items, mkv{k: k, s: k.String(), v: v})
-						return true
-					})
-					sort.Slice(items, func(a, b int) bool { return items[a].s < items[b].s })
-					for _, item := range items {
-						walk(item.v.Message(), joinProtoMapKey(fp, fd.MapKey().Kind(), item.s), anyDepth)
-					}
-				case fd.Kind() == protoreflect.MessageKind:
-					walk(m.Get(fd).Message(), fp, anyDepth)
-				}
-			}
-		}
-
-		walk(env.Message.ProtoReflect(), "", 0)
+			return true
+		})
 	}
 }
 
 func sortedMapKeys(m map[string]bool) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(m))
 }

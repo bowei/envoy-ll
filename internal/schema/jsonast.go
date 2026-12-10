@@ -3,6 +3,7 @@ package schema
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -15,18 +16,62 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const maxYAMLExpandedNodes = 1_000_000
+const (
+	maxYAMLExpandedNodes = 1_000_000
+	defaultMaxJSONDepth  = 128
+)
 
-type jKind uint8
+// ErrJSONDepthExceeded is returned by ParseJSON when JSON nesting exceeds maxDepth.
+var ErrJSONDepthExceeded = errors.New("JSON nesting depth exceeded")
+
+// JSONKind classifies a decoded JSON AST node.
+type JSONKind uint8
 
 const (
-	jKindNull jKind = iota
-	jKindBool
-	jKindNumber
-	jKindString
-	jKindArray
-	jKindObject
+	JSONNull JSONKind = iota
+	JSONBool
+	JSONNumber
+	JSONString
+	JSONArray
+	JSONObject
 )
+
+// String returns the canonical lowercase JSON type name.
+func (k JSONKind) String() string {
+	switch k {
+	case JSONNull:
+		return "null"
+	case JSONBool:
+		return "bool"
+	case JSONNumber:
+		return "number"
+	case JSONString:
+		return "string"
+	case JSONArray:
+		return "array"
+	case JSONObject:
+		return "object"
+	default:
+		return "unknown"
+	}
+}
+
+type jKind = JSONKind
+
+const (
+	jKindNull   = JSONNull
+	jKindBool   = JSONBool
+	jKindNumber = JSONNumber
+	jKindString = JSONString
+	jKindArray  = JSONArray
+	jKindObject = JSONObject
+)
+
+// JSONEntry is a single key/value pair inside an ordered JSONNode object.
+type JSONEntry struct {
+	Key string
+	Val *jNode
+}
 
 type jKV struct {
 	key string
@@ -44,6 +89,22 @@ type jNode struct {
 	entries []jKV
 	line    int
 	col     int
+}
+
+// JSONNode is the exported view of an ordered, lossless JSON AST node.
+type JSONNode = jNode
+
+func (n *JSONNode) Kind() JSONKind   { return n.kind }
+func (n *JSONNode) Bool() bool       { return n.boolVal }
+func (n *JSONNode) String() string   { return n.strVal }
+func (n *JSONNode) Number() string   { return n.numRaw }
+func (n *JSONNode) Elems() []*jNode  { return n.elems }
+func (n *JSONNode) Entries() []JSONEntry {
+	out := make([]JSONEntry, len(n.entries))
+	for i, kv := range n.entries {
+		out[i] = JSONEntry{Key: kv.key, Val: kv.val}
+	}
+	return out
 }
 
 func (n *jNode) get(key string) (*jNode, bool) {
@@ -206,13 +267,17 @@ func writeJSONString(buf *bytes.Buffer, s string) {
 	buf.Write(b)
 }
 
-// parseJSONSingle parses a single JSON value into an ordered jNode AST using
-// json.Decoder.UseNumber() so 64-bit integers never pass through float64.
-func parseJSONSingle(data []byte) (*jNode, error) {
+// ParseJSON parses a single JSON value into an ordered JSONNode AST using
+// json.Decoder.UseNumber() so 64-bit integers never pass through float64,
+// enforcing maxDepth (defaulting to 128 when <= 0).
+func ParseJSON(data []byte, maxDepth int) (*JSONNode, error) {
+	if maxDepth <= 0 {
+		maxDepth = defaultMaxJSONDepth
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 
-	node, err := decodeJSONValue(dec)
+	node, err := decodeJSONValue(dec, 0, maxDepth)
 	if err != nil {
 		return nil, err
 	}
@@ -226,15 +291,24 @@ func parseJSONSingle(data []byte) (*jNode, error) {
 	return node, nil
 }
 
-func decodeJSONValue(dec *json.Decoder) (*jNode, error) {
+// parseJSONSingle parses a single JSON value into an ordered jNode AST using
+// json.Decoder.UseNumber() so 64-bit integers never pass through float64.
+func parseJSONSingle(data []byte) (*jNode, error) {
+	return ParseJSON(data, defaultMaxJSONDepth)
+}
+
+func decodeJSONValue(dec *json.Decoder, depth, maxDepth int) (*jNode, error) {
+	if depth > maxDepth {
+		return nil, fmt.Errorf("%w (%d)", ErrJSONDepthExceeded, maxDepth)
+	}
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
 	}
-	return decodeJSONToken(dec, tok)
+	return decodeJSONToken(dec, tok, depth, maxDepth)
 }
 
-func decodeJSONToken(dec *json.Decoder, tok json.Token) (*jNode, error) {
+func decodeJSONToken(dec *json.Decoder, tok json.Token, depth, maxDepth int) (*jNode, error) {
 	switch v := tok.(type) {
 	case nil:
 		return &jNode{kind: jKindNull}, nil
@@ -257,7 +331,7 @@ func decodeJSONToken(dec *json.Decoder, tok json.Token) (*jNode, error) {
 				if !ok {
 					return nil, fmt.Errorf("expected string JSON object key, got %T", keyTok)
 				}
-				val, err := decodeJSONValue(dec)
+				val, err := decodeJSONValue(dec, depth+1, maxDepth)
 				if err != nil {
 					return nil, err
 				}
@@ -274,7 +348,7 @@ func decodeJSONToken(dec *json.Decoder, tok json.Token) (*jNode, error) {
 		case '[':
 			arr := &jNode{kind: jKindArray}
 			for dec.More() {
-				el, err := decodeJSONValue(dec)
+				el, err := decodeJSONValue(dec, depth+1, maxDepth)
 				if err != nil {
 					return nil, err
 				}

@@ -2,7 +2,7 @@ package elldiff
 
 import (
 	"math"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/envoy-little-lang/ell/internal/syntax"
@@ -80,9 +80,8 @@ const (
 	tagDepthCutoff
 )
 
-// isTypeKeywordBlock reports whether a block keyword carries protobuf type labels.
 func isTypeKeywordBlock(raw string) bool {
-	return raw == "typed" || raw == "any" || raw == "any_raw" || raw == "protocol_option"
+	return syntax.IsTypeKeywordBlock(raw)
 }
 
 // isOrderSensitiveContainer reports whether all children of a block form an
@@ -114,77 +113,23 @@ func isNetworkFilterBlock(blockType string) bool {
 }
 
 func canonicalizeTypeName(s string) string {
-	s = strings.TrimPrefix(s, "type.googleapis.com/")
-	s = strings.TrimPrefix(s, ".")
-	return s
+	return syntax.CanonicalProtoTypeName(s)
 }
 
 func decodeTokenLabel(tok syntax.Token) string {
-	if tok.Kind == syntax.TokenString || tok.Kind == syntax.TokenRawString {
-		if s, err := syntax.UnquoteString(tok); err == nil {
-			return s
-		}
-	}
-	return tok.Raw
+	return syntax.DecodeToken(tok)
 }
 
 func decodeLabels(tokens []syntax.Token) []string {
-	if len(tokens) == 0 {
-		return nil
-	}
-	out := make([]string, len(tokens))
-	for i, tok := range tokens {
-		out[i] = decodeTokenLabel(tok)
-	}
-	return out
+	return syntax.DecodeTokens(tokens)
 }
 
-// extractTypeAliases extracts alias -> canonical proto package entries from
-// top-level %type_alias blocks in f.
 func extractTypeAliases(f *syntax.File) map[string]string {
-	aliases := make(map[string]string)
-	if f == nil {
-		return aliases
-	}
-	for _, item := range f.Items {
-		blk, ok := item.(*syntax.Block)
-		if !ok || blk.Type.Raw != "%type_alias" {
-			continue
-		}
-		for _, child := range blk.Items {
-			attr, ok := child.(*syntax.Attribute)
-			if !ok {
-				continue
-			}
-			key := attr.KeyName()
-			if key == "" {
-				continue
-			}
-			val, ok := exprStringValue(attr.Value)
-			if !ok {
-				continue
-			}
-			pkg := strings.TrimSuffix(canonicalizeTypeName(val), ".")
-			if pkg != "" {
-				aliases[key] = pkg
-			}
-		}
-	}
-	return aliases
+	return syntax.ExtractTypeAliases(f)
 }
 
-// resolveTypeLabel expands an alias-qualified or string type label token into
-// its canonical protobuf full type name.
 func resolveTypeLabel(tok syntax.Token, aliases map[string]string) string {
-	if tok.Kind == syntax.TokenQualifiedIdent {
-		if alias, rest, ok := syntax.ParseQualifiedLabel(tok); ok {
-			if pkg, found := aliases[alias]; found && pkg != "" {
-				return canonicalizeTypeName(pkg + "." + rest)
-			}
-			return canonicalizeTypeName(alias + "." + rest)
-		}
-	}
-	return canonicalizeTypeName(decodeTokenLabel(tok))
+	return syntax.ResolveTypeLabel(tok, aliases)
 }
 
 func normalizedBlockLabels(blockType string, labels []syntax.Token, aliases map[string]string) []string {
@@ -214,28 +159,8 @@ func normalizedFoldedLabels(labels []syntax.Token, aliases map[string]string) []
 	return out
 }
 
-func stringSlicesEqual(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 func exprStringValue(expr syntax.Expr) (string, bool) {
-	switch e := expr.(type) {
-	case *syntax.LiteralExpr:
-		if e.Kind == syntax.LiteralString {
-			return e.StrVal, true
-		}
-	case *syntax.ConcatStringExpr:
-		return e.Value, true
-	}
-	return "", false
+	return syntax.ExprStringValue(expr)
 }
 
 // exprUint64Value extracts a non-negative integer value from either a
@@ -259,18 +184,7 @@ func exprUint64Value(expr syntax.Expr) (uint64, bool) {
 }
 
 func normalizeDuration(sec int64, nanos int32) (int64, int32) {
-	const nanosPerSec int64 = 1_000_000_000
-	n := int64(nanos)
-	sec += n / nanosPerSec
-	n %= nanosPerSec
-	if sec > 0 && n < 0 {
-		sec--
-		n += nanosPerSec
-	} else if sec < 0 && n > 0 {
-		sec++
-		n -= nanosPerSec
-	}
-	return sec, int32(n)
+	return syntax.NormalizeDuration(sec, nanos)
 }
 
 func canonicalFloatBits(v float64) uint64 {
@@ -374,6 +288,56 @@ func hashItem(h *fnvHasher, item syntax.Item, aliases map[string]string, depth i
 	}
 }
 
+func hashGrouped[T any](h *fnvHasher, elems []T, keyFn func(T) string, hashElem func(T)) {
+	groups := make(map[string][]T, len(elems))
+	keys := make([]string, 0, len(elems))
+	for _, el := range elems {
+		k := keyFn(el)
+		if _, seen := groups[k]; !seen {
+			keys = append(keys, k)
+		}
+		groups[k] = append(groups[k], el)
+	}
+	slices.Sort(keys)
+	h.writeUint64(uint64(len(keys)))
+	for _, k := range keys {
+		h.writeString(k)
+		grp := groups[k]
+		h.writeUint64(uint64(len(grp)))
+		for _, el := range grp {
+			hashElem(el)
+		}
+	}
+}
+
+func equalGrouped[T any](a, b []T, keyA, keyB func(T) string, eq func(T, T) bool) bool {
+	groupsA := make(map[string][]T, len(a))
+	for _, el := range a {
+		k := keyA(el)
+		groupsA[k] = append(groupsA[k], el)
+	}
+	groupsB := make(map[string][]T, len(b))
+	for _, el := range b {
+		k := keyB(el)
+		groupsB[k] = append(groupsB[k], el)
+	}
+	if len(groupsA) != len(groupsB) {
+		return false
+	}
+	for k, gA := range groupsA {
+		gB := groupsB[k]
+		if len(gA) != len(gB) {
+			return false
+		}
+		for i := range gA {
+			if !eq(gA[i], gB[i]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func hashItemSlice(h *fnvHasher, items []syntax.Item, parentBlockType string, aliases map[string]string, depth int) {
 	if isOrderSensitiveContainer(parentBlockType) {
 		h.writeByte(1)
@@ -384,25 +348,10 @@ func hashItemSlice(h *fnvHasher, items []syntax.Item, parentBlockType string, al
 		return
 	}
 	h.writeByte(0)
-	groups := make(map[string][]syntax.Item, len(items))
-	keys := make([]string, 0, len(items))
-	for _, it := range items {
-		k := itemGroupKey(it, parentBlockType, aliases)
-		if _, seen := groups[k]; !seen {
-			keys = append(keys, k)
-		}
-		groups[k] = append(groups[k], it)
-	}
-	sort.Strings(keys)
-	h.writeUint64(uint64(len(keys)))
-	for _, k := range keys {
-		h.writeString(k)
-		grp := groups[k]
-		h.writeUint64(uint64(len(grp)))
-		for _, it := range grp {
-			hashItem(h, it, aliases, depth)
-		}
-	}
+	hashGrouped(h, items,
+		func(it syntax.Item) string { return itemGroupKey(it, parentBlockType, aliases) },
+		func(it syntax.Item) { hashItem(h, it, aliases, depth) },
+	)
 }
 
 func hashExpr(h *fnvHasher, expr syntax.Expr, aliases map[string]string, depth int) {
@@ -469,26 +418,10 @@ func hashExpr(h *fnvHasher, expr syntax.Expr, aliases map[string]string, depth i
 		}
 	case *syntax.ObjectExpr:
 		h.writeByte(tagObject)
-		groups := make(map[string][]*syntax.ObjectEntry, len(e.Entries))
-		keys := make([]string, 0, len(e.Entries))
-		for i := range e.Entries {
-			ent := &e.Entries[i]
-			k := ent.KeyName()
-			if _, seen := groups[k]; !seen {
-				keys = append(keys, k)
-			}
-			groups[k] = append(groups[k], ent)
-		}
-		sort.Strings(keys)
-		h.writeUint64(uint64(len(keys)))
-		for _, k := range keys {
-			h.writeString(k)
-			grp := groups[k]
-			h.writeUint64(uint64(len(grp)))
-			for _, ent := range grp {
-				hashExpr(h, ent.Value, aliases, depth+1)
-			}
-		}
+		hashGrouped(h, e.Entries,
+			func(ent syntax.ObjectEntry) string { return ent.KeyName() },
+			func(ent syntax.ObjectEntry) { hashExpr(h, ent.Value, aliases, depth+1) },
+		)
 	case *syntax.BlockBodyExpr:
 		h.writeByte(tagBlockBody)
 		hashItemSlice(h, e.Items, "", aliases, depth+1)
@@ -558,7 +491,7 @@ func itemsStructEqual(a, b syntax.Item, leftAliases, rightAliases map[string]str
 		if la.Type.Raw != rb.Type.Raw {
 			return false
 		}
-		if !stringSlicesEqual(
+		if !slices.Equal(
 			normalizedBlockLabels(la.Type.Raw, la.Labels, leftAliases),
 			normalizedBlockLabels(rb.Type.Raw, rb.Labels, rightAliases),
 		) {
@@ -567,7 +500,7 @@ func itemsStructEqual(a, b syntax.Item, leftAliases, rightAliases map[string]str
 		if la.FoldedType.Raw != rb.FoldedType.Raw {
 			return false
 		}
-		if !stringSlicesEqual(
+		if !slices.Equal(
 			normalizedFoldedLabels(la.FoldedLabels, leftAliases),
 			normalizedFoldedLabels(rb.FoldedLabels, rightAliases),
 		) {
@@ -608,31 +541,11 @@ func itemSlicesStructEqual(a, b []syntax.Item, parentBlockType string, leftAlias
 		}
 		return true
 	}
-	groupsA := make(map[string][]syntax.Item, len(a))
-	for _, it := range a {
-		k := itemGroupKey(it, parentBlockType, leftAliases)
-		groupsA[k] = append(groupsA[k], it)
-	}
-	groupsB := make(map[string][]syntax.Item, len(b))
-	for _, it := range b {
-		k := itemGroupKey(it, parentBlockType, rightAliases)
-		groupsB[k] = append(groupsB[k], it)
-	}
-	if len(groupsA) != len(groupsB) {
-		return false
-	}
-	for k, gA := range groupsA {
-		gB := groupsB[k]
-		if len(gA) != len(gB) {
-			return false
-		}
-		for i := range gA {
-			if !itemsStructEqual(gA[i], gB[i], leftAliases, rightAliases, depth) {
-				return false
-			}
-		}
-	}
-	return true
+	return equalGrouped(a, b,
+		func(it syntax.Item) string { return itemGroupKey(it, parentBlockType, leftAliases) },
+		func(it syntax.Item) string { return itemGroupKey(it, parentBlockType, rightAliases) },
+		func(ia, ib syntax.Item) bool { return itemsStructEqual(ia, ib, leftAliases, rightAliases, depth) },
+	)
 }
 
 // exprsStructEqual confirms exact normalized structural equality of two expressions.
@@ -719,33 +632,13 @@ func exprsStructEqual(a, b syntax.Expr, leftAliases, rightAliases map[string]str
 		if len(la.Entries) == 0 {
 			return true
 		}
-		groupsA := make(map[string][]*syntax.ObjectEntry, len(la.Entries))
-		for i := range la.Entries {
-			ent := &la.Entries[i]
-			k := ent.KeyName()
-			groupsA[k] = append(groupsA[k], ent)
-		}
-		groupsB := make(map[string][]*syntax.ObjectEntry, len(rb.Entries))
-		for i := range rb.Entries {
-			ent := &rb.Entries[i]
-			k := ent.KeyName()
-			groupsB[k] = append(groupsB[k], ent)
-		}
-		if len(groupsA) != len(groupsB) {
-			return false
-		}
-		for k, gA := range groupsA {
-			gB := groupsB[k]
-			if len(gA) != len(gB) {
-				return false
-			}
-			for i := range gA {
-				if !exprsStructEqual(gA[i].Value, gB[i].Value, leftAliases, rightAliases, depth+1) {
-					return false
-				}
-			}
-		}
-		return true
+		return equalGrouped(la.Entries, rb.Entries,
+			func(ent syntax.ObjectEntry) string { return ent.KeyName() },
+			func(ent syntax.ObjectEntry) string { return ent.KeyName() },
+			func(ea, eb syntax.ObjectEntry) bool {
+				return exprsStructEqual(ea.Value, eb.Value, leftAliases, rightAliases, depth+1)
+			},
+		)
 	case *syntax.BlockBodyExpr:
 		rb, ok := b.(*syntax.BlockBodyExpr)
 		if !ok {
@@ -760,7 +653,7 @@ func exprsStructEqual(a, b syntax.Expr, leftAliases, rightAliases map[string]str
 		if la.Type.Raw != rb.Type.Raw {
 			return false
 		}
-		if !stringSlicesEqual(
+		if !slices.Equal(
 			normalizedBlockLabels(la.Type.Raw, la.Labels, leftAliases),
 			normalizedBlockLabels(rb.Type.Raw, rb.Labels, rightAliases),
 		) {

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -43,6 +42,42 @@ func (l *liftContext) addWarning(code, protoPath, hint, format string, args ...a
 
 func (l *liftContext) addInfo(code, protoPath, hint, format string, args ...any) {
 	l.diags = append(l.diags, diagInfo(code, protoPath, hint, format, args...))
+}
+
+// checkCanonicalName compares actualName against the registry's canonical
+// Envoy v3 name for fullName. When they differ, it emits W4001 and returns
+// actualName so callers preserve it via an explicit name/filter_name field;
+// otherwise it returns "".
+func (l *liftContext) checkCanonicalName(actualName, fullName, protoPath, hintKind, msgKind, overrideAttr string) string {
+	canonName, _ := l.reg.CanonicalFilterName(fullName)
+	if actualName == canonName {
+		return ""
+	}
+	l.addWarning(
+		CodeNonCanonicalName,
+		joinProtoPath(protoPath, "name"),
+		"canonical Envoy v3 "+hintKind+" name is "+canonName,
+		"non-canonical "+msgKind+" name %q preserved via explicit "+overrideAttr,
+		actualName,
+	)
+	return actualName
+}
+
+// liftGenericExtension lifts any standard `{name, typed_config}` extension
+// wrapper (StatsSink, TypedExtensionConfig, Tracing_Http) into GenericExtensionSpec.
+func (l *liftContext) liftGenericExtension(msg proto.Message, name string, tc *anypb.Any, protoPath string) *ir.GenericExtensionSpec {
+	ft := newFieldTracker(msg)
+	out := &ir.GenericExtensionSpec{}
+	if name != "" {
+		ft.markByName("name")
+		out.Name = name
+	}
+	if tc != nil {
+		ft.markByName("typed_config")
+		out.Typed, out.Raw = l.liftAnyExtension(tc, joinProtoPath(protoPath, "typed_config"))
+	}
+	ft.finalize(l, &out.Passthrough, protoPath)
+	return out
 }
 
 func (l *liftContext) collectUnknownFields(raw []byte, pt *ir.Passthrough, protoPath string) {
@@ -434,15 +469,4 @@ func enumValueNameOrOpen(ed protoreflect.EnumDescriptor, num protoreflect.EnumNu
 		}
 	}
 	return fmt.Sprintf("enum(%d)", num), false
-}
-
-// sortStringsCopy returns a sorted copy of a string slice without mutating the input.
-func sortStringsCopy(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	cp := make([]string, len(in))
-	copy(cp, in)
-	sort.Strings(cp)
-	return cp
 }

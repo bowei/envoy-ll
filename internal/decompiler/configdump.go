@@ -7,13 +7,13 @@ import (
 	adminv3 "github.com/envoyproxy/go-control-plane/envoy/admin/v3"
 	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
-	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	"github.com/envoy-little-lang/ell/internal/diag"
 	"github.com/envoy-little-lang/ell/internal/schema"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 const redactedSentinel = "[redacted]"
@@ -113,49 +113,34 @@ func processConfigDumpStage(
 		if env == nil || env.Message == nil {
 			continue
 		}
+		var prefix string
+		scan := true
 		switch m := env.Message.(type) {
 		case *tlsv3.Secret:
-			prefix := fmt.Sprintf("secrets[%d]", i)
-			if m.GetName() != "" {
-				prefix = fmt.Sprintf("secret[%q]", m.GetName())
-			}
-			scanSecretForRedacted(m, prefix, &diags)
-
+			prefix = namedOrIndexedPrefix("secret", "secrets", m.GetName(), i)
 		case *listenerv3.Listener:
-			prefix := fmt.Sprintf("listeners[%d]", i)
-			if m.GetName() != "" {
-				prefix = fmt.Sprintf("listener[%q]", m.GetName())
-			}
-			scanListenerTLSForRedacted(m, prefix, reg, &diags)
-
+			prefix = namedOrIndexedPrefix("listener", "listeners", m.GetName(), i)
 		case *clusterv3.Cluster:
 			if m.GetType() == clusterv3.Cluster_EDS {
 				edsClusters++
 			}
-			prefix := fmt.Sprintf("clusters[%d]", i)
-			if m.GetName() != "" {
-				prefix = fmt.Sprintf("cluster[%q]", m.GetName())
-			}
-			scanClusterTLSForRedacted(m, prefix, reg, &diags)
-
+			prefix = namedOrIndexedPrefix("cluster", "clusters", m.GetName(), i)
 		case *endpointv3.ClusterLoadAssignment:
 			endpointResources++
-
+			scan = false
 		case *bootstrapv3.Bootstrap:
 			if sr := m.GetStaticResources(); sr != nil {
-				for si, s := range sr.GetSecrets() {
-					scanSecretForRedacted(s, fmt.Sprintf("static_resources.secrets[%d]", si), &diags)
-				}
-				for li, l := range sr.GetListeners() {
-					scanListenerTLSForRedacted(l, fmt.Sprintf("static_resources.listeners[%d]", li), reg, &diags)
-				}
-				for ci, c := range sr.GetClusters() {
+				for _, c := range sr.GetClusters() {
 					if c.GetType() == clusterv3.Cluster_EDS {
 						edsClusters++
 					}
-					scanClusterTLSForRedacted(c, fmt.Sprintf("static_resources.clusters[%d]", ci), reg, &diags)
 				}
 			}
+		default:
+			scan = false
+		}
+		if scan {
+			scanMessageForRedactedSecrets(env.Message, prefix, env.UnregisteredAnys, reg, &diags)
 		}
 	}
 
@@ -170,6 +155,13 @@ func processConfigDumpStage(
 	}
 
 	return out, diags
+}
+
+func namedOrIndexedPrefix(singular, plural, name string, idx int) string {
+	if name != "" {
+		return fmt.Sprintf("%s[%q]", singular, name)
+	}
+	return fmt.Sprintf("%s[%d]", plural, idx)
 }
 
 func isKnownConfigDumpSection(typeURL string) bool {
@@ -189,13 +181,26 @@ func isKnownConfigDumpSection(typeURL string) bool {
 	}
 }
 
-func checkDataSourceRedacted(ds *corev3.DataSource, path string, diags *[]diag.Diagnostic) {
-	if ds == nil {
+func scanMessageForRedactedSecrets(msg proto.Message, prefix string, overlays []schema.UnregisteredAnyOverlay, reg *schema.SchemaRegistry, diags *[]diag.Diagnostic) {
+	if msg == nil {
 		return
 	}
-	switch s := ds.Specifier.(type) {
-	case *corev3.DataSource_InlineString:
-		if s.InlineString == redactedSentinel {
+	var skip map[string]bool
+	if len(overlays) > 0 {
+		skip = make(map[string]bool, len(overlays))
+		for _, ov := range overlays {
+			skip[joinProtoPath(prefix, ov.ProtoPath)] = true
+		}
+	}
+	schema.WalkProtoMessages(msg.ProtoReflect(), prefix, schema.WalkProtoOptions{
+		Reg:          reg,
+		SkipAnyPaths: skip,
+	}, func(m protoreflect.Message, path string, _ bool) bool {
+		if m.Descriptor().FullName() != "envoy.config.core.v3.DataSource" {
+			return true
+		}
+		fields := m.Descriptor().Fields()
+		if fd := fields.ByName("inline_string"); fd != nil && m.Has(fd) && m.Get(fd).String() == redactedSentinel {
 			*diags = append(*diags, diagWarn(
 				CodeRedactedSecret,
 				joinProtoPath(path, "inline_string"),
@@ -203,9 +208,7 @@ func checkDataSourceRedacted(ds *corev3.DataSource, path string, diags *[]diag.D
 				"redacted secret value %q detected in /config_dump",
 				redactedSentinel,
 			))
-		}
-	case *corev3.DataSource_InlineBytes:
-		if string(s.InlineBytes) == redactedSentinel {
+		} else if fd := fields.ByName("inline_bytes"); fd != nil && m.Has(fd) && string(m.Get(fd).Bytes()) == redactedSentinel {
 			*diags = append(*diags, diagWarn(
 				CodeRedactedSecret,
 				joinProtoPath(path, "inline_bytes"),
@@ -214,111 +217,6 @@ func checkDataSourceRedacted(ds *corev3.DataSource, path string, diags *[]diag.D
 				redactedSentinel,
 			))
 		}
-	}
-}
-
-func scanTlsCertificateForRedacted(cert *tlsv3.TlsCertificate, prefix string, diags *[]diag.Diagnostic) {
-	if cert == nil {
-		return
-	}
-	checkDataSourceRedacted(cert.GetCertificateChain(), joinProtoPath(prefix, "certificate_chain"), diags)
-	checkDataSourceRedacted(cert.GetPrivateKey(), joinProtoPath(prefix, "private_key"), diags)
-	checkDataSourceRedacted(cert.GetPassword(), joinProtoPath(prefix, "password"), diags)
-	checkDataSourceRedacted(cert.GetOcspStaple(), joinProtoPath(prefix, "ocsp_staple"), diags)
-}
-
-func scanValidationContextForRedacted(vc *tlsv3.CertificateValidationContext, prefix string, diags *[]diag.Diagnostic) {
-	if vc == nil {
-		return
-	}
-	checkDataSourceRedacted(vc.GetTrustedCa(), joinProtoPath(prefix, "trusted_ca"), diags)
-	checkDataSourceRedacted(vc.GetCrl(), joinProtoPath(prefix, "crl"), diags)
-}
-
-func scanCommonTlsContextForRedacted(ctc *tlsv3.CommonTlsContext, prefix string, diags *[]diag.Diagnostic) {
-	if ctc == nil {
-		return
-	}
-	for i, cert := range ctc.GetTlsCertificates() {
-		scanTlsCertificateForRedacted(cert, joinIndexPath(prefix, "tls_certificates", i), diags)
-	}
-	if vc := ctc.GetValidationContext(); vc != nil {
-		scanValidationContextForRedacted(vc, joinProtoPath(prefix, "validation_context"), diags)
-	}
-	if cvc := ctc.GetCombinedValidationContext(); cvc != nil {
-		scanValidationContextForRedacted(cvc.GetDefaultValidationContext(), joinProtoPath(prefix, "combined_validation_context.default_validation_context"), diags)
-	}
-}
-
-func scanSecretForRedacted(s *tlsv3.Secret, prefix string, diags *[]diag.Diagnostic) {
-	if s == nil {
-		return
-	}
-	if tc := s.GetTlsCertificate(); tc != nil {
-		scanTlsCertificateForRedacted(tc, joinProtoPath(prefix, "tls_certificate"), diags)
-	}
-	if vc := s.GetValidationContext(); vc != nil {
-		scanValidationContextForRedacted(vc, joinProtoPath(prefix, "validation_context"), diags)
-	}
-	if stk := s.GetSessionTicketKeys(); stk != nil {
-		for i, k := range stk.GetKeys() {
-			checkDataSourceRedacted(k, joinIndexPath(joinProtoPath(prefix, "session_ticket_keys"), "keys", i), diags)
-		}
-	}
-	if gs := s.GetGenericSecret(); gs != nil {
-		checkDataSourceRedacted(gs.GetSecret(), joinProtoPath(prefix, "generic_secret.secret"), diags)
-	}
-}
-
-func scanTransportSocketForRedacted(ts *corev3.TransportSocket, prefix string, reg *schema.SchemaRegistry, diags *[]diag.Diagnostic) {
-	if ts == nil || ts.GetTypedConfig() == nil {
-		return
-	}
-	tc := ts.GetTypedConfig()
-	fn := extractFullNameFromURL(tc.GetTypeUrl())
-	switch fn {
-	case "envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext":
-		var dtc tlsv3.DownstreamTlsContext
-		if err := proto.Unmarshal(tc.GetValue(), &dtc); err == nil {
-			scanCommonTlsContextForRedacted(dtc.GetCommonTlsContext(), joinProtoPath(prefix, "typed_config.common_tls_context"), diags)
-			if stk := dtc.GetSessionTicketKeys(); stk != nil {
-				for i, k := range stk.GetKeys() {
-					checkDataSourceRedacted(k, joinIndexPath(joinProtoPath(prefix, "typed_config.session_ticket_keys"), "keys", i), diags)
-				}
-			}
-		}
-	case "envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext":
-		var utc tlsv3.UpstreamTlsContext
-		if err := proto.Unmarshal(tc.GetValue(), &utc); err == nil {
-			scanCommonTlsContextForRedacted(utc.GetCommonTlsContext(), joinProtoPath(prefix, "typed_config.common_tls_context"), diags)
-		}
-	}
-}
-
-func scanListenerTLSForRedacted(l *listenerv3.Listener, prefix string, reg *schema.SchemaRegistry, diags *[]diag.Diagnostic) {
-	if l == nil {
-		return
-	}
-	for i, fc := range l.GetFilterChains() {
-		if fc == nil {
-			continue
-		}
-		scanTransportSocketForRedacted(fc.GetTransportSocket(), joinProtoPath(joinIndexPath(prefix, "filter_chains", i), "transport_socket"), reg, diags)
-	}
-	if dfc := l.GetDefaultFilterChain(); dfc != nil {
-		scanTransportSocketForRedacted(dfc.GetTransportSocket(), joinProtoPath(prefix, "default_filter_chain.transport_socket"), reg, diags)
-	}
-}
-
-func scanClusterTLSForRedacted(c *clusterv3.Cluster, prefix string, reg *schema.SchemaRegistry, diags *[]diag.Diagnostic) {
-	if c == nil {
-		return
-	}
-	scanTransportSocketForRedacted(c.GetTransportSocket(), joinProtoPath(prefix, "transport_socket"), reg, diags)
-	for i, tsm := range c.GetTransportSocketMatches() {
-		if tsm == nil {
-			continue
-		}
-		scanTransportSocketForRedacted(tsm.GetTransportSocket(), joinProtoPath(joinIndexPath(prefix, "transport_socket_matches", i), "transport_socket"), reg, diags)
-	}
+		return false
+	})
 }

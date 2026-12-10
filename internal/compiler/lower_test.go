@@ -2,11 +2,16 @@ package compiler_test
 
 import (
 	"encoding/base64"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"strconv"
 	"testing"
 
 	"github.com/envoy-little-lang/ell/internal/compiler"
 	"github.com/envoy-little-lang/ell/internal/diag"
 	"github.com/envoy-little-lang/ell/internal/ir"
+	"github.com/envoy-little-lang/ell/internal/schema"
 	"github.com/envoy-little-lang/ell/internal/syntax"
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -330,5 +335,150 @@ cluster "c1" {
 	}
 	if e3011 != 3 {
 		t.Errorf("expected 3 E3011 diagnostics, got %d: %v", e3011, diags)
+	}
+}
+
+// TestReservedTier1KeysLockstep parses lower_tier1.go and lower_expr.go to
+// ensure every Tier-1 attribute/block keyword handled in a blockBodySpec with a
+// protoName is registered in schema.ReservedTier1Keys().
+func TestReservedTier1KeysLockstep(t *testing.T) {
+	fset := token.NewFileSet()
+	reserved := schema.ReservedTier1Keys()
+
+	constMap := map[string]string{
+		"schema.BootstrapFullName":   schema.BootstrapFullName,
+		"schema.ListenerFullName":    schema.ListenerFullName,
+		"schema.RouteConfigFullName": schema.RouteConfigFullName,
+		"schema.ClusterFullName":     schema.ClusterFullName,
+		"schema.EndpointsFullName":   schema.EndpointsFullName,
+		"schema.SecretFullName":      schema.SecretFullName,
+	}
+
+	resolveProtoName := func(expr ast.Expr) []string {
+		switch e := expr.(type) {
+		case *ast.BasicLit:
+			if s, err := strconv.Unquote(e.Value); err == nil && s != "" {
+				return []string{s}
+			}
+		case *ast.SelectorExpr:
+			if id, ok := e.X.(*ast.Ident); ok {
+				if v, ok := constMap[id.Name+"."+e.Sel.Name]; ok {
+					return []string{v}
+				}
+			}
+		case *ast.Ident:
+			switch e.Name {
+			case "tlsProtoName":
+				return []string{
+					"envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
+					"envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+				}
+			case "protoName":
+				// Resolved via surrounding const when present; handled below if needed.
+				return nil
+			}
+		}
+		return nil
+	}
+
+	collectSwitchKeys := func(fn *ast.FuncLit) []string {
+		var keys []string
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if _, isNested := n.(*ast.FuncLit); isNested && n != fn {
+				return false
+			}
+			switch st := n.(type) {
+			case *ast.SwitchStmt:
+				for _, clause := range st.Body.List {
+					cc, ok := clause.(*ast.CaseClause)
+					if !ok {
+						continue
+					}
+					for _, ex := range cc.List {
+						if lit, ok := ex.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+							if s, err := strconv.Unquote(lit.Value); err == nil {
+								keys = append(keys, s)
+							}
+						}
+					}
+				}
+				return false
+			case *ast.IfStmt:
+				// Catch simple `if it.KeyName() == "foo"` or `if it.Type.Raw == "bar"` guards.
+				ast.Inspect(st.Cond, func(cn ast.Node) bool {
+					if bin, ok := cn.(*ast.BinaryExpr); ok && bin.Op == token.EQL {
+						if lit, ok := bin.Y.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+							if s, err := strconv.Unquote(lit.Value); err == nil {
+								keys = append(keys, s)
+							}
+						}
+					}
+					return true
+				})
+			}
+			return true
+		})
+		return keys
+	}
+
+	checkedSpecs := 0
+	for _, filename := range []string{"lower_tier1.go", "lower_expr.go"} {
+		f, err := parser.ParseFile(fset, filename, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", filename, err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			cl, ok := n.(*ast.CompositeLit)
+			if !ok {
+				return true
+			}
+			id, ok := cl.Type.(*ast.Ident)
+			if !ok || id.Name != "blockBodySpec" {
+				return true
+			}
+			var protoNames []string
+			var keys []string
+			for _, elt := range cl.Elts {
+				kv, ok := elt.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				kIdent, ok := kv.Key.(*ast.Ident)
+				if !ok {
+					continue
+				}
+				switch kIdent.Name {
+				case "protoName":
+					protoNames = resolveProtoName(kv.Value)
+				case "onAttr", "onBlock":
+					if fl, ok := kv.Value.(*ast.FuncLit); ok {
+						keys = append(keys, collectSwitchKeys(fl)...)
+					}
+				}
+			}
+			if len(protoNames) == 0 {
+				return true
+			}
+			checkedSpecs++
+			for _, pn := range protoNames {
+				resSet, ok := reserved[pn]
+				if !ok {
+					t.Errorf("%s: protoName %q missing from schema.ReservedTier1Keys()", filename, pn)
+					continue
+				}
+				for _, k := range keys {
+					if k == "raw" || k == "unknown_fields" {
+						continue
+					}
+					if !resSet[k] {
+						t.Errorf("%s: Tier-1 key %q on %s is missing from schema.ReservedTier1Keys()", filename, k, pn)
+					}
+				}
+			}
+			return true
+		})
+	}
+	if checkedSpecs < 25 {
+		t.Fatalf("expected at least 25 blockBodySpec literals with protoName, found %d", checkedSpecs)
 	}
 }

@@ -8,21 +8,6 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// ParityOptions configures VerifyDescriptorParity.
-type ParityOptions struct {
-	// SkipInternalMetaDescriptors skips protobuf compiler meta-descriptors
-	// (google/protobuf/descriptor.proto, google/protobuf/go_features.proto)
-	// whose internal edition fields may evolve independently of Envoy xDS types.
-	// Defaults to true when checking zero-value options via DefaultParityOptions().
-	SkipInternalMetaDescriptors bool
-}
-
-// DefaultParityOptions returns the standard strict parity options used by
-// cmd/gen-protodocs --verify-registry-match and unit tests.
-func DefaultParityOptions() ParityOptions {
-	return ParityOptions{SkipInternalMetaDescriptors: true}
-}
-
 func isInternalMetaProtoFile(filePath string) bool {
 	return filePath == "google/protobuf/descriptor.proto" ||
 		filePath == "google/protobuf/go_features.proto"
@@ -39,10 +24,10 @@ func isParityRequiredNamespace(fullName string) bool {
 }
 
 // VerifyDescriptorParity compares compiled protoreflect MessageDescriptors
-// (e.g., from SchemaRegistry) against idx, returning a deterministically sorted
-// list of mismatch descriptions. A non-empty slice indicates schema/commit skew
-// between go.mod descriptors and upstream .proto sources.
-func VerifyDescriptorParity(idx *DocIndex, msgs []protoreflect.MessageDescriptor, opts ParityOptions) []string {
+// (e.g., from SchemaRegistry) against idx, skipping internal protobuf compiler
+// meta-descriptors (descriptor.proto, go_features.proto), and returning a
+// deterministically sorted list of mismatch descriptions.
+func VerifyDescriptorParity(idx *DocIndex, msgs []protoreflect.MessageDescriptor) []string {
 	if idx == nil {
 		return []string{"nil DocIndex"}
 	}
@@ -54,7 +39,7 @@ func VerifyDescriptorParity(idx *DocIndex, msgs []protoreflect.MessageDescriptor
 		if ed == nil {
 			return
 		}
-		if opts.SkipInternalMetaDescriptors && ed.ParentFile() != nil && isInternalMetaProtoFile(ed.ParentFile().Path()) {
+		if ed.ParentFile() != nil && isInternalMetaProtoFile(ed.ParentFile().Path()) {
 			return
 		}
 		enumName := string(ed.FullName())
@@ -93,7 +78,7 @@ func VerifyDescriptorParity(idx *DocIndex, msgs []protoreflect.MessageDescriptor
 		if md == nil || md.IsMapEntry() {
 			continue
 		}
-		if opts.SkipInternalMetaDescriptors && md.ParentFile() != nil && isInternalMetaProtoFile(md.ParentFile().Path()) {
+		if md.ParentFile() != nil && isInternalMetaProtoFile(md.ParentFile().Path()) {
 			continue
 		}
 		fullName := string(md.FullName())

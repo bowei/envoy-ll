@@ -3,7 +3,6 @@ package compiler
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/envoy-little-lang/ell/internal/diag"
@@ -46,12 +45,12 @@ func (r routingRole) String() string {
 }
 
 const (
-	fullNameBootstrap   = "envoy.config.bootstrap.v3.Bootstrap"
-	fullNameListener    = "envoy.config.listener.v3.Listener"
-	fullNameRouteConfig = "envoy.config.route.v3.RouteConfiguration"
-	fullNameCluster     = "envoy.config.cluster.v3.Cluster"
-	fullNameEndpoints   = "envoy.config.endpoint.v3.ClusterLoadAssignment"
-	fullNameSecret      = "envoy.extensions.transport_sockets.tls.v3.Secret"
+	fullNameBootstrap   = schema.BootstrapFullName
+	fullNameListener    = schema.ListenerFullName
+	fullNameRouteConfig = schema.RouteConfigFullName
+	fullNameCluster     = schema.ClusterFullName
+	fullNameEndpoints   = schema.EndpointsFullName
+	fullNameSecret      = schema.SecretFullName
 )
 
 type resolvedResource struct {
@@ -342,29 +341,10 @@ func runSema(ctx context.Context, doc *ir.IRDocument, opts CompileOptions, dc *d
 		}
 	}
 
-	clusterList := make([]string, 0, len(declaredClusters))
-	for name := range declaredClusters {
-		clusterList = append(clusterList, name)
-	}
-	sort.Strings(clusterList)
-
-	routeList := make([]string, 0, len(declaredRoutes))
-	for name := range declaredRoutes {
-		routeList = append(routeList, name)
-	}
-	sort.Strings(routeList)
-
-	endpointList := make([]string, 0, len(declaredEndpoints))
-	for name := range declaredEndpoints {
-		endpointList = append(endpointList, name)
-	}
-	sort.Strings(endpointList)
-
-	secretList := make([]string, 0, len(declaredSecrets))
-	for name := range declaredSecrets {
-		secretList = append(secretList, name)
-	}
-	sort.Strings(secretList)
+	clusterList := sortedMapKeys(declaredClusters)
+	routeList := sortedMapKeys(declaredRoutes)
+	endpointList := sortedMapKeys(declaredEndpoints)
+	secretList := sortedMapKeys(declaredSecrets)
 
 	sc := &semaChecker{
 		dc:                dc,
@@ -559,7 +539,7 @@ func (s *semaChecker) checkDuration(d *ir.DurationValue, fallbackSpan diag.Span,
 	if sp.IsZero() {
 		sp = fallbackSpan
 	}
-	if d.Seconds < minProtoDurationSec || d.Seconds > maxProtoDurationSec || d.Nanos < -999999999 || d.Nanos > 999999999 || (d.Seconds > 0 && d.Nanos < 0) || (d.Seconds < 0 && d.Nanos > 0) {
+	if d.Validate() != nil {
 		s.dc.errf(CodeRangeOverflow, sp, "", "google.protobuf.Duration must lie within [-315576000000s, +315576000000s]", "duration %q out of range", fieldName)
 		return
 	}

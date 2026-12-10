@@ -196,16 +196,8 @@ func TestStructuredNonSemanticMutations(t *testing.T) {
 	}
 
 	t.Run("yaml_json_wire_format_conversion", func(t *testing.T) {
-		altFor := map[schema.WireFormat]schema.WireFormat{
-			schema.FormatBootstrapYAML:   schema.FormatBootstrapJSON,
-			schema.FormatBootstrapJSON:   schema.FormatBootstrapYAML,
-			schema.FormatResourceYAML:    schema.FormatResourceJSON,
-			schema.FormatResourceJSON:    schema.FormatResourceYAML,
-			schema.FormatXDSSnapshotYAML: schema.FormatXDSSnapshotJSON,
-			schema.FormatXDSSnapshotJSON: schema.FormatXDSSnapshotYAML,
-		}
 		for _, s := range seeds {
-			altFmt, ok := altFor[s.format]
+			altFmt, ok := s.format.AlternateEncoding()
 			if !ok {
 				continue
 			}
@@ -382,6 +374,24 @@ func repackHCM(t *testing.T, nf *listenerv3.Filter, hcm *hcmv3.HttpConnectionMan
 	}
 }
 
+func assertMutatedDiff(
+	t *testing.T,
+	orig []*schema.XDSMessage,
+	eqOpts equiv.CompareOptions,
+	wantKind equiv.DiffKind,
+	pathSubstr string,
+	mutate func(t *testing.T, mut []*schema.XDSMessage, bs *bootstrapv3.Bootstrap),
+) {
+	t.Helper()
+	mut := cloneEnvelopes(orig)
+	mutate(t, mut, mut[0].Message.(*bootstrapv3.Bootstrap))
+	rep, err := equiv.CompareEnvelopes(orig, mut, eqOpts)
+	if err != nil {
+		t.Fatalf("CompareEnvelopes: %v", err)
+	}
+	assertHasDiffKind(t, rep, wantKind, pathSubstr)
+}
+
 // TestStructuredSemanticMutations verifies ZERO false negatives across every
 // semantic mutation operator, checking both Equivalent == false and the exact
 // expected DiffKind and path.
@@ -391,152 +401,89 @@ func TestStructuredSemanticMutations(t *testing.T) {
 	orig := loadGatewayBootstrapEnvelopes(t, reg)
 
 	t.Run("changed_timeout_value", func(t *testing.T) {
-		mut := cloneEnvelopes(orig)
-		bs := mut[0].Message.(*bootstrapv3.Bootstrap)
-		bs.StaticResources.Clusters[0].ConnectTimeout = durationpb.New(9_000_000_000)
-
-		rep, err := equiv.CompareEnvelopes(orig, mut, eqOpts)
-		if err != nil {
-			t.Fatalf("CompareEnvelopes: %v", err)
-		}
-		assertHasDiffKind(t, rep, equiv.DiffValueChanged, "connect_timeout")
+		assertMutatedDiff(t, orig, eqOpts, equiv.DiffValueChanged, "connect_timeout", func(_ *testing.T, _ []*schema.XDSMessage, bs *bootstrapv3.Bootstrap) {
+			bs.StaticResources.Clusters[0].ConnectTimeout = durationpb.New(9_000_000_000)
+		})
 	})
 
 	t.Run("flipped_wrapper_false_to_nil", func(t *testing.T) {
-		mut := cloneEnvelopes(orig)
-		bs := mut[0].Message.(*bootstrapv3.Bootstrap)
-		hcm, nf := unpackHCM(t, bs)
-		hcm.UseRemoteAddress = nil // was wrapperspb.Bool(false)
-		repackHCM(t, nf, hcm)
-
-		rep, err := equiv.CompareEnvelopes(orig, mut, eqOpts)
-		if err != nil {
-			t.Fatalf("CompareEnvelopes: %v", err)
-		}
-		assertHasDiffKind(t, rep, equiv.DiffMissingRight, "use_remote_address")
+		assertMutatedDiff(t, orig, eqOpts, equiv.DiffMissingRight, "use_remote_address", func(t *testing.T, _ []*schema.XDSMessage, bs *bootstrapv3.Bootstrap) {
+			hcm, nf := unpackHCM(t, bs)
+			hcm.UseRemoteAddress = nil // was wrapperspb.Bool(false)
+			repackHCM(t, nf, hcm)
+		})
 	})
 
 	t.Run("flipped_wrapper_zero_to_nil", func(t *testing.T) {
-		mut := cloneEnvelopes(orig)
-		bs := mut[0].Message.(*bootstrapv3.Bootstrap)
-		bs.StaticResources.Clusters[0].CircuitBreakers.Thresholds[0].MaxConnections = nil // was wrapperspb.UInt32(0)
-
-		rep, err := equiv.CompareEnvelopes(orig, mut, eqOpts)
-		if err != nil {
-			t.Fatalf("CompareEnvelopes: %v", err)
-		}
-		assertHasDiffKind(t, rep, equiv.DiffMissingRight, "max_connections")
+		assertMutatedDiff(t, orig, eqOpts, equiv.DiffMissingRight, "max_connections", func(_ *testing.T, _ []*schema.XDSMessage, bs *bootstrapv3.Bootstrap) {
+			bs.StaticResources.Clusters[0].CircuitBreakers.Thresholds[0].MaxConnections = nil // was wrapperspb.UInt32(0)
+		})
 	})
 
 	t.Run("removed_empty_submessage_tls_inspector", func(t *testing.T) {
-		mut := cloneEnvelopes(orig)
-		bs := mut[0].Message.(*bootstrapv3.Bootstrap)
-		bs.StaticResources.Listeners[0].ListenerFilters[0].ConfigType = nil
-
-		rep, err := equiv.CompareEnvelopes(orig, mut, eqOpts)
-		if err != nil {
-			t.Fatalf("CompareEnvelopes: %v", err)
-		}
-		assertHasDiffKind(t, rep, equiv.DiffMissingRight, "listener_filters[0].typed_config")
+		assertMutatedDiff(t, orig, eqOpts, equiv.DiffMissingRight, "listener_filters[0].typed_config", func(_ *testing.T, _ []*schema.XDSMessage, bs *bootstrapv3.Bootstrap) {
+			bs.StaticResources.Listeners[0].ListenerFilters[0].ConfigType = nil
+		})
 	})
 
 	t.Run("swapped_http_filters_order", func(t *testing.T) {
-		mut := cloneEnvelopes(orig)
-		bs := mut[0].Message.(*bootstrapv3.Bootstrap)
-		hcm, nf := unpackHCM(t, bs)
-		// Swap buffer (0) and router (2) while keeping audit (1) at index 1 so overlay path stays valid.
-		hcm.HttpFilters[0], hcm.HttpFilters[2] = hcm.HttpFilters[2], hcm.HttpFilters[0]
-		repackHCM(t, nf, hcm)
-
-		rep, err := equiv.CompareEnvelopes(orig, mut, eqOpts)
-		if err != nil {
-			t.Fatalf("CompareEnvelopes: %v", err)
-		}
-		assertHasDiffKind(t, rep, equiv.DiffOrderChanged, "http_filters")
+		assertMutatedDiff(t, orig, eqOpts, equiv.DiffOrderChanged, "http_filters", func(t *testing.T, _ []*schema.XDSMessage, bs *bootstrapv3.Bootstrap) {
+			hcm, nf := unpackHCM(t, bs)
+			// Swap buffer (0) and router (2) while keeping audit (1) at index 1 so overlay path stays valid.
+			hcm.HttpFilters[0], hcm.HttpFilters[2] = hcm.HttpFilters[2], hcm.HttpFilters[0]
+			repackHCM(t, nf, hcm)
+		})
 	})
 
 	t.Run("swapped_routes_order", func(t *testing.T) {
-		mut := cloneEnvelopes(orig)
-		bs := mut[0].Message.(*bootstrapv3.Bootstrap)
-		hcm, nf := unpackHCM(t, bs)
-		routes := hcm.GetRouteConfig().VirtualHosts[0].Routes
-		routes[0], routes[1] = routes[1], routes[0]
-		repackHCM(t, nf, hcm)
-
-		rep, err := equiv.CompareEnvelopes(orig, mut, eqOpts)
-		if err != nil {
-			t.Fatalf("CompareEnvelopes: %v", err)
-		}
-		assertHasDiffKind(t, rep, equiv.DiffOrderChanged, "routes")
+		assertMutatedDiff(t, orig, eqOpts, equiv.DiffOrderChanged, "routes", func(t *testing.T, _ []*schema.XDSMessage, bs *bootstrapv3.Bootstrap) {
+			hcm, nf := unpackHCM(t, bs)
+			routes := hcm.GetRouteConfig().VirtualHosts[0].Routes
+			routes[0], routes[1] = routes[1], routes[0]
+			repackHCM(t, nf, hcm)
+		})
 	})
 
 	t.Run("changed_unregistered_any_overlay_value", func(t *testing.T) {
-		mut := cloneEnvelopes(orig)
-		if len(mut[0].UnregisteredAnys) == 0 {
-			t.Fatal("expected UnregisteredAnys in gateway.yaml")
-		}
-		mut[0].UnregisteredAnys[0].RawJSON = json.RawMessage(`{"mode":"PERMISSIVE","sample_rate":100}`)
-
-		rep, err := equiv.CompareEnvelopes(orig, mut, eqOpts)
-		if err != nil {
-			t.Fatalf("CompareEnvelopes: %v", err)
-		}
-		assertHasDiffKind(t, rep, equiv.DiffValueChanged, "http_filters[1].typed_config.mode")
+		assertMutatedDiff(t, orig, eqOpts, equiv.DiffValueChanged, "http_filters[1].typed_config.mode", func(t *testing.T, mut []*schema.XDSMessage, _ *bootstrapv3.Bootstrap) {
+			if len(mut[0].UnregisteredAnys) == 0 {
+				t.Fatal("expected UnregisteredAnys in gateway.yaml")
+			}
+			mut[0].UnregisteredAnys[0].RawJSON = json.RawMessage(`{"mode":"PERMISSIVE","sample_rate":100}`)
+		})
 	})
 
 	t.Run("deleted_unregistered_any_overlay_key", func(t *testing.T) {
-		mut := cloneEnvelopes(orig)
-		mut[0].UnregisteredAnys[0].RawJSON = json.RawMessage(`{"mode":"STRICT"}`)
-
-		rep, err := equiv.CompareEnvelopes(orig, mut, eqOpts)
-		if err != nil {
-			t.Fatalf("CompareEnvelopes: %v", err)
-		}
-		assertHasDiffKind(t, rep, equiv.DiffMissingRight, "http_filters[1].typed_config.sample_rate")
+		assertMutatedDiff(t, orig, eqOpts, equiv.DiffMissingRight, "http_filters[1].typed_config.sample_rate", func(_ *testing.T, mut []*schema.XDSMessage, _ *bootstrapv3.Bootstrap) {
+			mut[0].UnregisteredAnys[0].RawJSON = json.RawMessage(`{"mode":"STRICT"}`)
+		})
 	})
 
 	t.Run("changed_any_type_url", func(t *testing.T) {
-		mut := cloneEnvelopes(orig)
-		bs := mut[0].Message.(*bootstrapv3.Bootstrap)
-		bs.StaticResources.Listeners[0].ListenerFilters[0].ConfigType = &listenerv3.ListenerFilter_TypedConfig{
-			TypedConfig: &anypb.Any{
-				TypeUrl: "type.googleapis.com/envoy.extensions.filters.listener.http_inspector.v3.HttpInspector",
-			},
-		}
-
-		rep, err := equiv.CompareEnvelopes(orig, mut, eqOpts)
-		if err != nil {
-			t.Fatalf("CompareEnvelopes: %v", err)
-		}
-		assertHasDiffKind(t, rep, equiv.DiffTypeChanged, "listener_filters[0].typed_config")
+		assertMutatedDiff(t, orig, eqOpts, equiv.DiffTypeChanged, "listener_filters[0].typed_config", func(_ *testing.T, _ []*schema.XDSMessage, bs *bootstrapv3.Bootstrap) {
+			bs.StaticResources.Listeners[0].ListenerFilters[0].ConfigType = &listenerv3.ListenerFilter_TypedConfig{
+				TypedConfig: &anypb.Any{
+					TypeUrl: "type.googleapis.com/envoy.extensions.filters.listener.http_inspector.v3.HttpInspector",
+				},
+			}
+		})
 	})
 
 	t.Run("added_unknown_wire_field", func(t *testing.T) {
-		mut := cloneEnvelopes(orig)
-		var unk []byte
-		unk = protowire.AppendTag(unk, 999, protowire.VarintType)
-		unk = protowire.AppendVarint(unk, 42)
-		mut[0].Message.(*bootstrapv3.Bootstrap).StaticResources.Clusters[0].ProtoReflect().SetUnknown(unk)
-
-		rep, err := equiv.CompareEnvelopes(orig, mut, eqOpts)
-		if err != nil {
-			t.Fatalf("CompareEnvelopes: %v", err)
-		}
-		assertHasDiffKind(t, rep, equiv.DiffUnknownField, "__unknown_field__[999]")
+		assertMutatedDiff(t, orig, eqOpts, equiv.DiffUnknownField, "__unknown_field__[999]", func(_ *testing.T, _ []*schema.XDSMessage, bs *bootstrapv3.Bootstrap) {
+			var unk []byte
+			unk = protowire.AppendTag(unk, 999, protowire.VarintType)
+			unk = protowire.AppendVarint(unk, 42)
+			bs.StaticResources.Clusters[0].ProtoReflect().SetUnknown(unk)
+		})
 	})
 
 	t.Run("changed_oneof_branch_route_match", func(t *testing.T) {
-		mut := cloneEnvelopes(orig)
-		bs := mut[0].Message.(*bootstrapv3.Bootstrap)
-		hcm, nf := unpackHCM(t, bs)
-		hcm.GetRouteConfig().VirtualHosts[0].Routes[0].Match.PathSpecifier = &routev3.RouteMatch_Path{Path: "/v1/"}
-		repackHCM(t, nf, hcm)
-
-		rep, err := equiv.CompareEnvelopes(orig, mut, eqOpts)
-		if err != nil {
-			t.Fatalf("CompareEnvelopes: %v", err)
-		}
-		assertHasDiffKind(t, rep, equiv.DiffTypeChanged, "path_specifier")
+		assertMutatedDiff(t, orig, eqOpts, equiv.DiffTypeChanged, "path_specifier", func(t *testing.T, _ []*schema.XDSMessage, bs *bootstrapv3.Bootstrap) {
+			hcm, nf := unpackHCM(t, bs)
+			hcm.GetRouteConfig().VirtualHosts[0].Routes[0].Match.PathSpecifier = &routev3.RouteMatch_Path{Path: "/v1/"}
+			repackHCM(t, nf, hcm)
+		})
 	})
 
 	t.Run("changed_open_enum_value", func(t *testing.T) {
@@ -614,7 +561,7 @@ func TestEquivalenceRelationTransitivity(t *testing.T) {
 			}
 
 			// y: non-deterministically re-marshaled copy of x.
-			y, ok := remarshalEnvelopesNonDeterministic(cloneEnvelopes(x))
+			y, ok := remarshalEnvelopesNonDeterministic(x)
 			if !ok {
 				t.Fatal("remarshal failed")
 			}

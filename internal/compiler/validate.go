@@ -11,7 +11,6 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/dynamicpb"
-	"google.golang.org/protobuf/types/known/anypb"
 )
 
 const maxValidateAnyDepth = 32
@@ -58,7 +57,7 @@ func runValidateAndEncode(ctx context.Context, res *CompileResult, emitRes *emit
 			if env == nil || env.Message == nil {
 				continue
 			}
-			var prov *ProvenanceTable
+			var prov *provenanceTable
 			if i < len(emitRes.provenances) {
 				prov = emitRes.provenances[i]
 			}
@@ -66,7 +65,7 @@ func runValidateAndEncode(ctx context.Context, res *CompileResult, emitRes *emit
 			for _, ov := range env.UnregisteredAnys {
 				overlayPaths[ov.ProtoPath] = true
 			}
-			validateMessageRecursive(env.Message, "", prov, overlayPaths, seenDynamicSkip, opts.Registry, dc, 0)
+			validateMessageEnvelope(env.Message, prov, overlayPaths, seenDynamicSkip, opts.Registry, dc)
 		}
 	}
 
@@ -89,7 +88,7 @@ func runValidateAndEncode(ctx context.Context, res *CompileResult, emitRes *emit
 	}
 
 	// Suppress wire encoding if any error exists (or any warning under Strict mode).
-	if dc.hasErrors() || (opts.Strict && hasWarnings(dc.diags)) {
+	if dc.hasErrors() || (opts.Strict && diag.HasWarnings(dc.diags)) {
 		res.Output = nil
 		return
 	}
@@ -108,49 +107,52 @@ func runValidateAndEncode(ctx context.Context, res *CompileResult, emitRes *emit
 	res.Output = out
 }
 
-func hasWarnings(diags []diag.Diagnostic) bool {
-	for _, d := range diags {
-		if d.Severity == diag.SeverityWarning {
-			return true
-		}
-	}
-	return false
-}
-
-func validateMessageRecursive(
-	msg proto.Message,
-	pathPrefix string,
-	prov *ProvenanceTable,
+func validateMessageEnvelope(
+	root proto.Message,
+	prov *provenanceTable,
 	overlayPaths map[string]bool,
 	seenDynamicSkip map[string]bool,
 	reg *schema.SchemaRegistry,
 	dc *diagCollector,
-	anyDepth int,
 ) {
-	if msg == nil || anyDepth > maxValidateAnyDepth {
+	if root == nil {
 		return
 	}
-	rm := msg.ProtoReflect()
-	if !rm.IsValid() {
-		return
-	}
-	md := rm.Descriptor()
-
-	// Check dynamicpb.Message (no generated PGV ValidateAll method).
-	if _, isDyn := msg.(*dynamicpb.Message); isDyn {
-		typeURL := "type.googleapis.com/" + string(md.FullName())
-		if !seenDynamicSkip[typeURL] {
-			seenDynamicSkip[typeURL] = true
-			dc.infof(
-				CodeInfoDynamicPGVSkip,
-				prov.Lookup(pathPrefix),
-				pathPrefix,
-				"use --validate-envoy for full Envoy validation",
-				"static PGV validation skipped for dynamically loaded type %s; use --validate-envoy for full Envoy validation",
-				typeURL,
+	schema.WalkProtoMessages(root.ProtoReflect(), "", schema.WalkProtoOptions{
+		Reg:          reg,
+		SkipAnyPaths: overlayPaths,
+		MaxAnyDepth:  maxValidateAnyDepth,
+		OnAnyError: func(path, typeURL string, err error) {
+			dc.errf(
+				CodeValidationFailed,
+				prov.Lookup(path),
+				path,
+				"",
+				"failed to unpack registered Any %q for validation: %v",
+				typeURL, err,
 			)
+		},
+	}, func(m protoreflect.Message, path string, isBoundary bool) bool {
+		if !isBoundary {
+			return true
 		}
-	} else {
+		msg := m.Interface()
+		md := m.Descriptor()
+		if _, isDyn := msg.(*dynamicpb.Message); isDyn {
+			typeURL := "type.googleapis.com/" + string(md.FullName())
+			if !seenDynamicSkip[typeURL] {
+				seenDynamicSkip[typeURL] = true
+				dc.infof(
+					CodeInfoDynamicPGVSkip,
+					prov.Lookup(path),
+					path,
+					"use --validate-envoy for full Envoy validation",
+					"static PGV validation skipped for dynamically loaded type %s; use --validate-envoy for full Envoy validation",
+					typeURL,
+				)
+			}
+			return true
+		}
 		var valErr error
 		if va, ok := msg.(pgvValidateAller); ok {
 			valErr = va.ValidateAll()
@@ -158,136 +160,13 @@ func validateMessageRecursive(
 			valErr = v.Validate()
 		}
 		if valErr != nil {
-			collectPGVErrors(valErr, md, pathPrefix, prov, dc)
-		}
-	}
-
-	// Recursively walk populated fields to unpack and validate registered google.protobuf.Any payloads.
-	walkAnysForValidation(rm, pathPrefix, prov, overlayPaths, seenDynamicSkip, reg, dc, anyDepth)
-}
-
-func walkAnysForValidation(
-	rm protoreflect.Message,
-	pathPrefix string,
-	prov *ProvenanceTable,
-	overlayPaths map[string]bool,
-	seenDynamicSkip map[string]bool,
-	reg *schema.SchemaRegistry,
-	dc *diagCollector,
-	anyDepth int,
-) {
-	if !rm.IsValid() || anyDepth > maxValidateAnyDepth {
-		return
-	}
-	md := rm.Descriptor()
-	fullName := md.FullName()
-	if fullName == "google.protobuf.Struct" || fullName == "google.protobuf.Value" || fullName == "google.protobuf.ListValue" {
-		return
-	}
-
-	if fullName == "google.protobuf.Any" {
-		if overlayPaths[pathPrefix] {
-			// Intentionally placeholder Any{TypeUrl, Value: nil} for Tier-3 any overlay.
-			return
-		}
-		typeURL, valBytes := readAnyFields(rm)
-		if typeURL == "" {
-			return
-		}
-		mt, ok := reg.FindMessageByURL(typeURL)
-		if !ok {
-			// Unregistered any_raw; no descriptor to validate against.
-			return
-		}
-		inner := mt.New().Interface()
-		if len(valBytes) > 0 {
-			if err := proto.Unmarshal(valBytes, inner); err != nil {
-				dc.errf(
-					CodeValidationFailed,
-					prov.Lookup(pathPrefix),
-					pathPrefix,
-					"",
-					"failed to unpack registered Any %q for validation: %v",
-					typeURL, err,
-				)
-				return
-			}
-		}
-		validateMessageRecursive(inner, pathPrefix, prov, overlayPaths, seenDynamicSkip, reg, dc, anyDepth+1)
-		return
-	}
-
-	// Sort populated fields deterministically by field name for reproducible diagnostic order.
-	var populated []protoreflect.FieldDescriptor
-	rm.Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
-		if fd.Kind() == protoreflect.MessageKind || fd.IsMap() {
-			populated = append(populated, fd)
+			collectPGVErrors(valErr, md, path, prov, dc)
 		}
 		return true
 	})
-	sort.Slice(populated, func(i, j int) bool {
-		return string(populated[i].Name()) < string(populated[j].Name())
-	})
-
-	for _, fd := range populated {
-		v := rm.Get(fd)
-		childPath := joinProtoPath(pathPrefix, string(fd.Name()))
-		switch {
-		case fd.IsMap():
-			if fd.MapValue().Kind() != protoreflect.MessageKind {
-				continue
-			}
-			keyKind := fd.MapKey().Kind()
-			type mapEntry struct {
-				keyStr string
-				msg    protoreflect.Message
-			}
-			var entries []mapEntry
-			v.Map().Range(func(mk protoreflect.MapKey, mv protoreflect.Value) bool {
-				entries = append(entries, mapEntry{keyStr: mk.String(), msg: mv.Message()})
-				return true
-			})
-			sort.Slice(entries, func(i, j int) bool {
-				return entries[i].keyStr < entries[j].keyStr
-			})
-			for _, ent := range entries {
-				elemPath := joinProtoMapKey(childPath, keyKind, ent.keyStr)
-				walkAnysForValidation(ent.msg, elemPath, prov, overlayPaths, seenDynamicSkip, reg, dc, anyDepth)
-			}
-
-		case fd.IsList():
-			if fd.Kind() != protoreflect.MessageKind {
-				continue
-			}
-			list := v.List()
-			for i := 0; i < list.Len(); i++ {
-				elemPath := joinProtoIndex(childPath, i)
-				walkAnysForValidation(list.Get(i).Message(), elemPath, prov, overlayPaths, seenDynamicSkip, reg, dc, anyDepth)
-			}
-
-		case fd.Kind() == protoreflect.MessageKind:
-			walkAnysForValidation(v.Message(), childPath, prov, overlayPaths, seenDynamicSkip, reg, dc, anyDepth)
-		}
-	}
 }
 
-func readAnyFields(rm protoreflect.Message) (string, []byte) {
-	if a, ok := rm.Interface().(*anypb.Any); ok {
-		return a.GetTypeUrl(), a.GetValue()
-	}
-	fields := rm.Descriptor().Fields()
-	var typeURL string
-	var val []byte
-	if fd := fields.ByName("type_url"); fd != nil && rm.Has(fd) {
-		typeURL = rm.Get(fd).String()
-	}
-	if fd := fields.ByName("value"); fd != nil && rm.Has(fd) {
-		val = rm.Get(fd).Bytes()
-	}
-	return typeURL, val
-}
-
-func collectPGVErrors(err error, md protoreflect.MessageDescriptor, pathPrefix string, prov *ProvenanceTable, dc *diagCollector) {
+func collectPGVErrors(err error, md protoreflect.MessageDescriptor, pathPrefix string, prov *provenanceTable, dc *diagCollector) {
 	if err == nil {
 		return
 	}

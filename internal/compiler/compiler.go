@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 
 	"github.com/envoy-little-lang/ell/internal/diag"
 	"github.com/envoy-little-lang/ell/internal/ir"
@@ -22,6 +21,16 @@ type CompileOptions struct {
 	AllowUnresolved       bool              // Allow Tier-3 any blocks with unregistered @type URLs (default: true for CLI)
 	AllowUnknownRawFields bool              // Allow raw {} field names absent from loaded descriptors (default: false)
 	SkipEncode            bool              // Build and validate Envelopes without YAML/JSON wire serialization (avoids E3012 on any_raw)
+}
+
+// DefaultCompileOptions returns CompileOptions with standard CLI defaults
+// (BootstrapYAML, ValidateProto=true, AllowUnresolved=true).
+func DefaultCompileOptions() CompileOptions {
+	return CompileOptions{
+		Format:          schema.FormatBootstrapYAML,
+		ValidateProto:   true,
+		AllowUnresolved: true,
+	}
 }
 
 // CompileResult holds the compiled lossless Envoy xDS envelopes, serialized wire output,
@@ -56,27 +65,15 @@ func (r *CompileResult) PureProtos() ([]proto.Message, error) {
 	return out, nil
 }
 
-var (
-	defaultRegOnce sync.Once
-	defaultReg     *schema.SchemaRegistry
-)
-
-func getDefaultRegistry() *schema.SchemaRegistry {
-	defaultRegOnce.Do(func() {
-		reg, err := schema.NewRegistry(schema.RegistryOptions{})
-		if err != nil {
-			panic(fmt.Sprintf("compiler: failed to initialize default SchemaRegistry: %v", err))
-		}
-		defaultReg = reg
-	})
-	return defaultReg
-}
-
 func resolveRegistry(reg *schema.SchemaRegistry) *schema.SchemaRegistry {
 	if reg != nil {
 		return reg
 	}
-	return getDefaultRegistry()
+	r, err := schema.DefaultRegistry()
+	if err != nil {
+		panic(fmt.Sprintf("compiler: failed to initialize default SchemaRegistry: %v", err))
+	}
+	return r
 }
 
 // LowerCST executes Pass 1, lowering one or more parsed ELL CST files in argument

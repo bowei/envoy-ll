@@ -1,4 +1,4 @@
-package envoyver
+package pinning
 
 import (
 	"bufio"
@@ -7,31 +7,32 @@ import (
 	"go/format"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 )
 
 const (
-	EnvoyModulePath = "github.com/envoyproxy/go-control-plane/envoy"
-	XDSModulePath   = "github.com/cncf/xds/go"
+	envoyModulePath = "github.com/envoyproxy/go-control-plane/envoy"
+	xdsModulePath   = "github.com/cncf/xds/go"
 )
 
-// ExcludedExternalModulePrefixes lists optional external module prefixes
+// excludedExternalModulePrefixes lists optional external module prefixes
 // referenced by a small subset of Envoy v3 packages that ELL intentionally does
 // not pull into go.mod (such types remain usable at runtime via --descriptor-set).
 // Any package in go-control-plane/envoy or cncf/xds/go importing an external
 // module neither in go.mod nor listed here causes package discovery to fail closed.
-var ExcludedExternalModulePrefixes = map[string]string{
+var excludedExternalModulePrefixes = map[string]string{
 	"go.opentelemetry.io/proto/otlp":    "optional OpenTelemetry OTLP proto dependency excluded from go.mod",
 	"github.com/prometheus/client_model": "optional Prometheus client_model proto dependency excluded from go.mod",
 }
 
-// WellKnownTypePackages is the fixed set of protobuf WKT Go packages registered
+// wellKnownTypePackages is the fixed set of protobuf WKT Go packages registered
 // alongside Envoy v3 and CNCF xDS descriptors.
-var WellKnownTypePackages = []string{
+var wellKnownTypePackages = []string{
 	"google.golang.org/protobuf/types/known/anypb",
 	"google.golang.org/protobuf/types/known/durationpb",
 	"google.golang.org/protobuf/types/known/emptypb",
@@ -98,8 +99,7 @@ func ParseGoModRequires(goModPath string) (map[string]string, error) {
 	return reqs, nil
 }
 
-// ModuleDir resolves the local Go module cache directory for modPath within repoRoot.
-func ModuleDir(repoRoot, modPath string) (string, error) {
+func moduleDir(repoRoot, modPath string) (string, error) {
 	cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", modPath)
 	cmd.Dir = repoRoot
 	out, err := cmd.CombinedOutput()
@@ -116,68 +116,48 @@ func ModuleDir(repoRoot, modPath string) (string, error) {
 // DiscoverEnvoyV3InitPackages scans the pinned go-control-plane/envoy and
 // cncf/xds/go modules on disk and returns the exact set of compatible packages
 // for internal/schema/envoyv3init/init.go.
-//
-// It fails closed if any candidate package imports an external module that is
-// neither present in go.mod nor explicitly listed in ExcludedExternalModulePrefixes.
 func DiscoverEnvoyV3InitPackages(repoRoot string) (*DiscoveredInitPackages, error) {
 	goModReqs, err := ParseGoModRequires(filepath.Join(repoRoot, "go.mod"))
 	if err != nil {
 		return nil, err
 	}
-	allowedMods := make([]string, 0, len(goModReqs))
-	for mod := range goModReqs {
-		allowedMods = append(allowedMods, mod)
-	}
-	sort.Strings(allowedMods)
+	allowedMods := slices.Sorted(maps.Keys(goModReqs))
 
-	envoyDir, err := ModuleDir(repoRoot, EnvoyModulePath)
+	envoyDir, err := moduleDir(repoRoot, envoyModulePath)
 	if err != nil {
 		return nil, err
 	}
-	xdsDir, err := ModuleDir(repoRoot, XDSModulePath)
+	xdsDir, err := moduleDir(repoRoot, xdsModulePath)
 	if err != nil {
 		return nil, err
 	}
 
-	// Collect all packages and their direct imports across both modules so
-	// transitive exclusions propagate accurately.
 	pkgImports := make(map[string][]string)
 	envoyCandidates := make(map[string]bool)
 	xdsCandidates := make(map[string]bool)
 
-	if err := scanModulePackages(envoyDir, EnvoyModulePath, func(pkg string) bool {
+	if err := scanModulePackages(envoyDir, envoyModulePath, func(pkg string) bool {
 		return strings.HasSuffix(pkg, "/v3")
 	}, pkgImports, envoyCandidates); err != nil {
 		return nil, err
 	}
-	if err := scanModulePackages(xdsDir, XDSModulePath, func(pkg string) bool {
+	if err := scanModulePackages(xdsDir, xdsModulePath, func(pkg string) bool {
 		return true
 	}, pkgImports, xdsCandidates); err != nil {
 		return nil, err
 	}
 
-	// Build reverse import graph within scanned packages and classify direct
-	// external dependencies.
 	excluded := make(map[string]string)
 	revDeps := make(map[string][]string)
 	var unknownErrors []string
 
-	allScanned := make([]string, 0, len(pkgImports))
-	for pkg := range pkgImports {
-		allScanned = append(allScanned, pkg)
-	}
-	sort.Strings(allScanned)
-
-	for _, pkg := range allScanned {
+	for _, pkg := range slices.Sorted(maps.Keys(pkgImports)) {
 		for _, imp := range pkgImports[pkg] {
 			if _, internal := pkgImports[imp]; internal {
 				revDeps[imp] = append(revDeps[imp], pkg)
 				continue
 			}
-			if isStdlibImport(imp) {
-				continue
-			}
-			if matchesAnyModule(imp, allowedMods) {
+			if isStdlibImport(imp) || matchesAnyModule(imp, allowedMods) {
 				continue
 			}
 			if reason, ok := matchExcludedExternal(imp); ok {
@@ -187,22 +167,18 @@ func DiscoverEnvoyV3InitPackages(repoRoot string) (*DiscoveredInitPackages, erro
 				continue
 			}
 			if envoyCandidates[pkg] || xdsCandidates[pkg] {
-				unknownErrors = append(unknownErrors, fmt.Sprintf("package %s imports unapproved external package %q (add module to go.mod or ExcludedExternalModulePrefixes)", pkg, imp))
+				unknownErrors = append(unknownErrors, fmt.Sprintf("package %s imports unapproved external package %q (add module to go.mod or excludedExternalModulePrefixes)", pkg, imp))
 			}
 		}
 	}
 
 	if len(unknownErrors) > 0 {
-		sort.Strings(unknownErrors)
+		slices.Sort(unknownErrors)
 		return nil, fmt.Errorf("unapproved external dependencies discovered:\n  - %s", strings.Join(unknownErrors, "\n  - "))
 	}
 
 	// Propagate exclusions transitively backward through in-module imports.
-	queue := make([]string, 0, len(excluded))
-	for pkg := range excluded {
-		queue = append(queue, pkg)
-	}
-	sort.Strings(queue)
+	queue := slices.Sorted(maps.Keys(excluded))
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
@@ -215,7 +191,7 @@ func DiscoverEnvoyV3InitPackages(repoRoot string) (*DiscoveredInitPackages, erro
 	}
 
 	res := &DiscoveredInitPackages{
-		WKTPackages:      append([]string(nil), WellKnownTypePackages...),
+		WKTPackages:      slices.Clone(wellKnownTypePackages),
 		ExcludedPackages: make(map[string]string),
 	}
 	for pkg := range envoyCandidates {
@@ -232,8 +208,8 @@ func DiscoverEnvoyV3InitPackages(repoRoot string) (*DiscoveredInitPackages, erro
 		}
 		res.XDSPackages = append(res.XDSPackages, pkg)
 	}
-	sort.Strings(res.EnvoyPackages)
-	sort.Strings(res.XDSPackages)
+	slices.Sort(res.EnvoyPackages)
+	slices.Sort(res.XDSPackages)
 	return res, nil
 }
 
@@ -243,39 +219,41 @@ func scanModulePackages(
 	pkgImports map[string][]string,
 	candidates map[string]bool,
 ) error {
-	fset := token.NewFileSet()
-	return filepath.WalkDir(modDir, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
+	type dirFiles struct {
+		goFiles []string
+		hasPB   bool
+	}
+	byDir := make(map[string]*dirFiles)
+	if err := filepath.WalkDir(modDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
 			return walkErr
 		}
-		if !d.IsDir() {
+		name := d.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			return nil
 		}
-		entries, err := os.ReadDir(path)
-		if err != nil {
-			return err
+		dir := filepath.Dir(path)
+		df := byDir[dir]
+		if df == nil {
+			df = &dirFiles{}
+			byDir[dir] = df
 		}
-		var goFiles []string
-		hasPB := false
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
-			}
-			name := e.Name()
-			if strings.HasSuffix(name, "_test.go") {
-				continue
-			}
-			if strings.HasSuffix(name, ".pb.go") {
-				hasPB = true
-			}
-			if strings.HasSuffix(name, ".go") {
-				goFiles = append(goFiles, filepath.Join(path, name))
-			}
+		df.goFiles = append(df.goFiles, path)
+		if strings.HasSuffix(name, ".pb.go") {
+			df.hasPB = true
 		}
-		if !hasPB {
-			return nil
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	fset := token.NewFileSet()
+	for _, dir := range slices.Sorted(maps.Keys(byDir)) {
+		df := byDir[dir]
+		if !df.hasPB {
+			continue
 		}
-		rel, err := filepath.Rel(modDir, path)
+		rel, err := filepath.Rel(modDir, dir)
 		if err != nil {
 			return err
 		}
@@ -286,28 +264,21 @@ func scanModulePackages(
 		}
 
 		seenImp := make(map[string]bool)
-		for _, gf := range goFiles {
+		for _, gf := range df.goFiles {
 			af, err := parser.ParseFile(fset, gf, nil, parser.ImportsOnly)
 			if err != nil {
 				return fmt.Errorf("parse %s: %w", gf, err)
 			}
 			for _, imp := range af.Imports {
-				p := strings.Trim(imp.Path.Value, `"`)
-				seenImp[p] = true
+				seenImp[strings.Trim(imp.Path.Value, `"`)] = true
 			}
 		}
-		imps := make([]string, 0, len(seenImp))
-		for p := range seenImp {
-			imps = append(imps, p)
-		}
-		sort.Strings(imps)
-		pkgImports[pkg] = imps
-
+		pkgImports[pkg] = slices.Sorted(maps.Keys(seenImp))
 		if isCandidate(pkg) {
 			candidates[pkg] = true
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func isStdlibImport(imp string) bool {
@@ -325,7 +296,7 @@ func matchesAnyModule(imp string, mods []string) bool {
 }
 
 func matchExcludedExternal(imp string) (string, bool) {
-	for prefix, reason := range ExcludedExternalModulePrefixes {
+	for prefix, reason := range excludedExternalModulePrefixes {
 		if imp == prefix || strings.HasPrefix(imp, prefix+"/") {
 			return reason, true
 		}
@@ -349,12 +320,7 @@ func RenderEnvoyV3InitGo(pkgs *DiscoveredInitPackages) ([]byte, error) {
 	if len(pkgs.ExcludedPackages) > 0 {
 		fmt.Fprintln(&buf, "//")
 		fmt.Fprintln(&buf, "// Excluded Envoy v3 packages:")
-		excl := make([]string, 0, len(pkgs.ExcludedPackages))
-		for p := range pkgs.ExcludedPackages {
-			excl = append(excl, p)
-		}
-		sort.Strings(excl)
-		for _, p := range excl {
+		for _, p := range slices.Sorted(maps.Keys(pkgs.ExcludedPackages)) {
 			fmt.Fprintf(&buf, "//   - %s (%s)\n", p, pkgs.ExcludedPackages[p])
 		}
 	}

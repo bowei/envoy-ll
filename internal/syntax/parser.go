@@ -152,6 +152,17 @@ func (p *parser) parseFile() *File {
 	}
 }
 
+func (p *parser) parseAttributeAfterKey(keyTok Token) *Attribute {
+	eqTok := p.advance()
+	val := p.parseExpr()
+	return &Attribute{
+		Key:    keyTok,
+		Equals: eqTok,
+		Value:  val,
+		Span:   spanBetween(keyTok.Span, endSpanOfExpr(eqTok.Span, val)),
+	}
+}
+
 func (p *parser) parseItem(inBlock bool) Item {
 	switch p.cur.Kind {
 	case TokenString:
@@ -167,14 +178,7 @@ func (p *parser) parseItem(inBlock bool) Item {
 			skipped := p.syncToNextItem(inBlock, []Token{keyTok})
 			return &BadItem{Tokens: skipped, Span: spanOfTokens(skipped)}
 		}
-		eqTok := p.advance()
-		val := p.parseExpr()
-		return &Attribute{
-			Key:    keyTok,
-			Equals: eqTok,
-			Value:  val,
-			Span:   spanBetween(keyTok.Span, endSpanOfExpr(eqTok.Span, val)),
-		}
+		return p.parseAttributeAfterKey(keyTok)
 
 	case TokenDirective:
 		if p.cur.Raw == "%let" {
@@ -207,26 +211,12 @@ func (p *parser) parseItem(inBlock bool) Item {
 			skipped := p.syncToNextItem(inBlock, []Token{keyTok})
 			return &BadItem{Tokens: skipped, Span: spanOfTokens(skipped)}
 		}
-		eqTok := p.advance()
-		val := p.parseExpr()
-		return &Attribute{
-			Key:    keyTok,
-			Equals: eqTok,
-			Value:  val,
-			Span:   spanBetween(keyTok.Span, endSpanOfExpr(eqTok.Span, val)),
-		}
+		return p.parseAttributeAfterKey(keyTok)
 
 	case TokenIdent:
 		identTok := p.advance()
 		if p.isPunct("=") {
-			eqTok := p.advance()
-			val := p.parseExpr()
-			return &Attribute{
-				Key:    identTok,
-				Equals: eqTok,
-				Value:  val,
-				Span:   spanBetween(identTok.Span, endSpanOfExpr(eqTok.Span, val)),
-			}
+			return p.parseAttributeAfterKey(identTok)
 		}
 		if p.cur.Kind == TokenString || p.cur.Kind == TokenQualifiedIdent || p.cur.Kind == TokenVarRef || p.isPunct("{") {
 			return p.parseBlockAfterType(identTok, inBlock)
@@ -339,20 +329,57 @@ func (p *parser) parseLetDecl(inBlock bool) Item {
 	}
 }
 
-func (p *parser) parseBlockBody() Expr {
-	lbrace := p.advance() // '{'
-
+// enterNesting increments p.depth and checks MaxNestingDepth. On overflow, it
+// emits E1020, skips through the balanced closing delimiter without recursing,
+// restores p.depth, and returns (skippedTokens, false).
+func (p *parser) enterNesting(openTok Token, openDelim, closeDelim string, prefix []Token) ([]Token, bool) {
 	p.depth++
 	if p.depth > MaxNestingDepth {
 		p.sink.errorf(
 			"E1020",
-			lbrace.Span,
+			openTok.Span,
 			fmt.Sprintf("Reduce block/list/object nesting depth below %d.", MaxNestingDepth),
 			"nesting depth exceeds maximum (%d)",
 			MaxNestingDepth,
 		)
-		skipped := p.skipBalanced("{", "}", []Token{lbrace})
+		skipped := p.skipBalanced(openDelim, closeDelim, prefix)
 		p.depth--
+		return skipped, false
+	}
+	return nil, true
+}
+
+func (p *parser) parseBracedBlockItems(lbrace Token, unclosedMsg string) ([]Item, Token, diag.Span) {
+	var items []Item
+	for p.cur.Kind != TokenEOF && !p.isPunct("}") {
+		items = append(items, p.parseItem(true))
+	}
+	p.depth--
+
+	if p.isPunct("}") {
+		rbrace := p.advance()
+		return items, rbrace, rbrace.Span
+	}
+
+	p.sink.errorf(
+		"E1014",
+		p.cur.Span,
+		fmt.Sprintf("Add matching '}' to close block opened at line %d.", lbrace.Span.Start.Line),
+		"%s",
+		unclosedMsg,
+	)
+	endSp := lbrace.Span
+	if len(items) > 0 {
+		if sp := items[len(items)-1].NodeSpan(); !sp.IsZero() {
+			endSp = sp
+		}
+	}
+	return items, Token{}, endSp
+}
+
+func (p *parser) parseBlockBody() Expr {
+	lbrace := p.advance() // '{'
+	if skipped, ok := p.enterNesting(lbrace, "{", "}", []Token{lbrace}); !ok {
 		return &BadExpr{Tokens: skipped, Span: spanOfTokens(skipped)}
 	}
 
@@ -455,61 +482,21 @@ func (p *parser) parseBlockAfterType(typeTok Token, inBlock bool) Item {
 	}
 	lbrace := p.advance()
 
-	p.depth++
-	if p.depth > MaxNestingDepth {
-		p.sink.errorf(
-			"E1020",
-			lbrace.Span,
-			fmt.Sprintf("Reduce block/list/object nesting depth below %d.", MaxNestingDepth),
-			"nesting depth exceeds maximum (%d)",
-			MaxNestingDepth,
-		)
-		skipped := make([]Token, 0, 3+len(labels)+len(foldedLabels))
-		skipped = append(skipped, typeTok)
-		skipped = append(skipped, labels...)
+	if p.depth+1 > MaxNestingDepth {
+		prefix := make([]Token, 0, 3+len(labels)+len(foldedLabels))
+		prefix = append(prefix, typeTok)
+		prefix = append(prefix, labels...)
 		if !foldedType.IsZero() {
-			skipped = append(skipped, foldedType)
-			skipped = append(skipped, foldedLabels...)
+			prefix = append(prefix, foldedType)
+			prefix = append(prefix, foldedLabels...)
 		}
-		skipped = append(skipped, lbrace)
-		skipped = p.skipBalanced("{", "}", skipped)
-		p.depth--
+		prefix = append(prefix, lbrace)
+		skipped, _ := p.enterNesting(lbrace, "{", "}", prefix)
 		return &BadItem{Tokens: skipped, Span: spanOfTokens(skipped)}
 	}
+	p.depth++
 
-	var items []Item
-	for p.cur.Kind != TokenEOF && !p.isPunct("}") {
-		items = append(items, p.parseItem(true))
-	}
-	p.depth--
-
-	if p.isPunct("}") {
-		rbrace := p.advance()
-		return &Block{
-			Type:         typeTok,
-			Labels:       labels,
-			FoldedType:   foldedType,
-			FoldedLabels: foldedLabels,
-			LBrace:       lbrace,
-			Items:        items,
-			RBrace:       rbrace,
-			Span:         spanBetween(typeTok.Span, rbrace.Span),
-		}
-	}
-
-	p.sink.errorf(
-		"E1014",
-		p.cur.Span,
-		fmt.Sprintf("Add matching '}' to close block opened at line %d.", lbrace.Span.Start.Line),
-		"unclosed block %q — reached EOF before matching '}'",
-		typeTok.Raw,
-	)
-	endSp := lbrace.Span
-	if len(items) > 0 {
-		if sp := items[len(items)-1].NodeSpan(); !sp.IsZero() {
-			endSp = sp
-		}
-	}
+	items, rbrace, endSp := p.parseBracedBlockItems(lbrace, fmt.Sprintf("unclosed block %q — reached EOF before matching '}'", typeTok.Raw))
 	return &Block{
 		Type:         typeTok,
 		Labels:       labels,
@@ -517,6 +504,7 @@ func (p *parser) parseBlockAfterType(typeTok Token, inBlock bool) Item {
 		FoldedLabels: foldedLabels,
 		LBrace:       lbrace,
 		Items:        items,
+		RBrace:       rbrace,
 		Span:         spanBetween(typeTok.Span, endSp),
 	}
 }
@@ -691,83 +679,35 @@ func (p *parser) parseInlineBlockAfterType(typeTok Token) Expr {
 	}
 	lbrace := p.advance()
 
-	p.depth++
-	if p.depth > MaxNestingDepth {
-		p.sink.errorf(
-			"E1020",
-			lbrace.Span,
-			fmt.Sprintf("Reduce block/list/object nesting depth below %d.", MaxNestingDepth),
-			"nesting depth exceeds maximum (%d)",
-			MaxNestingDepth,
-		)
-		skipped := make([]Token, 0, 2+len(labels))
-		skipped = append(skipped, typeTok)
-		skipped = append(skipped, labels...)
-		skipped = append(skipped, lbrace)
-		skipped = p.skipBalanced("{", "}", skipped)
-		p.depth--
+	if p.depth+1 > MaxNestingDepth {
+		prefix := make([]Token, 0, 2+len(labels))
+		prefix = append(prefix, typeTok)
+		prefix = append(prefix, labels...)
+		prefix = append(prefix, lbrace)
+		skipped, _ := p.enterNesting(lbrace, "{", "}", prefix)
 		return &BadExpr{Tokens: skipped, Span: spanOfTokens(skipped)}
 	}
+	p.depth++
 
-	var items []Item
-	for p.cur.Kind != TokenEOF && !p.isPunct("}") {
-		items = append(items, p.parseItem(true))
-	}
-	p.depth--
-
-	if p.isPunct("}") {
-		rbrace := p.advance()
-		return &InlineBlockExpr{
-			Type:   typeTok,
-			Labels: labels,
-			LBrace: lbrace,
-			Items:  items,
-			RBrace: rbrace,
-			Span:   spanBetween(typeTok.Span, rbrace.Span),
-		}
-	}
-
-	p.sink.errorf(
-		"E1014",
-		p.cur.Span,
-		fmt.Sprintf("Add matching '}' to close block opened at line %d.", lbrace.Span.Start.Line),
-		"unclosed inline block %q — reached EOF before matching '}'",
-		typeTok.Raw,
-	)
-	endSp := lbrace.Span
-	if len(items) > 0 {
-		if sp := items[len(items)-1].NodeSpan(); !sp.IsZero() {
-			endSp = sp
-		}
-	}
+	items, rbrace, endSp := p.parseBracedBlockItems(lbrace, fmt.Sprintf("unclosed inline block %q — reached EOF before matching '}'", typeTok.Raw))
 	return &InlineBlockExpr{
 		Type:   typeTok,
 		Labels: labels,
 		LBrace: lbrace,
 		Items:  items,
+		RBrace: rbrace,
 		Span:   spanBetween(typeTok.Span, endSp),
 	}
 }
 
 func (p *parser) parseConcatString() Expr {
 	lparen := p.advance() // '('
-	p.depth++
-	if p.depth > MaxNestingDepth {
-		p.sink.errorf(
-			"E1020",
-			lparen.Span,
-			fmt.Sprintf("Reduce nesting depth below %d.", MaxNestingDepth),
-			"nesting depth exceeds maximum (%d)",
-			MaxNestingDepth,
-		)
-		skipped := p.skipBalanced("(", ")", []Token{lparen})
-		p.depth--
+	if skipped, ok := p.enterNesting(lparen, "(", ")", []Token{lparen}); !ok {
 		return &BadExpr{Tokens: skipped, Span: spanOfTokens(skipped)}
 	}
 
 	var parts []Token
 	var buf strings.Builder
-	var bad bool
 	var badToks []Token
 
 	for p.cur.Kind != TokenEOF && !p.isPunct(")") {
@@ -785,7 +725,6 @@ func (p *parser) parseConcatString() Expr {
 			"expected string literal inside parenthesized string concatenation, found %q",
 			p.cur.Raw,
 		)
-		bad = true
 		badToks = make([]Token, 0, 1+len(parts)+1)
 		badToks = append(badToks, lparen)
 		badToks = append(badToks, parts...)
@@ -794,7 +733,6 @@ func (p *parser) parseConcatString() Expr {
 		return &BadExpr{Tokens: badToks, Span: spanOfTokens(badToks)}
 	}
 	p.depth--
-	_ = bad
 
 	if !p.isPunct(")") {
 		p.sink.errorf(
@@ -838,29 +776,25 @@ func (p *parser) parseConcatString() Expr {
 	}
 }
 
-func (p *parser) parseList() Expr {
-	lbracket := p.advance() // '['
+type delimitedExprSpec struct {
+	openDelim      string
+	closeDelim     string
+	outerStop      func() bool
+	errCode        string
+	errHint        string
+	missingComma   func(found string) string
+	unclosedMsg    string
+}
 
-	p.depth++
-	if p.depth > MaxNestingDepth {
-		p.sink.errorf(
-			"E1020",
-			lbracket.Span,
-			fmt.Sprintf("Reduce block/list/object nesting depth below %d.", MaxNestingDepth),
-			"nesting depth exceeds maximum (%d)",
-			MaxNestingDepth,
-		)
-		skipped := p.skipBalanced("[", "]", []Token{lbracket})
-		p.depth--
-		return &BadExpr{Tokens: skipped, Span: spanOfTokens(skipped)}
+func (p *parser) parseDelimitedExprs(openTok Token, prefix []Token, spec delimitedExprSpec) (elems []Expr, commas []Token, closeTok Token, endSp diag.Span, bad *BadExpr) {
+	if skipped, ok := p.enterNesting(openTok, spec.openDelim, spec.closeDelim, prefix); !ok {
+		return nil, nil, Token{}, diag.Span{}, &BadExpr{Tokens: skipped, Span: spanOfTokens(skipped)}
+	}
+	isStop := func() bool {
+		return p.cur.Kind == TokenEOF || p.isPunct(spec.closeDelim) || spec.outerStop()
 	}
 
-	var elems []Expr
-	var commas []Token
-	for p.cur.Kind != TokenEOF && !p.isPunct("]") {
-		if p.isPunct("}") {
-			break
-		}
+	for !isStop() {
 		beforeIdx := p.idx
 		elem := p.parseExpr()
 		if p.idx == beforeIdx {
@@ -871,14 +805,14 @@ func (p *parser) parseList() Expr {
 				continue
 			}
 			tok := p.advance()
-			if bad, ok := elem.(*BadExpr); ok {
-				bad.Tokens = append(bad.Tokens, tok)
-				bad.Span = tok.Span
+			if b, ok := elem.(*BadExpr); ok {
+				b.Tokens = append(b.Tokens, tok)
+				b.Span = tok.Span
 			}
 			elems = append(elems, elem)
 			if p.isPunct(",") {
 				commas = append(commas, p.advance())
-			} else if !p.isPunct("]") && !p.isPunct("}") && p.cur.Kind != TokenEOF {
+			} else if !isStop() {
 				commas = append(commas, Token{})
 			}
 			continue
@@ -888,28 +822,21 @@ func (p *parser) parseList() Expr {
 			commas = append(commas, p.advance())
 			continue
 		}
-		if p.isPunct("]") || p.isPunct("}") || p.cur.Kind == TokenEOF {
+		if isStop() {
 			break
 		}
-		// Missing comma between elements.
-		p.sink.errorf(
-			"E1016",
-			p.cur.Span,
-			"Separate list elements with ',' and close with ']'.",
-			"expected ',' or ']' in list literal, found %q",
-			p.cur.Raw,
-		)
+		p.sink.errorf(spec.errCode, p.cur.Span, spec.errHint, "%s", spec.missingComma(p.cur.Raw))
 		commas = append(commas, Token{}) // keep comma index aligned with element index
 		if !canStartExpr(p.cur) {
 			var skipped []Token
-			for p.cur.Kind != TokenEOF && !p.isPunct(",") && !p.isPunct("]") && !p.isPunct("}") && !canStartExpr(p.cur) {
+			for !isStop() && !p.isPunct(",") && !canStartExpr(p.cur) {
 				skipped = append(skipped, p.advance())
 			}
 			if len(skipped) > 0 {
 				elems = append(elems, &BadExpr{Tokens: skipped, Span: spanOfTokens(skipped)})
 				if p.isPunct(",") {
 					commas = append(commas, p.advance())
-				} else if !p.isPunct("]") && !p.isPunct("}") && p.cur.Kind != TokenEOF {
+				} else if !isStop() {
 					commas = append(commas, Token{})
 				}
 			}
@@ -917,52 +844,50 @@ func (p *parser) parseList() Expr {
 	}
 	p.depth--
 
-	if p.isPunct("]") {
-		rbracket := p.advance()
-		return &ListExpr{
-			LBracket: lbracket,
-			Elements: elems,
-			Commas:   commas,
-			RBracket: rbracket,
-			Span:     spanBetween(lbracket.Span, rbracket.Span),
-		}
+	if p.isPunct(spec.closeDelim) {
+		closeTok = p.advance()
+		return elems, commas, closeTok, closeTok.Span, nil
 	}
 
-	p.sink.errorf(
-		"E1016",
-		p.cur.Span,
-		"Separate list elements with ',' and close with ']'.",
-		"unclosed list literal — expected ']'",
-	)
-	endSp := lbracket.Span
+	p.sink.errorf(spec.errCode, p.cur.Span, spec.errHint, "%s", spec.unclosedMsg)
+	endSp = openTok.Span
 	if len(elems) > 0 {
 		endSp = endSpanOfExpr(endSp, elems[len(elems)-1])
 	}
 	if len(commas) > 0 && !commas[len(commas)-1].IsZero() {
 		endSp = commas[len(commas)-1].Span
 	}
+	return elems, commas, Token{}, endSp, nil
+}
+
+func (p *parser) parseList() Expr {
+	lbracket := p.advance() // '['
+	elems, commas, rbracket, endSp, bad := p.parseDelimitedExprs(lbracket, []Token{lbracket}, delimitedExprSpec{
+		openDelim:  "[",
+		closeDelim: "]",
+		outerStop:  func() bool { return p.isPunct("}") },
+		errCode:    "E1016",
+		errHint:    "Separate list elements with ',' and close with ']'.",
+		missingComma: func(found string) string {
+			return fmt.Sprintf("expected ',' or ']' in list literal, found %q", found)
+		},
+		unclosedMsg: "unclosed list literal — expected ']'",
+	})
+	if bad != nil {
+		return bad
+	}
 	return &ListExpr{
 		LBracket: lbracket,
 		Elements: elems,
 		Commas:   commas,
+		RBracket: rbracket,
 		Span:     spanBetween(lbracket.Span, endSp),
 	}
 }
 
 func (p *parser) parseObject() Expr {
 	lbrace := p.advance() // '{'
-
-	p.depth++
-	if p.depth > MaxNestingDepth {
-		p.sink.errorf(
-			"E1020",
-			lbrace.Span,
-			fmt.Sprintf("Reduce block/list/object nesting depth below %d.", MaxNestingDepth),
-			"nesting depth exceeds maximum (%d)",
-			MaxNestingDepth,
-		)
-		skipped := p.skipBalanced("{", "}", []Token{lbrace})
-		p.depth--
+	if skipped, ok := p.enterNesting(lbrace, "{", "}", []Token{lbrace}); !ok {
 		return &BadExpr{Tokens: skipped, Span: spanOfTokens(skipped)}
 	}
 
@@ -1128,113 +1053,26 @@ func (p *parser) parseObject() Expr {
 
 func (p *parser) parseCallAfterCallee(calleeTok Token) Expr {
 	lparen := p.advance() // '('
-
-	p.depth++
-	if p.depth > MaxNestingDepth {
-		p.sink.errorf(
-			"E1020",
-			lparen.Span,
-			fmt.Sprintf("Reduce block/list/object nesting depth below %d.", MaxNestingDepth),
-			"nesting depth exceeds maximum (%d)",
-			MaxNestingDepth,
-		)
-		skipped := p.skipBalanced("(", ")", []Token{calleeTok, lparen})
-		p.depth--
-		return &BadExpr{Tokens: skipped, Span: spanOfTokens(skipped)}
-	}
-
-	var args []Expr
-	var commas []Token
-	for p.cur.Kind != TokenEOF && !p.isPunct(")") {
-		if p.isPunct("}") || p.isPunct("]") {
-			break
-		}
-		beforeIdx := p.idx
-		arg := p.parseExpr()
-		if p.idx == beforeIdx {
-			if p.isPunct(",") {
-				args = append(args, arg)
-				commas = append(commas, p.advance())
-				continue
-			}
-			tok := p.advance()
-			if bad, ok := arg.(*BadExpr); ok {
-				bad.Tokens = append(bad.Tokens, tok)
-				bad.Span = tok.Span
-			}
-			args = append(args, arg)
-			if p.isPunct(",") {
-				commas = append(commas, p.advance())
-			} else if !p.isPunct(")") && !p.isPunct("}") && !p.isPunct("]") && p.cur.Kind != TokenEOF {
-				commas = append(commas, Token{})
-			}
-			continue
-		}
-		args = append(args, arg)
-		if p.isPunct(",") {
-			commas = append(commas, p.advance())
-			continue
-		}
-		if p.isPunct(")") || p.isPunct("}") || p.isPunct("]") || p.cur.Kind == TokenEOF {
-			break
-		}
-		p.sink.errorf(
-			"E1018",
-			p.cur.Span,
-			"Close call arguments with ')'.",
-			"expected ',' or ')' in call to %q, found %q",
-			calleeTok.Raw,
-			p.cur.Raw,
-		)
-		commas = append(commas, Token{})
-		if !canStartExpr(p.cur) {
-			var skipped []Token
-			for p.cur.Kind != TokenEOF && !p.isPunct(",") && !p.isPunct(")") && !p.isPunct("}") && !p.isPunct("]") && !canStartExpr(p.cur) {
-				skipped = append(skipped, p.advance())
-			}
-			if len(skipped) > 0 {
-				args = append(args, &BadExpr{Tokens: skipped, Span: spanOfTokens(skipped)})
-				if p.isPunct(",") {
-					commas = append(commas, p.advance())
-				} else if !p.isPunct(")") && !p.isPunct("}") && !p.isPunct("]") && p.cur.Kind != TokenEOF {
-					commas = append(commas, Token{})
-				}
-			}
-		}
-	}
-	p.depth--
-
-	if p.isPunct(")") {
-		rparen := p.advance()
-		return &CallExpr{
-			Callee: calleeTok,
-			LParen: lparen,
-			Args:   args,
-			Commas: commas,
-			RParen: rparen,
-			Span:   spanBetween(calleeTok.Span, rparen.Span),
-		}
-	}
-
-	p.sink.errorf(
-		"E1018",
-		p.cur.Span,
-		"Close call arguments with ')'.",
-		"unclosed call to %q — expected ')'",
-		calleeTok.Raw,
-	)
-	endSp := lparen.Span
-	if len(args) > 0 {
-		endSp = endSpanOfExpr(endSp, args[len(args)-1])
-	}
-	if len(commas) > 0 && !commas[len(commas)-1].IsZero() {
-		endSp = commas[len(commas)-1].Span
+	args, commas, rparen, endSp, bad := p.parseDelimitedExprs(lparen, []Token{calleeTok, lparen}, delimitedExprSpec{
+		openDelim:  "(",
+		closeDelim: ")",
+		outerStop:  func() bool { return p.isPunct("}") || p.isPunct("]") },
+		errCode:    "E1018",
+		errHint:    "Close call arguments with ')'.",
+		missingComma: func(found string) string {
+			return fmt.Sprintf("expected ',' or ')' in call to %q, found %q", calleeTok.Raw, found)
+		},
+		unclosedMsg: fmt.Sprintf("unclosed call to %q — expected ')'", calleeTok.Raw),
+	})
+	if bad != nil {
+		return bad
 	}
 	return &CallExpr{
 		Callee: calleeTok,
 		LParen: lparen,
 		Args:   args,
 		Commas: commas,
+		RParen: rparen,
 		Span:   spanBetween(calleeTok.Span, endSp),
 	}
 }

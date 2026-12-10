@@ -1,0 +1,123 @@
+/* Diff-viewer extensions layered on viewer_shell.css */
+.title-arrow { color: var(--fg-muted); padding: 0 3px; }
+.meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.stat-pills { display: inline-flex; align-items: center; gap: 4px; font-family: var(--font-mono); font-weight: 600; font-size: 11px; }
+.stat-pill { padding: 1px 6px; border-radius: 9px; border: 1px solid transparent; }
+.stat-del { color: var(--diff-del-fg); background: var(--diff-del-bg); border-color: var(--diff-del-border); }
+.stat-add { color: var(--diff-add-fg); background: var(--diff-add-bg); border-color: var(--diff-add-border); }
+.stat-mod { color: var(--diff-mod-fg); background: var(--diff-mod-bg); border-color: var(--diff-mod-border); }
+.meta-badge { padding: 1px 7px; border-radius: 9px; font-size: 11px; font-weight: 600; border: 1px solid var(--border); }
+.meta-equiv { color: var(--diff-add-fg); background: var(--diff-add-bg); border-color: var(--diff-add-border); }
+.meta-xds-diff { color: var(--diff-mod-fg); background: var(--diff-mod-bg); border-color: var(--diff-mod-border); }
+
+.mode-group { display: inline-flex; border-radius: 5px; overflow: hidden; border: 1px solid var(--border); }
+.mode-group button { border: none; border-radius: 0; padding: 4px 10px; }
+.mode-group button + button { border-left: 1px solid var(--border); }
+.mode-group button[aria-pressed="true"] {
+  background: var(--accent); color: #ffffff; font-weight: 600;
+}
+
+.sidebar { width: 300px; }
+.outline-row { padding: 0 8px 0 6px; border-left: 3px solid transparent; }
+.outline-item { padding: 3px 4px; }
+.outline-entry.diff-removed > .outline-row { border-left-color: var(--diff-del-border); background: var(--diff-del-bg); }
+.outline-entry.diff-removed > .outline-row .outline-name { color: var(--diff-del-fg); }
+.outline-entry.diff-added > .outline-row { border-left-color: var(--diff-add-border); background: var(--diff-add-bg); }
+.outline-entry.diff-added > .outline-row .outline-name { color: var(--diff-add-fg); }
+.outline-entry.diff-modified > .outline-row { border-left-color: var(--diff-mod-border); background: var(--diff-mod-bg); }
+.outline-entry.diff-modified > .outline-row .outline-name { color: var(--diff-mod-fg); }
+
+.diff-badge {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 15px; height: 15px; border-radius: 3px; font-family: var(--font-mono);
+  font-size: 11px; font-weight: 700; flex-shrink: 0;
+}
+.diff-badge-del { color: var(--diff-del-fg); background: var(--diff-del-gutter); }
+.diff-badge-add { color: var(--diff-add-fg); background: var(--diff-add-gutter); }
+.diff-badge-mod { color: var(--diff-mod-fg); background: var(--diff-mod-bg); }
+
+.outline-delta {
+  display: inline-flex; gap: 3px; font-family: var(--font-mono); font-size: 10px;
+  font-weight: 600; flex-shrink: 0;
+}
+.delta-del { color: var(--diff-del-fg); }
+.delta-add { color: var(--diff-add-fg); }
+.delta-mod { color: var(--diff-mod-fg); }
+
+.backref-line { min-width: 4ch; }
+.br-diff {
+  display: inline-block; padding: 0 4px; border-radius: 3px; font-family: var(--font-mono);
+  font-size: 10px; font-weight: 700; flex-shrink: 0;
+}
+.br-diff-del { color: var(--diff-del-fg); background: var(--diff-del-gutter); }
+.br-diff-add { color: var(--diff-add-fg); background: var(--diff-add-gutter); }
+
+.code-pane { padding: 10px 0 48px; }
+.ell-code { min-width: max-content; }
+
+.empty-changes-banner {
+  margin: 20px 24px; padding: 14px 18px; border-radius: 8px;
+  background: var(--bg-panel); border: 1px solid var(--border);
+  color: var(--fg); font-family: var(--font-ui); font-size: 13px;
+}
+.empty-changes-banner.hidden { display: none; }
+
+/* Diff rows & gutters */
+.diff-line {
+  display: block; padding-right: 18px; border-left: 3px solid transparent;
+  min-height: 1.5em;
+}
+.diff-line-removed { background: var(--diff-del-bg); border-left-color: var(--diff-del-border); }
+.diff-line-added { background: var(--diff-add-bg); border-left-color: var(--diff-add-border); }
+.diff-line-removed > .diff-sign { color: var(--diff-del-fg); background: var(--diff-del-gutter); font-weight: 700; }
+.diff-line-added > .diff-sign { color: var(--diff-add-fg); background: var(--diff-add-gutter); font-weight: 700; }
+.diff-line-ctx > .diff-sign { color: var(--fg-muted); }
+
+.ln { width: 4.2ch; margin-right: 0; padding-right: 0.7ch; opacity: 0.6; }
+.diff-sign {
+  display: inline-block; width: 2.2ch; margin-right: 0.8ch; text-align: center;
+  user-select: none; -webkit-user-select: none;
+}
+
+/* Changes-Only filtering & reveal-on-jump */
+.changes-only .diff-node.diff-unchanged { display: none; }
+.changes-only .diff-node.diff-unchanged.force-visible { display: block; }
+
+a.sym-ref[data-target-diff="removed"] { text-decoration-color: var(--diff-del-border); }
+a.sym-ref[data-target-diff="added"] { text-decoration-color: var(--diff-add-border); }
+
+/* Balanced block-level collapsible sections */
+.fold-wrap.collapsed > .fold-close { display: none; }
+.fold-wrap.collapsed > .fold-head .fold-pill { display: inline-block; }
+.fold-wrap.collapsed > .fold-head .fold-btn { transform: rotate(-90deg); color: var(--accent); }
+.fold-wrap.collapsed[data-fold-diff="added"] > .fold-head {
+  background: var(--diff-add-bg); border-left-color: var(--diff-add-border);
+}
+.fold-wrap.collapsed[data-fold-diff="added"] > .fold-head > .diff-sign {
+  color: var(--diff-add-fg); background: var(--diff-add-gutter); font-weight: 700;
+}
+.fold-wrap.collapsed[data-fold-diff="added"] > .fold-head .fold-pill {
+  border-color: var(--diff-add-border); color: var(--diff-add-fg);
+}
+.fold-wrap.collapsed[data-fold-diff="removed"] > .fold-head {
+  background: var(--diff-del-bg); border-left-color: var(--diff-del-border);
+}
+.fold-wrap.collapsed[data-fold-diff="removed"] > .fold-head > .diff-sign {
+  color: var(--diff-del-fg); background: var(--diff-del-gutter); font-weight: 700;
+}
+.fold-wrap.collapsed[data-fold-diff="removed"] > .fold-head .fold-pill {
+  border-color: var(--diff-del-border); color: var(--diff-del-fg);
+}
+.fold-wrap.collapsed[data-fold-diff="mixed"] > .fold-head {
+  background: var(--diff-mix-bg); border-left-color: var(--diff-mix-border);
+}
+.fold-wrap.collapsed[data-fold-diff="mixed"] > .fold-head > .diff-sign {
+  color: var(--diff-mix-fg); background: var(--diff-mix-gutter); font-weight: 700;
+}
+.fold-wrap.collapsed[data-fold-diff="mixed"] > .fold-head .fold-pill {
+  border-color: var(--diff-mix-border); color: var(--diff-mix-fg);
+}
+
+@media (max-width: 780px) {
+  .sidebar { width: 220px; }
+}

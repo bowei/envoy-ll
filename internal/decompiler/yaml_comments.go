@@ -178,20 +178,11 @@ func (idx *yamlCommentIndex) unclaimedComments() ([]string, int) {
 	return out, anchors
 }
 
-func isYAMLWireFormat(f schema.WireFormat) bool {
-	switch f {
-	case schema.FormatBootstrapYAML, schema.FormatResourceYAML, schema.FormatXDSSnapshotYAML:
-		return true
-	default:
-		return false
-	}
-}
-
 // extractYAMLComments parses input with gopkg.in/yaml.v3 and extracts all
 // preceding and inline comments indexed by canonical Envoy proto paths.
 // Returns nil when the input is not YAML or contains no comments.
 func extractYAMLComments(input []byte, detectedFmt schema.WireFormat) *yamlCommentIndex {
-	if !isYAMLWireFormat(detectedFmt) || !bytes.ContainsRune(input, '#') {
+	if !detectedFmt.IsYAML() || !bytes.ContainsRune(input, '#') {
 		return nil
 	}
 
@@ -237,7 +228,6 @@ func extractYAMLComments(input []byte, detectedFmt schema.WireFormat) *yamlComme
 			}
 		}
 
-		var rootPending []string
 		// For root mapping in doc 0, promote a blank-line-separated file header
 		// out of the very first key's HeadComment if present.
 		if docIdx == 0 && root.Kind == yaml.MappingNode && len(root.Content) >= 2 && root.Content[0].HeadComment != "" {
@@ -250,7 +240,7 @@ func extractYAMLComments(input []byte, detectedFmt schema.WireFormat) *yamlComme
 			}
 		}
 
-		foot := walkYAMLComments(idx, root, basePath, rootPending)
+		foot := walkYAMLComments(idx, root, basePath, nil)
 		if lines := splitYAMLComment(root.FootComment); len(lines) > 0 {
 			foot = append(foot, lines...)
 		}

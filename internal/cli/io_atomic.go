@@ -31,7 +31,7 @@ func readBounded(r io.Reader, limit int64, name string) ([]byte, *diag.Diagnosti
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
 		d := diag.Diagnostic{
-			Code:     CodeLocalIO,
+			Code:     codeLocalIO,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("failed to read %s: %v", name, err),
 		}
@@ -39,7 +39,7 @@ func readBounded(r io.Reader, limit int64, name string) ([]byte, *diag.Diagnosti
 	}
 	if int64(len(data)) > limit {
 		d := diag.Diagnostic{
-			Code:     CodeLocalIO,
+			Code:     codeLocalIO,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("input %s exceeds safety size limit of %d MiB", name, limit/(1024*1024)),
 			Hint:     "verify that you are passing an ELL or Envoy configuration file rather than a large binary stream",
@@ -67,7 +67,7 @@ func readSingleInput(path string, stdin io.Reader) (namedInput, *diag.Diagnostic
 	f, err := os.Open(path)
 	if err != nil {
 		d := diag.Diagnostic{
-			Code:     CodeLocalIO,
+			Code:     codeLocalIO,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("failed to open input file %q: %v", path, err),
 		}
@@ -78,7 +78,7 @@ func readSingleInput(path string, stdin io.Reader) (namedInput, *diag.Diagnostic
 	fi, err := f.Stat()
 	if err != nil {
 		d := diag.Diagnostic{
-			Code:     CodeLocalIO,
+			Code:     codeLocalIO,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("failed to stat input file %q: %v", path, err),
 		}
@@ -86,7 +86,7 @@ func readSingleInput(path string, stdin io.Reader) (namedInput, *diag.Diagnostic
 	}
 	if fi.IsDir() {
 		d := diag.Diagnostic{
-			Code:     CodeLocalIO,
+			Code:     codeLocalIO,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("input path %q is a directory, not a file", path),
 			Hint:     "pass explicit file paths",
@@ -127,7 +127,7 @@ func readMultiInputs(paths []string, stdin io.Reader) ([]namedInput, map[string]
 	}
 	if stdinCount > 1 {
 		d := diag.Diagnostic{
-			Code:     CodeDuplicateStdin,
+			Code:     codeDuplicateStdin,
 			Severity: diag.SeverityError,
 			Message:  "stdin ('-') cannot be specified more than once",
 			Hint:     "specify '-' at most once in the input file list",
@@ -159,7 +159,7 @@ func atomicWriteFile(path string, data []byte, defaultPerm fs.FileMode) *diag.Di
 	if fi, err := os.Stat(path); err == nil {
 		if fi.IsDir() {
 			d := diag.Diagnostic{
-				Code:     CodeLocalIO,
+				Code:     codeLocalIO,
 				Severity: diag.SeverityError,
 				Message:  fmt.Sprintf("cannot write output to %q: target is a directory", path),
 			}
@@ -168,7 +168,7 @@ func atomicWriteFile(path string, data []byte, defaultPerm fs.FileMode) *diag.Di
 		perm = fi.Mode().Perm()
 	} else if !errors.Is(err, os.ErrNotExist) {
 		d := diag.Diagnostic{
-			Code:     CodeLocalIO,
+			Code:     codeLocalIO,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("failed to stat output path %q: %v", path, err),
 		}
@@ -179,7 +179,7 @@ func atomicWriteFile(path string, data []byte, defaultPerm fs.FileMode) *diag.Di
 	tmp, err := os.CreateTemp(dir, ".ell-tmp-*")
 	if err != nil {
 		d := diag.Diagnostic{
-			Code:     CodeLocalIO,
+			Code:     codeLocalIO,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("failed to create temporary file for %q: %v", path, err),
 		}
@@ -196,7 +196,7 @@ func atomicWriteFile(path string, data []byte, defaultPerm fs.FileMode) *diag.Di
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		d := diag.Diagnostic{
-			Code:     CodeLocalIO,
+			Code:     codeLocalIO,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("failed to write output to %q: %v", path, err),
 		}
@@ -205,7 +205,7 @@ func atomicWriteFile(path string, data []byte, defaultPerm fs.FileMode) *diag.Di
 	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
 		d := diag.Diagnostic{
-			Code:     CodeLocalIO,
+			Code:     codeLocalIO,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("failed to set permissions on %q: %v", path, err),
 		}
@@ -214,7 +214,7 @@ func atomicWriteFile(path string, data []byte, defaultPerm fs.FileMode) *diag.Di
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		d := diag.Diagnostic{
-			Code:     CodeLocalIO,
+			Code:     codeLocalIO,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("failed to sync output file %q: %v", path, err),
 		}
@@ -222,7 +222,7 @@ func atomicWriteFile(path string, data []byte, defaultPerm fs.FileMode) *diag.Di
 	}
 	if err := tmp.Close(); err != nil {
 		d := diag.Diagnostic{
-			Code:     CodeLocalIO,
+			Code:     codeLocalIO,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("failed to close temporary file for %q: %v", path, err),
 		}
@@ -230,7 +230,7 @@ func atomicWriteFile(path string, data []byte, defaultPerm fs.FileMode) *diag.Di
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		d := diag.Diagnostic{
-			Code:     CodeLocalIO,
+			Code:     codeLocalIO,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("failed to atomically rename output file to %q: %v", path, err),
 		}
@@ -247,7 +247,7 @@ func writeOutput(outPath string, data []byte, stdout io.Writer) *diag.Diagnostic
 	if outPath == "" {
 		if _, err := stdout.Write(data); err != nil {
 			d := diag.Diagnostic{
-				Code:     CodeLocalIO,
+				Code:     codeLocalIO,
 				Severity: diag.SeverityError,
 				Message:  fmt.Sprintf("failed to write output to stdout: %v", err),
 			}
@@ -262,12 +262,20 @@ func writeOutput(outPath string, data []byte, stdout io.Writer) *diag.Diagnostic
 // protobuf FileDescriptorSet files, distinguishing unreadable files (E5008,
 // exit 2) from corrupt/conflicting descriptors (E5009/E2xxx, exit 1).
 func loadRegistry(descriptorSetPaths []string) (*schema.SchemaRegistry, []diag.Diagnostic) {
+	reg, _, diags := loadRegistryWithDescriptors(descriptorSetPaths)
+	return reg, diags
+}
+
+// loadRegistryWithDescriptors is like loadRegistry but also returns the parsed
+// FileDescriptorSets so callers (such as ell diff --html) can extract proto
+// docs without reading or unmarshaling descriptor files a second time.
+func loadRegistryWithDescriptors(descriptorSetPaths []string) (*schema.SchemaRegistry, []*descriptorpb.FileDescriptorSet, []diag.Diagnostic) {
 	fdsList := make([]*descriptorpb.FileDescriptorSet, 0, len(descriptorSetPaths))
 	for _, p := range descriptorSetPaths {
 		raw, err := os.ReadFile(p)
 		if err != nil {
-			return nil, []diag.Diagnostic{{
-				Code:     CodeDescriptorRead,
+			return nil, nil, []diag.Diagnostic{{
+				Code:     codeDescriptorRead,
 				Severity: diag.SeverityError,
 				Message:  fmt.Sprintf("failed to read --descriptor-set file %q: %v", p, err),
 				Hint:     "verify the descriptor set file path exists and is readable",
@@ -275,8 +283,8 @@ func loadRegistry(descriptorSetPaths []string) (*schema.SchemaRegistry, []diag.D
 		}
 		var fds descriptorpb.FileDescriptorSet
 		if err := proto.Unmarshal(raw, &fds); err != nil {
-			return nil, []diag.Diagnostic{{
-				Code:     CodeDescriptorParse,
+			return nil, nil, []diag.Diagnostic{{
+				Code:     codeDescriptorParse,
 				Severity: diag.SeverityError,
 				Message:  fmt.Sprintf("failed to parse --descriptor-set file %q as protobuf FileDescriptorSet: %v", p, err),
 				Hint:     "generate descriptor sets with 'protoc --include_imports --descriptor_set_out=<file.pb> ...'",
@@ -291,13 +299,13 @@ func loadRegistry(descriptorSetPaths []string) (*schema.SchemaRegistry, []diag.D
 	if err != nil {
 		var se *schema.SchemaError
 		if errors.As(err, &se) {
-			return nil, []diag.Diagnostic{se.Diagnostic}
+			return nil, nil, []diag.Diagnostic{se.Diagnostic}
 		}
-		return nil, []diag.Diagnostic{{
-			Code:     CodeDescriptorParse,
+		return nil, nil, []diag.Diagnostic{{
+			Code:     codeDescriptorParse,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("failed to initialize schema registry: %v", err),
 		}}
 	}
-	return reg, nil
+	return reg, fdsList, nil
 }

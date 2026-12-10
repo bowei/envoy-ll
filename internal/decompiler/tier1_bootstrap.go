@@ -3,7 +3,6 @@ package decompiler
 import (
 	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
-	metricsv3 "github.com/envoyproxy/go-control-plane/envoy/config/metrics/v3"
 	"github.com/envoy-little-lang/ell/internal/ir"
 )
 
@@ -40,7 +39,7 @@ func (l *liftContext) liftBootstrapIntoDocument(doc *ir.IRDocument, b *bootstrap
 			if sink == nil {
 				continue
 			}
-			bn.StatsSinks = append(bn.StatsSinks, l.liftStatsSink(sink, joinIndexPath(protoPath, "stats_sinks", i)))
+			bn.StatsSinks = append(bn.StatsSinks, l.liftGenericExtension(sink, sink.Name, sink.GetTypedConfig(), joinIndexPath(protoPath, "stats_sinks", i)))
 		}
 	}
 
@@ -50,7 +49,7 @@ func (l *liftContext) liftBootstrapIntoDocument(doc *ir.IRDocument, b *bootstrap
 			if ext == nil {
 				continue
 			}
-			bn.BootstrapExtensions = append(bn.BootstrapExtensions, l.liftTypedExtensionConfig(ext, joinIndexPath(protoPath, "bootstrap_extensions", i)))
+			bn.BootstrapExtensions = append(bn.BootstrapExtensions, l.liftGenericExtension(ext, ext.Name, ext.GetTypedConfig(), joinIndexPath(protoPath, "bootstrap_extensions", i)))
 		}
 	}
 
@@ -221,40 +220,6 @@ func (l *liftContext) liftDynamicResources(dr *bootstrapv3.Bootstrap_DynamicReso
 	if dr.AdsConfig != nil {
 		ft.markByName("ads_config")
 		out.ADSConfig = l.liftTypedMessage(dr.AdsConfig.ProtoReflect(), "", joinProtoPath(protoPath, "ads_config"))
-	}
-
-	ft.finalize(l, &out.Passthrough, protoPath)
-	return out
-}
-
-func (l *liftContext) liftStatsSink(sink *metricsv3.StatsSink, protoPath string) *ir.GenericExtensionSpec {
-	ft := newFieldTracker(sink)
-	out := &ir.GenericExtensionSpec{}
-
-	if sink.Name != "" {
-		ft.markByName("name")
-		out.Name = sink.Name
-	}
-	if tc := sink.GetTypedConfig(); tc != nil {
-		ft.markByName("typed_config")
-		out.Typed, out.Raw = l.liftAnyExtension(tc, joinProtoPath(protoPath, "typed_config"))
-	}
-
-	ft.finalize(l, &out.Passthrough, protoPath)
-	return out
-}
-
-func (l *liftContext) liftTypedExtensionConfig(ext *corev3.TypedExtensionConfig, protoPath string) *ir.GenericExtensionSpec {
-	ft := newFieldTracker(ext)
-	out := &ir.GenericExtensionSpec{}
-
-	if ext.Name != "" {
-		ft.markByName("name")
-		out.Name = ext.Name
-	}
-	if tc := ext.GetTypedConfig(); tc != nil {
-		ft.markByName("typed_config")
-		out.Typed, out.Raw = l.liftAnyExtension(tc, joinProtoPath(protoPath, "typed_config"))
 	}
 
 	ft.finalize(l, &out.Passthrough, protoPath)

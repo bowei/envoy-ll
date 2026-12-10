@@ -2,6 +2,7 @@ package syntax
 
 import (
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -282,23 +283,27 @@ func NewIdent(name string) *IdentExpr {
 
 // NewDuration constructs a zero-span *DurationExpr in canonical normal form.
 func NewDuration(seconds int64, nanos int32) *DurationExpr {
-	// Normalize out-of-range nanos or mismatched signs to google.protobuf.Duration form.
-	if nanos >= 1_000_000_000 || nanos <= -1_000_000_000 {
-		seconds += int64(nanos / 1_000_000_000)
-		nanos %= 1_000_000_000
-	}
-	if seconds > 0 && nanos < 0 {
-		seconds--
-		nanos += 1_000_000_000
-	} else if seconds < 0 && nanos > 0 {
-		seconds++
-		nanos -= 1_000_000_000
-	}
+	seconds, nanos = NormalizeDuration(seconds, nanos)
 	return &DurationExpr{
 		Token:   Token{Kind: TokenDuration, Raw: formatCanonicalDuration(seconds, nanos)},
 		Seconds: seconds,
 		Nanos:   nanos,
 	}
+}
+
+// NewByteSizeCanonical constructs a zero-span *ByteSizeExpr using the largest
+// exact binary unit (GiB, MiB, KiB) when bytes is a positive multiple of 1024,
+// or returns nil otherwise (signaling callers to emit a plain integer).
+func NewByteSizeCanonical(bytes uint64) *ByteSizeExpr {
+	if bytes == 0 || bytes%1024 != 0 {
+		return nil
+	}
+	for _, unit := range []ByteUnit{UnitGiB, UnitMiB, UnitKiB} {
+		if mult, ok := byteUnitMultiplier(unit); ok && bytes%mult == 0 {
+			return NewByteSize(bytes, unit)
+		}
+	}
+	return nil
 }
 
 // NewByteSize constructs a zero-span *ByteSizeExpr. If unit is invalid or does
@@ -509,77 +514,72 @@ func appendInlineCommentToToken(tok *Token, comment string) {
 	if !strings.HasPrefix(comment, "#") {
 		comment = "# " + comment
 	}
-	// If the token already has an inline comment, avoid clobbering it.
-	for _, tr := range tok.Trailing {
-		if tr.Kind == TriviaComment {
+	tok.Trailing = appendInlineComment(tok.Trailing, comment)
+}
+
+// AttachLeadingComments attaches preceding '#' comment lines onto any
+// synthesized CST Node (*Attribute, *LetDecl, *Block, *BadItem, Expr, or *ObjectEntry).
+func AttachLeadingComments(node Node, lines []string) {
+	if node == nil || len(lines) == 0 {
+		return
+	}
+	switch n := node.(type) {
+	case *ObjectEntry:
+		appendLeadingCommentsToToken(&n.Key, lines)
+	case Item:
+		appendLeadingCommentsToToken(firstTokenPtrOfItem(n), lines)
+	case Expr:
+		appendLeadingCommentsToToken(firstTokenPtrOfExpr(n), lines)
+	}
+}
+
+// AttachInlineComment attaches a trailing same-line '#' comment onto any
+// synthesized CST Node (*Attribute, *LetDecl, *Block, Expr, or *ObjectEntry).
+func AttachInlineComment(node Node, comment string) {
+	if node == nil || comment == "" {
+		return
+	}
+	switch n := node.(type) {
+	case *Attribute:
+		appendInlineCommentToToken(lastTokenPtrOfExpr(n.Value), comment)
+	case *LetDecl:
+		appendInlineCommentToToken(lastTokenPtrOfExpr(n.Value), comment)
+	case *Block:
+		if !n.BodyRef.IsZero() {
+			appendInlineCommentToToken(&n.BodyRef, comment)
+		} else {
+			appendInlineCommentToToken(&n.LBrace, comment)
+		}
+	case *ObjectEntry:
+		if !n.Comma.IsZero() {
+			appendInlineCommentToToken(&n.Comma, comment)
 			return
 		}
-	}
-	tok.Trailing = append(tok.Trailing,
-		Trivia{Kind: TriviaWhitespace, Text: " "},
-		Trivia{Kind: TriviaComment, Text: comment},
-	)
-}
-
-// AttachLeadingComments attaches preceding '#' comment lines onto a synthesized
-// *Attribute or *Block item.
-func AttachLeadingComments(item Item, lines []string) {
-	appendLeadingCommentsToToken(firstTokenPtrOfItem(item), lines)
-}
-
-// AttachInlineComment attaches a trailing same-line '#' comment onto a
-// synthesized *Attribute (after its value), *LetDecl (after its value), or
-// *Block (after its BodyRef or '{').
-func AttachInlineComment(item Item, comment string) {
-	if item == nil || comment == "" {
-		return
-	}
-	switch it := item.(type) {
-	case *Attribute:
-		appendInlineCommentToToken(lastTokenPtrOfExpr(it.Value), comment)
-	case *LetDecl:
-		appendInlineCommentToToken(lastTokenPtrOfExpr(it.Value), comment)
-	case *Block:
-		if !it.BodyRef.IsZero() {
-			appendInlineCommentToToken(&it.BodyRef, comment)
-		} else {
-			appendInlineCommentToToken(&it.LBrace, comment)
-		}
+		appendInlineCommentToToken(lastTokenPtrOfExpr(n.Value), comment)
+	case Expr:
+		appendInlineCommentToToken(lastTokenPtrOfExpr(n), comment)
 	}
 }
 
-// AttachExprLeadingComments attaches preceding '#' comment lines onto a
-// synthesized Expr (such as a list element).
-func AttachExprLeadingComments(expr Expr, lines []string) {
-	appendLeadingCommentsToToken(firstTokenPtrOfExpr(expr), lines)
+// FirstToken returns a pointer to the first token of expr, or nil.
+func FirstToken(expr Expr) *Token { return firstTokenPtrOfExpr(expr) }
+
+// LastToken returns a pointer to the last token of expr, or nil.
+func LastToken(expr Expr) *Token { return lastTokenPtrOfExpr(expr) }
+
+// CloneTrivia returns a shallow copy of trivia (nil if empty).
+func CloneTrivia(in []Trivia) []Trivia {
+	if len(in) == 0 {
+		return nil
+	}
+	return slices.Clone(in)
 }
 
-// AttachExprInlineComment attaches a trailing same-line '#' comment onto a
-// synthesized Expr (such as a list element).
-func AttachExprInlineComment(expr Expr, comment string) {
-	appendInlineCommentToToken(lastTokenPtrOfExpr(expr), comment)
-}
-
-// AttachObjectEntryLeadingComments attaches preceding '#' comment lines onto a
-// synthesized ObjectEntry.
-func AttachObjectEntryLeadingComments(ent *ObjectEntry, lines []string) {
-	if ent == nil {
-		return
-	}
-	appendLeadingCommentsToToken(&ent.Key, lines)
-}
-
-// AttachObjectEntryInlineComment attaches a trailing same-line '#' comment onto
-// a synthesized ObjectEntry (after its comma, or value if comma is zero).
-func AttachObjectEntryInlineComment(ent *ObjectEntry, comment string) {
-	if ent == nil || comment == "" {
-		return
-	}
-	if !ent.Comma.IsZero() {
-		appendInlineCommentToToken(&ent.Comma, comment)
-		return
-	}
-	appendInlineCommentToToken(lastTokenPtrOfExpr(ent.Value), comment)
+// CloneToken returns a copy of tok with cloned Leading and Trailing trivia slices.
+func CloneToken(tok Token) Token {
+	tok.Leading = CloneTrivia(tok.Leading)
+	tok.Trailing = CloneTrivia(tok.Trailing)
+	return tok
 }
 
 // AttachFileHeaderComments prepends top-of-file header comments separated by a

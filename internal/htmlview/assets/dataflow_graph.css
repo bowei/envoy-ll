@@ -11,9 +11,9 @@
 .df-btn-badge {
   margin-left: 3px; padding: 0 5px; border-radius: 9px;
   font-family: var(--font-mono); font-size: 10px; font-weight: 700;
-  background: var(--diff-mod-bg, var(--flash));
-  color: var(--diff-mod-fg, var(--accent));
-  border: 1px solid var(--diff-mod-border, var(--accent));
+  background: var(--diff-mod-bg);
+  color: var(--diff-mod-fg);
+  border: 1px solid var(--diff-mod-border);
 }
 
 .df-panel {
@@ -92,11 +92,11 @@
   display: inline-flex; align-items: center; gap: 8px; margin-right: 6px;
   font-family: var(--font-mono); font-size: 11px; color: var(--fg-muted);
 }
-.df-leg-del { color: var(--diff-del-fg, #ff7b72); }
-.df-leg-add { color: var(--diff-add-fg, #3fb950); }
-.df-leg-mod { color: var(--diff-mod-fg, #d2a8ff); }
+.df-leg-del { color: var(--diff-del-fg); }
+.df-leg-add { color: var(--diff-add-fg); }
+.df-leg-mod { color: var(--diff-mod-fg); }
 .df-leg-int { color: var(--accent); }
-.df-leg-call { color: var(--tok-unit, #ffb86c); }
+.df-leg-call { color: var(--tok-unit); }
 
 .df-icon-btn {
   background: var(--bg-panel); color: var(--fg); border: 1px solid var(--border);
@@ -176,21 +176,21 @@
   stroke-dasharray: 5 3; fill: var(--bg);
 }
 .df-node.df-drop > .df-card-bg {
-  stroke-dasharray: 4 3; stroke: var(--diff-del-border, var(--tok-bool));
+  stroke-dasharray: 4 3; stroke: var(--diff-del-border);
 }
 
 /* Diff coloring on nodes: Red (removed), Green (added), Purple (modified) */
 .df-node.df-diff-removed > .df-card-bg {
-  fill: color-mix(in srgb, var(--diff-del-border, #f85149) 14%, var(--bg-panel));
-  stroke: var(--diff-del-border, #f85149); stroke-width: 1.7;
+  fill: color-mix(in srgb, var(--diff-del-border) 14%, var(--bg-panel));
+  stroke: var(--diff-del-border); stroke-width: 1.7;
 }
 .df-node.df-diff-added > .df-card-bg {
-  fill: color-mix(in srgb, var(--diff-add-border, #3fb950) 14%, var(--bg-panel));
-  stroke: var(--diff-add-border, #3fb950); stroke-width: 1.7;
+  fill: color-mix(in srgb, var(--diff-add-border) 14%, var(--bg-panel));
+  stroke: var(--diff-add-border); stroke-width: 1.7;
 }
 .df-node.df-diff-modified > .df-card-bg {
-  fill: color-mix(in srgb, var(--diff-mod-border, #a371f7) 14%, var(--bg-panel));
-  stroke: var(--diff-mod-border, #a371f7); stroke-width: 1.7;
+  fill: color-mix(in srgb, var(--diff-mod-border) 14%, var(--bg-panel));
+  stroke: var(--diff-mod-border); stroke-width: 1.7;
 }
 .df-node.df-selected > .df-card-bg {
   stroke: var(--accent); stroke-width: 2.5;
@@ -207,16 +207,16 @@
   stroke: var(--accent); fill: var(--flash);
 }
 .df-sub.df-diff-removed > .df-sub-bg {
-  fill: color-mix(in srgb, var(--diff-del-border, #f85149) 18%, var(--bg-elev));
-  stroke: var(--diff-del-border, #f85149);
+  fill: color-mix(in srgb, var(--diff-del-border) 18%, var(--bg-elev));
+  stroke: var(--diff-del-border);
 }
 .df-sub.df-diff-added > .df-sub-bg {
-  fill: color-mix(in srgb, var(--diff-add-border, #3fb950) 18%, var(--bg-elev));
-  stroke: var(--diff-add-border, #3fb950);
+  fill: color-mix(in srgb, var(--diff-add-border) 18%, var(--bg-elev));
+  stroke: var(--diff-add-border);
 }
 .df-sub.df-diff-modified > .df-sub-bg {
-  fill: color-mix(in srgb, var(--diff-mod-border, #a371f7) 18%, var(--bg-elev));
-  stroke: var(--diff-mod-border, #a371f7);
+  fill: color-mix(in srgb, var(--diff-mod-border) 18%, var(--bg-elev));
+  stroke: var(--diff-mod-border);
 }
 .df-sub.df-selected > .df-sub-bg {
   stroke: var(--accent); stroke-width: 2;
@@ -249,7 +249,7 @@
   stroke-width: 2.7; opacity: 1;
 }
 .df-edge.df-kind-callout .df-edge-path {
-  stroke-dasharray: 5 4; stroke: var(--tok-unit, #ffb86c); opacity: 0.85;
+  stroke-dasharray: 5 4; stroke: var(--tok-unit); opacity: 0.85;
 }
 .df-edge.df-kind-internal_hop .df-edge-path {
   stroke: var(--accent); stroke-width: 2.2; opacity: 0.92;
@@ -261,16 +261,16 @@
   stroke-dasharray: 3 3; opacity: 0.7;
 }
 .df-edge.df-kind-drop .df-edge-path {
-  stroke-dasharray: 4 3; stroke: var(--diff-del-border, var(--tok-bool));
+  stroke-dasharray: 4 3; stroke: var(--diff-del-border);
 }
 .df-edge.df-diff-removed .df-edge-path {
-  stroke: var(--diff-del-border, #f85149); stroke-dasharray: 5 3; opacity: 0.95;
+  stroke: var(--diff-del-border); stroke-dasharray: 5 3; opacity: 0.95;
 }
 .df-edge.df-diff-added .df-edge-path {
-  stroke: var(--diff-add-border, #3fb950); stroke-width: 2.2; opacity: 0.95;
+  stroke: var(--diff-add-border); stroke-width: 2.2; opacity: 0.95;
 }
 .df-edge.df-diff-modified .df-edge-path {
-  stroke: var(--diff-mod-border, #a371f7); stroke-width: 2.2; opacity: 0.95;
+  stroke: var(--diff-mod-border); stroke-width: 2.2; opacity: 0.95;
 }
 
 .df-edge-lbl-bg {

@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -28,20 +27,9 @@ func runVersion(_ context.Context, args []string, ioCfg IO, gopts globalOpts) in
 	fs := flag.NewFlagSet("version", flag.ContinueOnError)
 	var jsonOut bool
 	fs.BoolVar(&jsonOut, "json", false, "emit JSON output")
-	diagFmtStr, colorStr := registerCommonDiagFlags(fs, gopts)
-
-	positionals, help, err := parseFlagsInterspersed(fs, args)
-	if help {
-		printVersionUsage(ioCfg.Stdout)
-		return ExitOK
-	}
-	if err != nil {
-		return finishOutcome(usageErrorOutcome(err.Error(), "run 'ell version --help' for usage"), ioCfg, gopts)
-	}
-
-	gopts, diagErr := resolveCommonDiagFlags(*diagFmtStr, *colorStr, gopts)
-	if diagErr != nil {
-		return finishOutcome(runOutcome{diags: []diag.Diagnostic{*diagErr}, usageErr: true}, ioCfg, gopts)
+	positionals, gopts, exitCode, done := parseSubcommand(fs, args, printVersionUsage, ioCfg, gopts)
+	if done {
+		return exitCode
 	}
 
 	if len(positionals) > 0 {
@@ -53,16 +41,12 @@ func runVersion(_ context.Context, args []string, ioCfg IO, gopts globalOpts) in
 
 	info := ioCfg.Build
 	if jsonOut {
-		data, mErr := json.MarshalIndent(info, "", "  ")
-		if mErr != nil {
-			return finishOutcome(runOutcome{
-				diags:    []diag.Diagnostic{{Code: CodeLocalIO, Severity: diag.SeverityError, Message: mErr.Error()}},
-				usageErr: true,
-			}, ioCfg, gopts)
+		data, jDiag := marshalIndentedJSON(info, "version")
+		if jDiag != nil {
+			return finishOutcome(runOutcome{diags: []diag.Diagnostic{*jDiag}, usageErr: true}, ioCfg, gopts)
 		}
-		data = append(data, '\n')
 		_, _ = ioCfg.Stdout.Write(data)
-		return ExitOK
+		return exitOK
 	}
 
 	fmt.Fprintf(ioCfg.Stdout, "ell %s\ncommit:    %s\nbuilt:     %s\ngo:        %s\nenvoy-api: %s\n",
@@ -75,5 +59,5 @@ func runVersion(_ context.Context, args []string, ioCfg IO, gopts globalOpts) in
 	if info.EnvoyProtoCommit != "" {
 		fmt.Fprintf(ioCfg.Stdout, "envoy-sha: %s\n", info.EnvoyProtoCommit)
 	}
-	return ExitOK
+	return exitOK
 }

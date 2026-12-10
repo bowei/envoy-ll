@@ -188,56 +188,17 @@ func (e *emitter) applyRawMapField(msg protoreflect.Message, fd protoreflect.Fie
 		return
 	}
 	e.curProv.Record(fieldPath, entry.Span)
-	m := msg.Mutable(fd).Map()
-	keyDesc := fd.MapKey()
-	valDesc := fd.MapValue()
-
-	// Sort entries deterministically by key name.
-	entries := make([]ir.FieldEntry, len(ov.Entries))
-	copy(entries, ov.Entries)
-	sort.SliceStable(entries, func(i, j int) bool {
-		return entries[i].Name < entries[j].Name
-	})
-
-	for _, kv := range entries {
-		elemPath := joinProtoMapKey(fieldPath, keyDesc.Kind(), kv.Name)
-		if pop.mapKeys != nil && pop.mapKeys[fd.Number()] != nil {
-			if prevSpan, exists := pop.mapKeys[fd.Number()][kv.Name]; exists {
-				e.dc.errf(
-					CodeRawCollision,
-					kv.Span,
-					elemPath,
-					"remove conflicting map key or the entry at "+formatSpanLocation(prevSpan),
-					"raw map key %q on field %q collides with key already set at %s",
-					kv.Name, entry.Name, formatSpanLocation(prevSpan),
-				)
-				continue
-			}
-		}
-		mk, ok := e.parseMapKey(keyDesc.Kind(), kv.Name, kv.Span, elemPath)
-		if !ok {
-			continue
-		}
-		e.curProv.Record(elemPath, kv.Span)
-		mv, ok := e.buildMapValue(m, valDesc, kv.Value, elemPath, kv.Span)
-		if !ok {
-			continue
-		}
-		m.Set(mk, mv)
-		pop.markMapKey(fd.Number(), kv.Name, kv.Span)
-	}
+	e.assignMapEntries(msg, fd, ov, fieldPath, pop, entry.Name)
 }
 
 func (e *emitter) applyUnknownFields(msg protoreflect.Message, ufs []ir.UnknownField, protoPath string, ownerSpan diag.Span) {
 	var buf []byte
 	for _, uf := range ufs {
-		if uf.Number < 1 || int64(uf.Number) > maxProtoFieldNum || (uf.Number >= 19000 && uf.Number <= 19999) {
+		if ir.ValidateFieldNumber(uf.Number) != nil {
 			e.dc.errf(CodeInvalidWirePayload, ownerSpan, protoPath, "", "invalid unknown_fields field number %d", uf.Number)
 			continue
 		}
-		switch uf.WireType {
-		case 0, 1, 2, 3, 5:
-		default:
+		if ir.ValidateWireType(uf.WireType) != nil {
 			e.dc.errf(CodeInvalidWirePayload, ownerSpan, protoPath, "", "invalid unknown_fields wire_type %d", uf.WireType)
 			continue
 		}
@@ -346,6 +307,14 @@ func (e *emitter) emitRawAny(ext *ir.RawExtension, protoPath string) *anypb.Any 
 // into canonical sorted JSON object bytes preserving exact int64/uint64 lexical
 // precision (never converting through float64) and excluding "@type".
 func encodeFieldEntriesCanonicalJSON(entries []ir.FieldEntry) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := writeCanonicalJSONObject(&buf, "", entries); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func writeCanonicalJSONObject(buf *bytes.Buffer, typeURL string, entries []ir.FieldEntry) error {
 	sorted := make([]ir.FieldEntry, 0, len(entries))
 	for _, fe := range entries {
 		if fe.Name == "@type" {
@@ -357,24 +326,34 @@ func encodeFieldEntriesCanonicalJSON(entries []ir.FieldEntry) ([]byte, error) {
 		return sorted[i].Name < sorted[j].Name
 	})
 
-	var buf bytes.Buffer
 	buf.WriteByte('{')
-	for i, fe := range sorted {
-		if i > 0 {
+	wroteAny := false
+	if typeURL != "" {
+		buf.WriteString(`"@type":`)
+		tb, err := json.Marshal(typeURL)
+		if err != nil {
+			return err
+		}
+		buf.Write(tb)
+		wroteAny = true
+	}
+	for _, fe := range sorted {
+		if wroteAny {
 			buf.WriteByte(',')
 		}
+		wroteAny = true
 		kb, err := json.Marshal(fe.Name)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		buf.Write(kb)
 		buf.WriteByte(':')
-		if err := writeIRValueJSON(&buf, fe.Value); err != nil {
-			return nil, err
+		if err := writeIRValueJSON(buf, fe.Value); err != nil {
+			return err
 		}
 	}
 	buf.WriteByte('}')
-	return buf.Bytes(), nil
+	return nil
 }
 
 func writeIRValueJSON(buf *bytes.Buffer, v ir.Value) error {
@@ -414,7 +393,7 @@ func writeIRValueJSON(buf *bytes.Buffer, v ir.Value) error {
 			buf.Write(b)
 		}
 	case *ir.DurationValue:
-		b, err := json.Marshal(formatProtoJSONDuration(x.Seconds, x.Nanos))
+		b, err := json.Marshal(x.FormatProtoJSON())
 		if err != nil {
 			return err
 		}
@@ -465,78 +444,15 @@ func writeIRValueJSON(buf *bytes.Buffer, v ir.Value) error {
 			buf.WriteString("null")
 			return nil
 		}
-		return writeTypedOrRawAnyJSON(buf, normalizeTypeURLPreservingDomain(x.Message.TypeURL), x.Message.Fields)
+		return writeCanonicalJSONObject(buf, normalizeTypeURLPreservingDomain(x.Message.TypeURL), x.Message.Fields)
 	case *ir.RawExtensionValue:
 		if x.Extension == nil {
 			buf.WriteString("null")
 			return nil
 		}
-		return writeTypedOrRawAnyJSON(buf, normalizeTypeURLPreservingDomain(x.Extension.TypeURL), x.Extension.JSONFields)
+		return writeCanonicalJSONObject(buf, normalizeTypeURLPreservingDomain(x.Extension.TypeURL), x.Extension.JSONFields)
 	default:
 		return fmt.Errorf("unsupported IR value %T in JSON payload", v)
 	}
 	return nil
-}
-
-func writeTypedOrRawAnyJSON(buf *bytes.Buffer, typeURL string, fields []ir.FieldEntry) error {
-	sorted := make([]ir.FieldEntry, 0, len(fields))
-	for _, fe := range fields {
-		if fe.Name == "@type" {
-			continue
-		}
-		sorted = append(sorted, fe)
-	}
-	sort.SliceStable(sorted, func(i, j int) bool {
-		return sorted[i].Name < sorted[j].Name
-	})
-	buf.WriteString(`{"@type":`)
-	tb, err := json.Marshal(typeURL)
-	if err != nil {
-		return err
-	}
-	buf.Write(tb)
-	for _, fe := range sorted {
-		buf.WriteByte(',')
-		kb, err := json.Marshal(fe.Name)
-		if err != nil {
-			return err
-		}
-		buf.Write(kb)
-		buf.WriteByte(':')
-		if err := writeIRValueJSON(buf, fe.Value); err != nil {
-			return err
-		}
-	}
-	buf.WriteByte('}')
-	return nil
-}
-
-func formatProtoJSONDuration(sec int64, nanos int32) string {
-	if sec == 0 && nanos == 0 {
-		return "0s"
-	}
-	neg := sec < 0 || nanos < 0
-	var absSec uint64
-	if sec < 0 {
-		absSec = uint64(-(sec + 1)) + 1
-	} else {
-		absSec = uint64(sec)
-	}
-	var absNanos uint32
-	if nanos < 0 {
-		absNanos = uint32(-int64(nanos))
-	} else {
-		absNanos = uint32(nanos)
-	}
-	var out string
-	if absNanos == 0 {
-		out = fmt.Sprintf("%ds", absSec)
-	} else {
-		frac := strings.TrimRight(fmt.Sprintf("%09d", absNanos), "0")
-		out = fmt.Sprintf("%d.%ss", absSec, frac)
-	}
-	if neg {
-		return "-" + out
-	}
-	return out
 }

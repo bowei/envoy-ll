@@ -150,6 +150,17 @@ if [[ "${NO_FETCH}" -eq 0 ]]; then
   fetch_sparse_git "xds" "https://github.com/cncf/xds.git" "${CNCF_XDS_COMMIT}" "xds" "udpa"
   fetch_sparse_git "googleapis" "https://github.com/googleapis/googleapis.git" "${GOOGLEAPIS_PROTO_COMMIT}" "google/api" "google/rpc"
   fetch_sparse_git "grpc-proto" "https://github.com/grpc/grpc-proto.git" "${GRPC_PROTO_COMMIT}" "grpc/binlog"
+else
+  for cached_repo in \
+    "${CACHE_DIR}/envoy-${ENVOY_PROTO_COMMIT}" \
+    "${CACHE_DIR}/xds-${CNCF_XDS_COMMIT}" \
+    "${CACHE_DIR}/googleapis-${GOOGLEAPIS_PROTO_COMMIT}" \
+    "${CACHE_DIR}/grpc-proto-${GRPC_PROTO_COMMIT}"; do
+    if [[ ! -f "${cached_repo}/.ready" ]]; then
+      echo "error: --no-fetch set but cached proto repo ${cached_repo} is missing (run without --no-fetch first)" >&2
+      exit 1
+    fi
+  done
 fi
 
 if [[ "${FETCH_ONLY}" -eq 1 ]]; then
@@ -166,9 +177,12 @@ XDS_DIR="${CACHE_DIR}/xds-${CNCF_XDS_COMMIT}"
 GOOGLEAPIS_DIR="${CACHE_DIR}/googleapis-${GOOGLEAPIS_PROTO_COMMIT}"
 GRPC_DIR="${CACHE_DIR}/grpc-proto-${GRPC_PROTO_COMMIT}"
 
-# 4. Get the exact list of .proto files registered in ELL's SchemaRegistry.
+# 4. Build gen-protodocs once and query the exact list of .proto files in ELL's SchemaRegistry.
+GEN_PROTODOCS_BIN="${WORK_DIR}/gen-protodocs"
+(cd "${REPO_ROOT}" && go build -o "${GEN_PROTODOCS_BIN}" ./cmd/gen-protodocs)
+
 FILE_LIST="${WORK_DIR}/proto_files.txt"
-(cd "${REPO_ROOT}" && go run ./cmd/gen-protodocs --list-registry-files) > "${FILE_LIST}"
+"${GEN_PROTODOCS_BIN}" --list-registry-files > "${FILE_LIST}"
 
 # Filter to files that exist in our pinned include roots (e.g., skip go_features.proto if absent).
 COMPILE_LIST="${WORK_DIR}/compile_files.txt"
@@ -217,7 +231,10 @@ for d in "${INC_DIRS[@]}"; do
   PROTOC_ARGS+=(-I "${d}")
 done
 
-mapfile -t PROTO_FILES < "${COMPILE_LIST}"
+PROTO_FILES=()
+while IFS= read -r rel; do
+  [[ -n "${rel}" ]] && PROTO_FILES+=("${rel}")
+done < "${COMPILE_LIST}"
 echo "Compiling ${#PROTO_FILES[@]} proto files with ${PROTOC_BIN} ($("${PROTOC_BIN}" --version))..." >&2
 "${PROTOC_BIN}" "${PROTOC_ARGS[@]}" "${PROTO_FILES[@]}"
 
@@ -228,19 +245,10 @@ if [[ -n "${OUT_JSON:-}" ]]; then
   EXTRA_ARGS+=(--out-json "${OUT_JSON}")
 fi
 
-(cd "${REPO_ROOT}" && go run ./cmd/gen-protodocs \
+"${GEN_PROTODOCS_BIN}" \
   --descriptor-set "${DESCRIPTOR_SET}" \
-  --envoy-version "${GO_CONTROL_PLANE_ENVOY_VERSION}" \
-  --envoy-release-version "${ENVOY_RELEASE_VERSION}" \
-  --envoy-docs-version "${ENVOY_DOCS_VERSION}" \
-  --source "envoy=${ENVOY_PROTO_COMMIT}" \
-  --source "xds=${CNCF_XDS_COMMIT}" \
-  --source "googleapis=${GOOGLEAPIS_PROTO_COMMIT}" \
-  --source "grpc=${GRPC_PROTO_COMMIT}" \
-  --source "pgv=${PGV_VERSION}" \
-  --source "cel=${CEL_EXPR_VERSION}" \
-  --source "protoc=${PROTOC_VERSION}" \
+  --manifest "${REPO_ROOT}/build/envoy-version.env" \
   --match-registry \
   --verify-registry-match \
   --out-gzip "${OUT_GZ}" \
-  "${EXTRA_ARGS[@]}")
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

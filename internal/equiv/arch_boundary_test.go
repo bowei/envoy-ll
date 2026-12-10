@@ -21,6 +21,7 @@ func TestEquivNoTranslatorImports(t *testing.T) {
 		"github.com/envoy-little-lang/ell/internal/compiler",
 		"github.com/envoy-little-lang/ell/internal/decompiler",
 		"github.com/envoy-little-lang/ell/internal/cli",
+		"github.com/envoy-little-lang/ell/internal/htmlview",
 		"github.com/envoy-little-lang/ell/internal/envoyio",
 	}
 

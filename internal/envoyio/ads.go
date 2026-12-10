@@ -1,21 +1,21 @@
 package envoyio
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
-	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
-	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
@@ -27,17 +27,16 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // Canonical Envoy xDS v3 type URLs used by the SotW ADS client.
 const (
-	TypeURLListener = "type.googleapis.com/envoy.config.listener.v3.Listener"
-	TypeURLRoute    = "type.googleapis.com/envoy.config.route.v3.RouteConfiguration"
-	TypeURLCluster  = "type.googleapis.com/envoy.config.cluster.v3.Cluster"
-	TypeURLEndpoint = "type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment"
-	TypeURLSecret   = "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret"
+	typeURLListener = "type.googleapis.com/" + schema.ListenerFullName
+	typeURLRoute    = "type.googleapis.com/" + schema.RouteConfigFullName
+	typeURLCluster  = "type.googleapis.com/" + schema.ClusterFullName
+	typeURLEndpoint = "type.googleapis.com/" + schema.EndpointsFullName
+	typeURLSecret   = "type.googleapis.com/" + schema.SecretFullName
 
 	typeURLHCM                  = "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager"
 	typeURLDownstreamTLSContext = "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext"
@@ -45,10 +44,8 @@ const (
 )
 
 const (
-	// DefaultADSTimeout is the default overall collection deadline for ADS snapshots.
-	DefaultADSTimeout = 10 * time.Second
-	// DefaultADSQuiescenceTimeout is the default Wave-2 idle cutoff after the last received response.
-	DefaultADSQuiescenceTimeout = 500 * time.Millisecond
+	defaultADSTimeout           = 10 * time.Second
+	defaultADSQuiescenceTimeout = 500 * time.Millisecond
 )
 
 // ADSOptions configures the Envoy xDS v3 SotW ADS gRPC snapshot client.
@@ -63,8 +60,8 @@ type ADSOptions struct {
 	CACertPath        string                 // Optional PEM CA bundle path
 	Registry          *schema.SchemaRegistry // Required for unpacking resources & extracting refs
 
-	// DialContext optionally overrides the network dialer (for in-process bufconn tests).
-	DialContext func(ctx context.Context, addr string) (net.Conn, error)
+	// dialContext optionally overrides the network dialer (for in-process bufconn tests).
+	dialContext func(ctx context.Context, addr string) (net.Conn, error)
 }
 
 // DefaultADSOptions returns ADSOptions initialized with Proposal 05 defaults
@@ -72,8 +69,8 @@ type ADSOptions struct {
 func DefaultADSOptions() ADSOptions {
 	return ADSOptions{
 		IncludeEDS:        true,
-		Timeout:           DefaultADSTimeout,
-		QuiescenceTimeout: DefaultADSQuiescenceTimeout,
+		Timeout:           defaultADSTimeout,
+		QuiescenceTimeout: defaultADSQuiescenceTimeout,
 	}
 }
 
@@ -85,59 +82,40 @@ type ADSSnapshot struct {
 	SecretNames []string             // Sorted SDS secret names collected (never includes secret payloads)
 }
 
-// ADSFetcher collects a snapshot of xDS v3 resources from a SotW ADS server.
-type ADSFetcher interface {
-	FetchSnapshot(ctx context.Context) (*ADSSnapshot, []diag.Diagnostic)
-}
-
 // ADSClient implements Envoy xDS v3 State-of-the-World (SotW) ADS snapshot
 // collection over AggregatedDiscoveryService/StreamAggregatedResources.
 type ADSClient struct {
-	opts       ADSOptions
-	reg        *schema.SchemaRegistry
-	tlsConfig  *tls.Config
-	timeout    time.Duration
-	quiescence time.Duration
+	opts      ADSOptions
+	tlsConfig *tls.Config
 }
-
-var _ ADSFetcher = (*ADSClient)(nil)
 
 // NewADSClient validates opts and constructs an ADSClient.
 func NewADSClient(opts ADSOptions) (*ADSClient, error) {
 	addr := strings.TrimSpace(opts.ServerAddr)
 	if addr == "" {
-		return nil, &IOError{
-			Diagnostic: diag.Diagnostic{
-				Code:     CodeInvalidAdminURL,
-				Severity: diag.SeverityError,
-				Message:  "xDS server address is empty",
-				Hint:     "provide a host:port target via --xds-server",
-			},
-			Category: CategoryUsage,
-		}
+		return nil, newIOError(
+			CodeInvalidAdminURL,
+			"xDS server address is empty",
+			"provide a host:port target via --xds-server",
+			nil,
+		)
 	}
 	nodeID := strings.TrimSpace(opts.NodeID)
 	if nodeID == "" {
-		return nil, &IOError{
-			Diagnostic: diag.Diagnostic{
-				Code:     CodeMissingNodeID,
-				Severity: diag.SeverityError,
-				Message:  "--node-id is required when connecting to an xDS ADS server",
-				Hint:     "specify a node identifier via --node-id <id>",
-			},
-			Category: CategoryUsage,
-		}
+		return nil, newIOError(
+			CodeMissingNodeID,
+			"--node-id is required when connecting to an xDS ADS server",
+			"specify a node identifier via --node-id <id>",
+			nil,
+		)
 	}
 	if opts.CACertPath != "" && !opts.TLS {
-		return nil, &IOError{
-			Diagnostic: diag.Diagnostic{
-				Code:     CodeInvalidTLSConfig,
-				Severity: diag.SeverityError,
-				Message:  "--ca-cert requires --tls when connecting to --xds-server",
-				Hint:     "pass --tls alongside --ca-cert",
-			},
-			Category: CategoryUsage,
-		}
+		return nil, newIOError(
+			CodeInvalidTLSConfig,
+			"--ca-cert requires --tls when connecting to --xds-server",
+			"pass --tls alongside --ca-cert",
+			nil,
+		)
 	}
 
 	var tlsCfg *tls.Config
@@ -152,27 +130,24 @@ func NewADSClient(opts ADSOptions) (*ADSClient, error) {
 	reg := opts.Registry
 	if reg == nil {
 		var err error
-		reg, err = schema.NewRegistry(schema.RegistryOptions{})
+		reg, err = schema.DefaultRegistry()
 		if err != nil {
-			return nil, &IOError{
-				Diagnostic: diag.Diagnostic{
-					Code:     CodeADSStreamError,
-					Severity: diag.SeverityError,
-					Message:  fmt.Sprintf("failed to initialize default SchemaRegistry: %v", err),
-				},
-				Category: CategoryEnvoyFailure,
-				Cause:    err,
-			}
+			return nil, newIOError(
+				CodeADSStreamError,
+				fmt.Sprintf("failed to initialize default SchemaRegistry: %v", err),
+				"",
+				err,
+			)
 		}
 	}
 
 	timeout := opts.Timeout
 	if timeout <= 0 {
-		timeout = DefaultADSTimeout
+		timeout = defaultADSTimeout
 	}
 	quiescence := opts.QuiescenceTimeout
 	if quiescence <= 0 {
-		quiescence = DefaultADSQuiescenceTimeout
+		quiescence = defaultADSQuiescenceTimeout
 	}
 	if quiescence > timeout {
 		quiescence = timeout
@@ -181,14 +156,202 @@ func NewADSClient(opts ADSOptions) (*ADSClient, error) {
 	opts.ServerAddr = addr
 	opts.NodeID = nodeID
 	opts.Registry = reg
+	opts.Timeout = timeout
+	opts.QuiescenceTimeout = quiescence
 
 	return &ADSClient{
-		opts:       opts,
-		reg:        reg,
-		tlsConfig:  tlsCfg,
-		timeout:    timeout,
-		quiescence: quiescence,
+		opts:      opts,
+		tlsConfig: tlsCfg,
 	}, nil
+}
+
+type adsRecvResult struct {
+	resp *discoveryv3.DiscoveryResponse
+	err  error
+}
+
+type adsSession struct {
+	client          *ADSClient
+	ctx             context.Context
+	cancel          context.CancelFunc
+	stream          discoveryv3.AggregatedDiscoveryService_StreamAggregatedResourcesClient
+	node            *corev3.Node
+	recvCh          chan adsRecvResult
+	requestedNames  map[string][]string
+	receivedTypes   map[string]bool
+	versions        map[string]string
+	resourcesByType map[string][]*schema.XDSMessage
+	diags           []diag.Diagnostic
+	anyReceived     bool
+	wave2Started    bool
+	partial         bool
+	quiesceTimer    *time.Timer
+	quiesceCh       <-chan time.Time
+}
+
+func (s *adsSession) startReceiver() {
+	go func() {
+		defer close(s.recvCh)
+		for {
+			resp, rerr := s.stream.Recv()
+			select {
+			case s.recvCh <- adsRecvResult{resp: resp, err: rerr}:
+			case <-s.ctx.Done():
+				return
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+}
+
+func (s *adsSession) abort() {
+	_ = s.stream.CloseSend()
+	s.cancel()
+	for range s.recvCh {
+	}
+}
+
+// closeGraceful flushes CloseSend() (ensuring the final ACK reaches the server
+// before teardown) and waits briefly for the server to close its half before
+// cancelling the stream context.
+func (s *adsSession) closeGraceful() {
+	_ = s.stream.CloseSend()
+	grace := time.NewTimer(100 * time.Millisecond)
+	defer grace.Stop()
+drain:
+	for {
+		select {
+		case _, ok := <-s.recvCh:
+			if !ok {
+				break drain
+			}
+		case <-grace.C:
+			break drain
+		}
+	}
+	s.cancel()
+	for range s.recvCh {
+	}
+}
+
+func (s *adsSession) sendRequest(typeURL string, names []string, version, nonce string) error {
+	return s.stream.Send(&discoveryv3.DiscoveryRequest{
+		VersionInfo:   version,
+		Node:          s.node,
+		ResourceNames: names,
+		TypeUrl:       typeURL,
+		ResponseNonce: nonce,
+	})
+}
+
+func (s *adsSession) armQuiescence() {
+	if s.quiesceTimer == nil {
+		s.quiesceTimer = time.NewTimer(s.client.opts.QuiescenceTimeout)
+	} else {
+		s.quiesceTimer.Reset(s.client.opts.QuiescenceTimeout)
+	}
+	s.quiesceCh = s.quiesceTimer.C
+}
+
+func (s *adsSession) stopQuiescence() {
+	if s.quiesceTimer != nil {
+		s.quiesceTimer.Stop()
+	}
+	s.quiesceCh = nil
+}
+
+func (s *adsSession) allPendingSatisfied() bool {
+	for typeURL := range s.requestedNames {
+		if !s.receivedTypes[typeURL] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *adsSession) startWave2() (sentAny bool, sendErr error) {
+	s.wave2Started = true
+	refs := extractADSReferences(s.resourcesByType[typeURLCluster], s.resourcesByType[typeURLListener], s.client.opts.Registry)
+
+	type wave2Sub struct {
+		typeURL string
+		names   []string
+	}
+	var subs []wave2Sub
+	if s.client.opts.IncludeEDS && len(refs.edsNames) > 0 {
+		subs = append(subs, wave2Sub{typeURL: typeURLEndpoint, names: refs.edsNames})
+	}
+	if len(refs.rdsNames) > 0 {
+		subs = append(subs, wave2Sub{typeURL: typeURLRoute, names: refs.rdsNames})
+	}
+	if len(refs.sdsNames) > 0 {
+		subs = append(subs, wave2Sub{typeURL: typeURLSecret, names: refs.sdsNames})
+	}
+
+	for _, sub := range subs {
+		s.requestedNames[sub.typeURL] = sub.names
+		if err := s.sendRequest(sub.typeURL, sub.names, "", ""); err != nil && !errors.Is(err, io.EOF) {
+			return sentAny, err
+		}
+		sentAny = true
+	}
+	return sentAny, nil
+}
+
+func (s *adsSession) handleResponse(resp *discoveryv3.DiscoveryResponse) (done bool, fatalDiag *diag.Diagnostic) {
+	s.anyReceived = true
+	rawTypeURL := resp.GetTypeUrl()
+	normTypeURL := s.client.opts.Registry.NormalizeTypeURL(rawTypeURL)
+	if normTypeURL == "" {
+		normTypeURL = rawTypeURL
+	}
+
+	// Immediate ACK carrying VersionInfo, ResponseNonce, TypeUrl, and exact requested ResourceNames.
+	ackNames := s.requestedNames[normTypeURL]
+	if err := s.sendRequest(rawTypeURL, ackNames, resp.GetVersionInfo(), resp.GetNonce()); err != nil && !errors.Is(err, io.EOF) {
+		d := classifyADSError(err, s.ctx, s.client.opts.ServerAddr, s.client.opts.Timeout, s.anyReceived)
+		return true, &d
+	}
+
+	s.versions[normTypeURL] = resp.GetVersionInfo()
+	s.receivedTypes[normTypeURL] = true
+
+	envelopes, unpackDiags, fatalErr := unpackDiscoveryResources(resp, s.client.opts.Registry)
+	s.diags = append(s.diags, unpackDiags...)
+	if fatalErr != nil {
+		d := diag.Diagnostic{
+			Code:     CodeADSStreamError,
+			Severity: diag.SeverityError,
+			Message:  fmt.Sprintf("failed to decode xDS resource in %q response from %q: %v", normTypeURL, s.client.opts.ServerAddr, fatalErr),
+		}
+		return true, &d
+	}
+	// SotW replaces the current set for this type URL.
+	s.resourcesByType[normTypeURL] = envelopes
+
+	// Transition from Wave 1 to Wave 2 once both CDS and LDS have arrived.
+	if !s.wave2Started && s.receivedTypes[typeURLCluster] && s.receivedTypes[typeURLListener] {
+		sentAny, sendErr := s.startWave2()
+		if sendErr != nil {
+			d := classifyADSError(sendErr, s.ctx, s.client.opts.ServerAddr, s.client.opts.Timeout, s.anyReceived)
+			return true, &d
+		}
+		if !sentAny {
+			return true, nil
+		}
+		s.armQuiescence()
+		return false, nil
+	}
+
+	if s.wave2Started && s.allPendingSatisfied() {
+		return true, nil
+	}
+
+	// Keep quiescence timer active after any response so partial servers never hang until --timeout.
+	s.armQuiescence()
+	return false, nil
 }
 
 // FetchSnapshot executes the deterministic two-wave SotW ADS collection
@@ -206,7 +369,7 @@ func (c *ADSClient) FetchSnapshot(ctx context.Context) (*ADSSnapshot, []diag.Dia
 		ctx = context.Background()
 	}
 
-	streamCtx, streamCancel := context.WithTimeout(ctx, c.timeout)
+	streamCtx, streamCancel := context.WithTimeout(ctx, c.opts.Timeout)
 	defer streamCancel()
 
 	conn, err := c.dial()
@@ -220,313 +383,145 @@ func (c *ADSClient) FetchSnapshot(ctx context.Context) (*ADSSnapshot, []diag.Dia
 	}
 	defer conn.Close()
 
-	adsClient := discoveryv3.NewAggregatedDiscoveryServiceClient(conn)
-	stream, err := adsClient.StreamAggregatedResources(streamCtx)
+	stream, err := discoveryv3.NewAggregatedDiscoveryServiceClient(conn).StreamAggregatedResources(streamCtx)
 	if err != nil {
-		return nil, []diag.Diagnostic{classifyADSError(err, streamCtx, c.opts.ServerAddr, c.timeout, false)}
+		return nil, []diag.Diagnostic{classifyADSError(err, streamCtx, c.opts.ServerAddr, c.opts.Timeout, false)}
 	}
 
-	node := &corev3.Node{
-		Id:            c.opts.NodeID,
-		Cluster:       c.opts.NodeCluster,
-		UserAgentName: "ell",
+	sess := &adsSession{
+		client: c,
+		ctx:    streamCtx,
+		cancel: streamCancel,
+		stream: stream,
+		node: &corev3.Node{
+			Id:            c.opts.NodeID,
+			Cluster:       c.opts.NodeCluster,
+			UserAgentName: "ell",
+		},
+		recvCh: make(chan adsRecvResult, 8),
+		requestedNames: map[string][]string{
+			typeURLCluster:  nil,
+			typeURLListener: nil,
+		},
+		receivedTypes:   make(map[string]bool, 5),
+		versions:        make(map[string]string, 5),
+		resourcesByType: make(map[string][]*schema.XDSMessage, 5),
 	}
-
-	type recvResult struct {
-		resp *discoveryv3.DiscoveryResponse
-		err  error
-	}
-	recvCh := make(chan recvResult, 8)
-	go func() {
-		defer close(recvCh)
-		for {
-			resp, rerr := stream.Recv()
-			select {
-			case recvCh <- recvResult{resp: resp, err: rerr}:
-			case <-streamCtx.Done():
-				return
-			}
-			if rerr != nil {
-				return
-			}
-		}
-	}()
-
-	abortStream := func() {
-		_ = stream.CloseSend()
-		streamCancel()
-		for range recvCh {
-		}
-	}
-
-	// closeStreamGraceful flushes CloseSend() (ensuring the final ACK reaches the
-	// server before teardown) and waits briefly for the server to close its half
-	// before cancelling the stream context.
-	closeStreamGraceful := func() {
-		_ = stream.CloseSend()
-		grace := time.NewTimer(100 * time.Millisecond)
-		defer grace.Stop()
-	drain:
-		for {
-			select {
-			case _, ok := <-recvCh:
-				if !ok {
-					break drain
-				}
-			case <-grace.C:
-				break drain
-			}
-		}
-		streamCancel()
-		for range recvCh {
-		}
-	}
-
-	// Track requested types, requested names, received flags, versions, and envelopes.
-	requestedNames := map[string][]string{
-		TypeURLCluster:  nil,
-		TypeURLListener: nil,
-	}
-	receivedTypes := make(map[string]bool, 5)
-	versions := make(map[string]string, 5)
-	resourcesByType := make(map[string][]*schema.XDSMessage, 5)
-
-	var diags []diag.Diagnostic
-	var anyResponseReceived bool
-	var wave2Started bool
-	var partial bool
-
-	sendRequest := func(typeURL string, names []string, version, nonce string) error {
-		req := &discoveryv3.DiscoveryRequest{
-			VersionInfo:   version,
-			Node:          node,
-			ResourceNames: names,
-			TypeUrl:       typeURL,
-			ResponseNonce: nonce,
-		}
-		return stream.Send(req)
-	}
+	sess.startReceiver()
+	defer sess.stopQuiescence()
 
 	// Wave 1: wildcard CDS and LDS requests.
-	for _, wave1Type := range []string{TypeURLCluster, TypeURLListener} {
-		if err := sendRequest(wave1Type, nil, "", ""); err != nil && !errors.Is(err, io.EOF) {
-			abortStream()
-			return nil, []diag.Diagnostic{classifyADSError(err, streamCtx, c.opts.ServerAddr, c.timeout, false)}
+	for _, wave1Type := range []string{typeURLCluster, typeURLListener} {
+		if err := sess.sendRequest(wave1Type, nil, "", ""); err != nil && !errors.Is(err, io.EOF) {
+			sess.abort()
+			return nil, []diag.Diagnostic{classifyADSError(err, streamCtx, c.opts.ServerAddr, c.opts.Timeout, false)}
 		}
 	}
 
-	var quiesceTimer *time.Timer
-	var quiesceCh <-chan time.Time
-	armQuiescence := func() {
-		if quiesceTimer == nil {
-			quiesceTimer = time.NewTimer(c.quiescence)
-		} else {
-			quiesceTimer.Reset(c.quiescence)
-		}
-		quiesceCh = quiesceTimer.C
-	}
-	stopQuiescence := func() {
-		if quiesceTimer != nil {
-			quiesceTimer.Stop()
-		}
-		quiesceCh = nil
-	}
-	defer stopQuiescence()
-
-	startWave2 := func() (sentAny bool, sendErr error) {
-		wave2Started = true
-		refs := extractADSReferences(resourcesByType[TypeURLCluster], resourcesByType[TypeURLListener], c.reg)
-
-		type wave2Sub struct {
-			typeURL string
-			names   []string
-		}
-		var subs []wave2Sub
-		if c.opts.IncludeEDS && len(refs.edsNames) > 0 {
-			subs = append(subs, wave2Sub{typeURL: TypeURLEndpoint, names: refs.edsNames})
-		}
-		if len(refs.rdsNames) > 0 {
-			subs = append(subs, wave2Sub{typeURL: TypeURLRoute, names: refs.rdsNames})
-		}
-		if len(refs.sdsNames) > 0 {
-			subs = append(subs, wave2Sub{typeURL: TypeURLSecret, names: refs.sdsNames})
-		}
-
-		for _, sub := range subs {
-			requestedNames[sub.typeURL] = sub.names
-			if err := sendRequest(sub.typeURL, sub.names, "", ""); err != nil && !errors.Is(err, io.EOF) {
-				return sentAny, err
-			}
-			sentAny = true
-		}
-		return sentAny, nil
+	if fatal := sess.collectLoop(); fatal != nil {
+		sess.abort()
+		return nil, append(sess.diags, *fatal)
 	}
 
-	allPendingSatisfied := func() bool {
-		for typeURL := range requestedNames {
-			if !receivedTypes[typeURL] {
-				return false
-			}
-		}
-		return true
-	}
+	sess.stopQuiescence()
+	sess.closeGraceful()
 
-loop:
-	for {
-		select {
-		case item, ok := <-recvCh:
-			if !ok {
-				if !anyResponseReceived {
-					abortStream()
-					return nil, []diag.Diagnostic{classifyADSError(streamCtx.Err(), streamCtx, c.opts.ServerAddr, c.timeout, false)}
-				}
-				if !allPendingSatisfied() {
-					partial = true
-				}
-				break loop
-			}
-			if item.err != nil {
-				if errors.Is(item.err, io.EOF) {
-					if !anyResponseReceived {
-						abortStream()
-						return nil, []diag.Diagnostic{{
-							Code:     CodeADSStreamError,
-							Severity: diag.SeverityError,
-							Message:  fmt.Sprintf("xDS ADS server %q closed stream before sending any resources", c.opts.ServerAddr),
-							Hint:     "verify node ID, cluster name, and control-plane snapshot configuration",
-						}}
-					}
-					if !allPendingSatisfied() {
-						partial = true
-					}
-					break loop
-				}
-
-				if isADSTimeoutError(item.err, streamCtx) {
-					if !anyResponseReceived {
-						abortStream()
-						return nil, []diag.Diagnostic{classifyADSError(item.err, streamCtx, c.opts.ServerAddr, c.timeout, false)}
-					}
-					partial = true
-					break loop
-				}
-
-				abortStream()
-				return nil, []diag.Diagnostic{classifyADSError(item.err, streamCtx, c.opts.ServerAddr, c.timeout, anyResponseReceived)}
-			}
-
-			resp := item.resp
-			if resp == nil {
-				continue
-			}
-
-			anyResponseReceived = true
-			rawTypeURL := resp.GetTypeUrl()
-			normTypeURL := c.reg.NormalizeTypeURL(rawTypeURL)
-			if normTypeURL == "" {
-				normTypeURL = rawTypeURL
-			}
-
-			// Immediate ACK carrying VersionInfo, ResponseNonce, TypeUrl, and exact requested ResourceNames.
-			ackNames := requestedNames[normTypeURL]
-			if ackNames == nil {
-				ackNames = requestedNames[rawTypeURL]
-			}
-			if err := sendRequest(rawTypeURL, ackNames, resp.GetVersionInfo(), resp.GetNonce()); err != nil && !errors.Is(err, io.EOF) {
-				abortStream()
-				return nil, []diag.Diagnostic{classifyADSError(err, streamCtx, c.opts.ServerAddr, c.timeout, anyResponseReceived)}
-			}
-
-			versions[normTypeURL] = resp.GetVersionInfo()
-			receivedTypes[normTypeURL] = true
-
-			envelopes, unpackDiags, fatalErr := unpackDiscoveryResources(resp, c.reg)
-			diags = append(diags, unpackDiags...)
-			if fatalErr != nil {
-				abortStream()
-				return nil, append(diags, diag.Diagnostic{
-					Code:     CodeADSStreamError,
-					Severity: diag.SeverityError,
-					Message:  fmt.Sprintf("failed to decode xDS resource in %q response from %q: %v", normTypeURL, c.opts.ServerAddr, fatalErr),
-				})
-			}
-			// SotW replaces the current set for this type URL.
-			resourcesByType[normTypeURL] = envelopes
-
-			// Transition from Wave 1 to Wave 2 once both CDS and LDS have arrived.
-			if !wave2Started && receivedTypes[TypeURLCluster] && receivedTypes[TypeURLListener] {
-				sentAny, sendErr := startWave2()
-				if sendErr != nil {
-					abortStream()
-					return nil, append(diags, classifyADSError(sendErr, streamCtx, c.opts.ServerAddr, c.timeout, anyResponseReceived))
-				}
-				if !sentAny {
-					break loop
-				}
-				armQuiescence()
-				continue
-			}
-
-			if wave2Started && allPendingSatisfied() {
-				break loop
-			}
-
-			// Keep quiescence timer active after any response so partial servers never hang until --timeout.
-			armQuiescence()
-
-		case <-quiesceCh:
-			// If Wave 1 partially responded (e.g., CDS without LDS), trigger Wave 2 for whatever refs we have.
-			if !wave2Started {
-				sentAny, sendErr := startWave2()
-				if sendErr != nil {
-					abortStream()
-					return nil, append(diags, classifyADSError(sendErr, streamCtx, c.opts.ServerAddr, c.timeout, anyResponseReceived))
-				}
-				if sentAny {
-					armQuiescence()
-					continue
-				}
-			}
-			if !allPendingSatisfied() {
-				partial = true
-			}
-			break loop
-
-		case <-streamCtx.Done():
-			if !anyResponseReceived {
-				abortStream()
-				return nil, []diag.Diagnostic{classifyADSError(streamCtx.Err(), streamCtx, c.opts.ServerAddr, c.timeout, false)}
-			}
-			if !allPendingSatisfied() {
-				partial = true
-			}
-			break loop
-		}
-	}
-
-	stopQuiescence()
-	closeStreamGraceful()
-
-	if partial {
-		missingDesc := formatMissingADSTypes(requestedNames, receivedTypes)
-		if missingDesc != "" {
-			diags = append(diags, diag.Diagnostic{
+	if sess.partial {
+		if missingDesc := formatMissingADSTypes(sess.requestedNames, sess.receivedTypes); missingDesc != "" {
+			sess.diags = append(sess.diags, diag.Diagnostic{
 				Code:     CodeWarnADSPartial,
 				Severity: diag.SeverityWarning,
-				Message:  fmt.Sprintf("SotW ADS snapshot is partial after %s quiescence window; missing responses for: %s", c.quiescence, missingDesc),
+				Message:  fmt.Sprintf("SotW ADS snapshot is partial after %s quiescence window; missing responses for: %s", c.opts.QuiescenceTimeout, missingDesc),
 				Hint:     "verify that the xDS control plane serves all referenced EDS/RDS/SDS resources or increase --timeout",
 			})
 		}
 	}
 
-	envelopes, secretNames := assembleAndSortADSEnvelopes(resourcesByType)
-	snap := &ADSSnapshot{
+	envelopes, secretNames := assembleAndSortADSEnvelopes(sess.resourcesByType)
+	return &ADSSnapshot{
 		Envelopes:   envelopes,
-		Versions:    versions,
-		Partial:     partial,
+		Versions:    sess.versions,
+		Partial:     sess.partial,
 		SecretNames: secretNames,
+	}, sess.diags
+}
+
+func (s *adsSession) collectLoop() *diag.Diagnostic {
+	for {
+		select {
+		case item, ok := <-s.recvCh:
+			if !ok {
+				if !s.anyReceived {
+					d := classifyADSError(s.ctx.Err(), s.ctx, s.client.opts.ServerAddr, s.client.opts.Timeout, false)
+					return &d
+				}
+				if !s.allPendingSatisfied() {
+					s.partial = true
+				}
+				return nil
+			}
+			if item.err != nil {
+				if errors.Is(item.err, io.EOF) {
+					if !s.anyReceived {
+						return &diag.Diagnostic{
+							Code:     CodeADSStreamError,
+							Severity: diag.SeverityError,
+							Message:  fmt.Sprintf("xDS ADS server %q closed stream before sending any resources", s.client.opts.ServerAddr),
+							Hint:     "verify node ID, cluster name, and control-plane snapshot configuration",
+						}
+					}
+					if !s.allPendingSatisfied() {
+						s.partial = true
+					}
+					return nil
+				}
+				if isADSTimeoutError(item.err, s.ctx) {
+					if !s.anyReceived {
+						d := classifyADSError(item.err, s.ctx, s.client.opts.ServerAddr, s.client.opts.Timeout, false)
+						return &d
+					}
+					s.partial = true
+					return nil
+				}
+				d := classifyADSError(item.err, s.ctx, s.client.opts.ServerAddr, s.client.opts.Timeout, s.anyReceived)
+				return &d
+			}
+			if item.resp == nil {
+				continue
+			}
+			if done, fatal := s.handleResponse(item.resp); done {
+				return fatal
+			}
+
+		case <-s.quiesceCh:
+			// If Wave 1 partially responded (e.g., CDS without LDS), trigger Wave 2 for whatever refs we have.
+			if !s.wave2Started {
+				sentAny, sendErr := s.startWave2()
+				if sendErr != nil {
+					d := classifyADSError(sendErr, s.ctx, s.client.opts.ServerAddr, s.client.opts.Timeout, s.anyReceived)
+					return &d
+				}
+				if sentAny {
+					s.armQuiescence()
+					continue
+				}
+			}
+			if !s.allPendingSatisfied() {
+				s.partial = true
+			}
+			return nil
+
+		case <-s.ctx.Done():
+			if !s.anyReceived {
+				d := classifyADSError(s.ctx.Err(), s.ctx, s.client.opts.ServerAddr, s.client.opts.Timeout, false)
+				return &d
+			}
+			if !s.allPendingSatisfied() {
+				s.partial = true
+			}
+			return nil
+		}
 	}
-	return snap, diags
 }
 
 func (c *ADSClient) dial() (*grpc.ClientConn, error) {
@@ -539,8 +534,8 @@ func (c *ADSClient) dial() (*grpc.ClientConn, error) {
 		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
 
-	if c.opts.DialContext != nil {
-		dialOpts = append(dialOpts, grpc.WithContextDialer(c.opts.DialContext))
+	if c.opts.dialContext != nil {
+		dialOpts = append(dialOpts, grpc.WithContextDialer(c.opts.dialContext))
 		if !strings.Contains(target, "://") {
 			target = "passthrough:///" + target
 		}
@@ -550,16 +545,15 @@ func (c *ADSClient) dial() (*grpc.ClientConn, error) {
 }
 
 func isADSTimeoutError(err error, streamCtx context.Context) bool {
-	if err == nil {
-		return streamCtx != nil && errors.Is(streamCtx.Err(), context.DeadlineExceeded)
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if isDeadlineExceeded(err, streamCtx) {
 		return true
 	}
-	if st, ok := status.FromError(err); ok && st.Code() == codes.DeadlineExceeded {
-		return true
+	if err != nil {
+		if st, ok := status.FromError(err); ok && st.Code() == codes.DeadlineExceeded {
+			return true
+		}
 	}
-	return streamCtx != nil && errors.Is(streamCtx.Err(), context.DeadlineExceeded)
+	return false
 }
 
 func classifyADSError(err error, streamCtx context.Context, addr string, timeout time.Duration, anyReceived bool) diag.Diagnostic {
@@ -687,15 +681,23 @@ func extractADSReferences(clusters, listeners []*schema.XDSMessage, reg *schema.
 	}
 }
 
+func unmarshalTypedAny[T any, PT interface {
+	*T
+	proto.Message
+}](a *anypb.Any, expectedTypeURL string, reg *schema.SchemaRegistry) (PT, bool) {
+	if a == nil || reg.NormalizeTypeURL(a.GetTypeUrl()) != expectedTypeURL {
+		return nil, false
+	}
+	dst := PT(new(T))
+	if err := proto.Unmarshal(a.GetValue(), dst); err != nil {
+		return nil, false
+	}
+	return dst, true
+}
+
 func extractRDSFromAny(a *anypb.Any, reg *schema.SchemaRegistry, rdsSet map[string]struct{}) {
-	if a == nil {
-		return
-	}
-	if reg.NormalizeTypeURL(a.GetTypeUrl()) != typeURLHCM {
-		return
-	}
-	var hcm hcmv3.HttpConnectionManager
-	if err := proto.Unmarshal(a.GetValue(), &hcm); err != nil {
+	hcm, ok := unmarshalTypedAny[hcmv3.HttpConnectionManager](a, typeURLHCM, reg)
+	if !ok {
 		return
 	}
 	if rds := hcm.GetRds(); rds != nil && rds.GetRouteConfigName() != "" {
@@ -707,32 +709,20 @@ func extractUpstreamSDSFromTransportSocket(ts *corev3.TransportSocket, reg *sche
 	if ts == nil {
 		return
 	}
-	tc := ts.GetTypedConfig()
-	if tc == nil || reg.NormalizeTypeURL(tc.GetTypeUrl()) != typeURLUpstreamTLSContext {
-		return
+	if utc, ok := unmarshalTypedAny[tlsv3.UpstreamTlsContext](ts.GetTypedConfig(), typeURLUpstreamTLSContext, reg); ok {
+		extractSDSFromCommonTLSContext(utc.GetCommonTlsContext(), sdsSet)
 	}
-	var utc tlsv3.UpstreamTlsContext
-	if err := proto.Unmarshal(tc.GetValue(), &utc); err != nil {
-		return
-	}
-	extractSDSFromCommonTLSContext(utc.GetCommonTlsContext(), sdsSet)
 }
 
 func extractDownstreamSDSFromTransportSocket(ts *corev3.TransportSocket, reg *schema.SchemaRegistry, sdsSet map[string]struct{}) {
 	if ts == nil {
 		return
 	}
-	tc := ts.GetTypedConfig()
-	if tc == nil || reg.NormalizeTypeURL(tc.GetTypeUrl()) != typeURLDownstreamTLSContext {
-		return
-	}
-	var dtc tlsv3.DownstreamTlsContext
-	if err := proto.Unmarshal(tc.GetValue(), &dtc); err != nil {
-		return
-	}
-	extractSDSFromCommonTLSContext(dtc.GetCommonTlsContext(), sdsSet)
-	if stk := dtc.GetSessionTicketKeysSdsSecretConfig(); stk != nil && stk.GetName() != "" {
-		sdsSet[stk.GetName()] = struct{}{}
+	if dtc, ok := unmarshalTypedAny[tlsv3.DownstreamTlsContext](ts.GetTypedConfig(), typeURLDownstreamTLSContext, reg); ok {
+		extractSDSFromCommonTLSContext(dtc.GetCommonTlsContext(), sdsSet)
+		if stk := dtc.GetSessionTicketKeysSdsSecretConfig(); stk != nil && stk.GetName() != "" {
+			sdsSet[stk.GetName()] = struct{}{}
+		}
 	}
 }
 
@@ -759,56 +749,7 @@ func sortedKeys(m map[string]struct{}) []string {
 	if len(m) == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func adsKindRank(fullName string) int {
-	switch fullName {
-	case "envoy.config.listener.v3.Listener":
-		return 0
-	case "envoy.config.route.v3.RouteConfiguration":
-		return 1
-	case "envoy.config.cluster.v3.Cluster":
-		return 2
-	case "envoy.config.endpoint.v3.ClusterLoadAssignment":
-		return 3
-	case "envoy.extensions.transport_sockets.tls.v3.Secret":
-		return 4
-	default:
-		return 5
-	}
-}
-
-func adsResourceName(msg proto.Message) string {
-	switch m := msg.(type) {
-	case *listenerv3.Listener:
-		return m.GetName()
-	case *routev3.RouteConfiguration:
-		return m.GetName()
-	case *clusterv3.Cluster:
-		return m.GetName()
-	case *endpointv3.ClusterLoadAssignment:
-		return m.GetClusterName()
-	case *tlsv3.Secret:
-		return m.GetName()
-	default:
-		if msg == nil {
-			return ""
-		}
-		refl := msg.ProtoReflect()
-		fields := refl.Descriptor().Fields()
-		for _, candidate := range []protoreflect.Name{"name", "cluster_name"} {
-			if fd := fields.ByName(candidate); fd != nil && fd.Kind() == protoreflect.StringKind && !fd.IsList() {
-				return refl.Get(fd).String()
-			}
-		}
-		return ""
-	}
+	return slices.Sorted(maps.Keys(m))
 }
 
 func assembleAndSortADSEnvelopes(byType map[string][]*schema.XDSMessage) ([]*schema.XDSMessage, []string) {
@@ -827,17 +768,14 @@ func assembleAndSortADSEnvelopes(byType map[string][]*schema.XDSMessage) ([]*sch
 		}
 	}
 
-	sort.SliceStable(all, func(i, j int) bool {
-		aName := string(all[i].Message.ProtoReflect().Descriptor().FullName())
-		bName := string(all[j].Message.ProtoReflect().Descriptor().FullName())
-		ra, rb := adsKindRank(aName), adsKindRank(bName)
-		if ra != rb {
-			return ra < rb
-		}
-		if aName != bName {
-			return aName < bName
-		}
-		return adsResourceName(all[i].Message) < adsResourceName(all[j].Message)
+	slices.SortStableFunc(all, func(a, b *schema.XDSMessage) int {
+		aName := string(a.Message.ProtoReflect().Descriptor().FullName())
+		bName := string(b.Message.ProtoReflect().Descriptor().FullName())
+		return cmp.Or(
+			cmp.Compare(schema.ResourceKindPriorityByName(aName), schema.ResourceKindPriorityByName(bName)),
+			cmp.Compare(aName, bName),
+			cmp.Compare(schema.ExtractResourceName(a.Message), schema.ExtractResourceName(b.Message)),
+		)
 	})
 
 	return all, sortedKeys(secretSet)
@@ -853,14 +791,13 @@ func formatMissingADSTypes(requested map[string][]string, received map[string]bo
 	if len(missing) == 0 {
 		return ""
 	}
-	sort.Slice(missing, func(i, j int) bool {
-		fi := strings.TrimPrefix(missing[i], "type.googleapis.com/")
-		fj := strings.TrimPrefix(missing[j], "type.googleapis.com/")
-		ri, rj := adsKindRank(fi), adsKindRank(fj)
-		if ri != rj {
-			return ri < rj
-		}
-		return missing[i] < missing[j]
+	slices.SortFunc(missing, func(a, b string) int {
+		fa := strings.TrimPrefix(a, "type.googleapis.com/")
+		fb := strings.TrimPrefix(b, "type.googleapis.com/")
+		return cmp.Or(
+			cmp.Compare(schema.ResourceKindPriorityByName(fa), schema.ResourceKindPriorityByName(fb)),
+			cmp.Compare(a, b),
+		)
 	})
 
 	parts := make([]string, 0, len(missing))

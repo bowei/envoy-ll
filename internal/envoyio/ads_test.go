@@ -102,7 +102,7 @@ func (s *fakeADSServer) StreamAggregatedResources(stream discoveryv3.AggregatedD
 			continue
 		}
 		out := proto.Clone(resp).(*discoveryv3.DiscoveryResponse)
-		if extra != nil && cloned.GetTypeUrl() == TypeURLCluster {
+		if extra != nil && cloned.GetTypeUrl() == typeURLCluster {
 			out.Resources = append(out.Resources, extra)
 		}
 		sentNonce[out.GetTypeUrl()] = out.GetNonce()
@@ -256,34 +256,34 @@ func buildFullADSFixtureResponses(t *testing.T) map[string]*discoveryv3.Discover
 	secCA := &tlsv3.Secret{Name: "upstream_ca"}
 
 	return map[string]*discoveryv3.DiscoveryResponse{
-		TypeURLCluster: {
+		typeURLCluster: {
 			VersionInfo: "v1-cds",
 			Nonce:       "nonce-cds-1",
-			TypeUrl:     TypeURLCluster,
+			TypeUrl:     typeURLCluster,
 			Resources:   []*anypb.Any{mustPackAny(t, clusterZ), mustPackAny(t, clusterA)},
 		},
-		TypeURLListener: {
+		typeURLListener: {
 			VersionInfo: "v1-lds",
 			Nonce:       "nonce-lds-1",
-			TypeUrl:     TypeURLListener,
+			TypeUrl:     typeURLListener,
 			Resources:   []*anypb.Any{mustPackAny(t, listenerZ), mustPackAny(t, listenerA)},
 		},
-		TypeURLRoute: {
+		typeURLRoute: {
 			VersionInfo: "v1-rds",
 			Nonce:       "nonce-rds-1",
-			TypeUrl:     TypeURLRoute,
+			TypeUrl:     typeURLRoute,
 			Resources:   []*anypb.Any{mustPackAny(t, routeZ), mustPackAny(t, routeA)},
 		},
-		TypeURLEndpoint: {
+		typeURLEndpoint: {
 			VersionInfo: "v1-eds",
 			Nonce:       "nonce-eds-1",
-			TypeUrl:     TypeURLEndpoint,
+			TypeUrl:     typeURLEndpoint,
 			Resources:   []*anypb.Any{mustPackAny(t, edsZ), mustPackAny(t, edsA)},
 		},
-		TypeURLSecret: {
+		typeURLSecret: {
 			VersionInfo: "v1-sds",
 			Nonce:       "nonce-sds-1",
-			TypeUrl:     TypeURLSecret,
+			TypeUrl:     typeURLSecret,
 			Resources: []*anypb.Any{
 				mustPackAny(t, secServer),
 				mustPackAny(t, secTicket),
@@ -329,8 +329,8 @@ func TestNewADSClientValidation(t *testing.T) {
 				t.Fatalf("expected error")
 			}
 			var ioErr *IOError
-			if !errors.As(err, &ioErr) || ioErr.Diagnostic.Code != tc.wantCode || ioErr.Category != CategoryUsage {
-				t.Fatalf("got %v, want code %s CategoryUsage", err, tc.wantCode)
+			if !errors.As(err, &ioErr) || ioErr.Diagnostic.Code != tc.wantCode || !IsUsageCode(ioErr.Diagnostic.Code) {
+				t.Fatalf("got %v, want usage code %s", err, tc.wantCode)
 			}
 		})
 	}
@@ -352,7 +352,7 @@ func TestADSClientFullTwoWaveCollectionAndDeterministicOrder(t *testing.T) {
 	opts.NodeID = "edge-node-1"
 	opts.NodeCluster = "edge-cluster"
 	opts.Registry = reg
-	opts.DialContext = dialFn
+	opts.dialContext = dialFn
 	opts.Timeout = 5 * time.Second
 	opts.QuiescenceTimeout = 200 * time.Millisecond
 
@@ -384,7 +384,7 @@ func TestADSClientFullTwoWaveCollectionAndDeterministicOrder(t *testing.T) {
 	for _, env := range snap.Envelopes {
 		gotOrder = append(gotOrder, gotEntry{
 			fullName: string(env.Message.ProtoReflect().Descriptor().FullName()),
-			resName:  adsResourceName(env.Message),
+			resName:  schema.ExtractResourceName(env.Message),
 		})
 	}
 	wantOrder := []gotEntry{
@@ -424,11 +424,11 @@ func TestADSClientFullTwoWaveCollectionAndDeterministicOrder(t *testing.T) {
 
 	// Verify Versions map.
 	wantVersions := map[string]string{
-		TypeURLCluster:  "v1-cds",
-		TypeURLListener: "v1-lds",
-		TypeURLRoute:    "v1-rds",
-		TypeURLEndpoint: "v1-eds",
-		TypeURLSecret:   "v1-sds",
+		typeURLCluster:  "v1-cds",
+		typeURLListener: "v1-lds",
+		typeURLRoute:    "v1-rds",
+		typeURLEndpoint: "v1-eds",
+		typeURLSecret:   "v1-sds",
 	}
 	if !reflect.DeepEqual(snap.Versions, wantVersions) {
 		t.Fatalf("Versions = %v, want %v", snap.Versions, wantVersions)
@@ -450,17 +450,17 @@ func TestADSClientFullTwoWaveCollectionAndDeterministicOrder(t *testing.T) {
 	for _, r := range reqs {
 		reqByType[r.GetTypeUrl()] = r.GetResourceNames()
 	}
-	if len(reqByType[TypeURLCluster]) != 0 || len(reqByType[TypeURLListener]) != 0 {
-		t.Fatalf("Wave 1 should be wildcard, got CDS=%v LDS=%v", reqByType[TypeURLCluster], reqByType[TypeURLListener])
+	if len(reqByType[typeURLCluster]) != 0 || len(reqByType[typeURLListener]) != 0 {
+		t.Fatalf("Wave 1 should be wildcard, got CDS=%v LDS=%v", reqByType[typeURLCluster], reqByType[typeURLListener])
 	}
-	if !reflect.DeepEqual(reqByType[TypeURLEndpoint], []string{"a_cluster", "svc_z"}) {
-		t.Fatalf("EDS names = %v, want [a_cluster svc_z]", reqByType[TypeURLEndpoint])
+	if !reflect.DeepEqual(reqByType[typeURLEndpoint], []string{"a_cluster", "svc_z"}) {
+		t.Fatalf("EDS names = %v, want [a_cluster svc_z]", reqByType[typeURLEndpoint])
 	}
-	if !reflect.DeepEqual(reqByType[TypeURLRoute], []string{"route_a", "route_z"}) {
-		t.Fatalf("RDS names = %v, want [route_a route_z]", reqByType[TypeURLRoute])
+	if !reflect.DeepEqual(reqByType[typeURLRoute], []string{"route_a", "route_z"}) {
+		t.Fatalf("RDS names = %v, want [route_a route_z]", reqByType[typeURLRoute])
 	}
-	if !reflect.DeepEqual(reqByType[TypeURLSecret], wantSecrets) {
-		t.Fatalf("SDS names = %v, want %v", reqByType[TypeURLSecret], wantSecrets)
+	if !reflect.DeepEqual(reqByType[typeURLSecret], wantSecrets) {
+		t.Fatalf("SDS names = %v, want %v", reqByType[typeURLSecret], wantSecrets)
 	}
 
 	// Verify ACKs echoed exact nonce, version, and resource names.
@@ -471,8 +471,8 @@ func TestADSClientFullTwoWaveCollectionAndDeterministicOrder(t *testing.T) {
 	for _, a := range acks {
 		ackByType[a.GetTypeUrl()] = a
 	}
-	if ackByType[TypeURLEndpoint].GetVersionInfo() != "v1-eds" || ackByType[TypeURLEndpoint].GetResponseNonce() != "nonce-eds-1" || !reflect.DeepEqual(ackByType[TypeURLEndpoint].GetResourceNames(), []string{"a_cluster", "svc_z"}) {
-		t.Fatalf("unexpected EDS ACK: %+v", ackByType[TypeURLEndpoint])
+	if ackByType[typeURLEndpoint].GetVersionInfo() != "v1-eds" || ackByType[typeURLEndpoint].GetResponseNonce() != "nonce-eds-1" || !reflect.DeepEqual(ackByType[typeURLEndpoint].GetResourceNames(), []string{"a_cluster", "svc_z"}) {
+		t.Fatalf("unexpected EDS ACK: %+v", ackByType[typeURLEndpoint])
 	}
 }
 
@@ -493,7 +493,7 @@ func TestADSClientIncludeEDSFalseSkipsEDS(t *testing.T) {
 		Timeout:           3 * time.Second,
 		QuiescenceTimeout: 150 * time.Millisecond,
 		Registry:          reg,
-		DialContext:       dialFn,
+		dialContext:       dialFn,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -503,7 +503,7 @@ func TestADSClientIncludeEDSFalseSkipsEDS(t *testing.T) {
 	if diag.HasErrors(diags) || snap == nil || snap.Partial {
 		t.Fatalf("unexpected result: snap=%v diags=%v", snap, diags)
 	}
-	if _, hasEDS := snap.Versions[TypeURLEndpoint]; hasEDS {
+	if _, hasEDS := snap.Versions[typeURLEndpoint]; hasEDS {
 		t.Fatalf("expected EDS to be skipped when IncludeEDS=false")
 	}
 	for _, env := range snap.Envelopes {
@@ -521,8 +521,8 @@ func TestADSClientQuiescencePartialW5102(t *testing.T) {
 	srv := &fakeADSServer{
 		responses: buildFullADSFixtureResponses(t),
 		ignoreTypes: map[string]bool{
-			TypeURLEndpoint: true,
-			TypeURLSecret:   true,
+			typeURLEndpoint: true,
+			typeURLSecret:   true,
 		},
 	}
 	dialFn := startBufconnADSServer(t, srv)
@@ -534,7 +534,7 @@ func TestADSClientQuiescencePartialW5102(t *testing.T) {
 		Timeout:           5 * time.Second,
 		QuiescenceTimeout: 100 * time.Millisecond,
 		Registry:          reg,
-		DialContext:       dialFn,
+		dialContext:       dialFn,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -591,7 +591,7 @@ func TestADSClientUnregisteredTopLevelTypeW5103(t *testing.T) {
 		Timeout:           3 * time.Second,
 		QuiescenceTimeout: 150 * time.Millisecond,
 		Registry:          reg,
-		DialContext:       dialFn,
+		dialContext:       dialFn,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -625,7 +625,7 @@ func TestADSClientServerErrorE5105(t *testing.T) {
 		ServerAddr:  "bufnet",
 		NodeID:      "bad-node",
 		Timeout:     3 * time.Second,
-		DialContext: dialFn,
+		dialContext: dialFn,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -638,8 +638,8 @@ func TestADSClientServerErrorE5105(t *testing.T) {
 	if len(diags) != 1 || diags[0].Code != CodeADSStreamError {
 		t.Fatalf("expected E5105, got %v", diags)
 	}
-	if ClassifyDiagnostics(diags) != CategoryEnvoyFailure {
-		t.Fatalf("expected CategoryEnvoyFailure for E5105")
+	if !IsEnvoyFailureCode(diags[0].Code) {
+		t.Fatalf("expected envoy failure code for E5105")
 	}
 }
 
@@ -654,7 +654,7 @@ func TestADSClientTimeoutZeroResponsesE5106(t *testing.T) {
 		NodeID:            "slow-node",
 		Timeout:           120 * time.Millisecond,
 		QuiescenceTimeout: 50 * time.Millisecond,
-		DialContext:       dialFn,
+		dialContext:       dialFn,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -667,8 +667,8 @@ func TestADSClientTimeoutZeroResponsesE5106(t *testing.T) {
 	if len(diags) != 1 || diags[0].Code != CodeADSTimeout {
 		t.Fatalf("expected E5106, got %v", diags)
 	}
-	if ClassifyDiagnostics(diags) != CategoryEnvoyFailure {
-		t.Fatalf("expected CategoryEnvoyFailure for E5106")
+	if !IsEnvoyFailureCode(diags[0].Code) {
+		t.Fatalf("expected envoy failure code for E5106")
 	}
 }
 
@@ -677,8 +677,8 @@ func TestADSClientTLSWithCustomCA(t *testing.T) {
 
 	srv := &fakeADSServer{
 		responses: map[string]*discoveryv3.DiscoveryResponse{
-			TypeURLCluster:  {VersionInfo: "1", Nonce: "n1", TypeUrl: TypeURLCluster},
-			TypeURLListener: {VersionInfo: "1", Nonce: "n2", TypeUrl: TypeURLListener},
+			typeURLCluster:  {VersionInfo: "1", Nonce: "n1", TypeUrl: typeURLCluster},
+			typeURLListener: {VersionInfo: "1", Nonce: "n2", TypeUrl: typeURLListener},
 		},
 	}
 	dialFn := startBufconnADSServer(t, srv, grpc.Creds(credentials.NewServerTLSFromCert(&tlsCert)))
@@ -690,7 +690,7 @@ func TestADSClientTLSWithCustomCA(t *testing.T) {
 		TLS:         true,
 		CACertPath:  certPath,
 		Timeout:     3 * time.Second,
-		DialContext: dialFn,
+		dialContext: dialFn,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -708,7 +708,7 @@ func TestADSClientTLSWithCustomCA(t *testing.T) {
 		TLS:         true,
 		CACertPath:  wrongCA,
 		Timeout:     2 * time.Second,
-		DialContext: dialFn,
+		dialContext: dialFn,
 	})
 	if err != nil {
 		t.Fatal(err)

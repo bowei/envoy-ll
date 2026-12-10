@@ -278,6 +278,125 @@ func applyCommentAlignRun(run []commentAlignCandidate, commentPads []int) {
 	}
 }
 
+type alignRow struct {
+	expr          Expr
+	keyLen        int // >0 for `key = value` alignment; 0 for list elements
+	hasComma      bool
+	inlineComment string
+	breaksRun     bool
+	skip          bool
+}
+
+// alignRows computes Option B '=' padding (eqPads) and trailing '#' comment
+// padding (commentPads) across a slice of sibling rows at the given indent depth.
+func alignRows(rows []alignRow, depth int) (eqPads, commentPads []int) {
+	eqPads = make([]int, len(rows))
+	commentPads = make([]int, len(rows))
+	indentWidth := depth * 2
+
+	var run []alignCandidate
+	flushRun := func() {
+		applyAlignedRun(run, depth, eqPads)
+		run = run[:0]
+	}
+	for i, r := range rows {
+		if r.skip || r.keyLen == 0 || !exprFormatsSingleLine(r.expr, indentWidth+r.keyLen+3) {
+			flushRun()
+			continue
+		}
+		if len(run) > 0 && r.breaksRun {
+			flushRun()
+		}
+		run = append(run, alignCandidate{idx: i, keyLen: r.keyLen, expr: r.expr})
+	}
+	flushRun()
+
+	var cRun []commentAlignCandidate
+	flushCRun := func() {
+		applyCommentAlignRun(cRun, commentPads)
+		cRun = cRun[:0]
+	}
+	for i, r := range rows {
+		if r.skip || r.inlineComment == "" {
+			flushCRun()
+			continue
+		}
+		prefixW := 0
+		if r.keyLen > 0 {
+			prefixW = r.keyLen + eqPads[i] + 3
+		}
+		valW, single := exprSingleLineWidth(r.expr, indentWidth+prefixW)
+		if !single {
+			flushCRun()
+			continue
+		}
+		if len(cRun) > 0 && r.breaksRun {
+			flushCRun()
+		}
+		codeWidth := prefixW + valW
+		if r.hasComma {
+			codeWidth++
+		}
+		cRun = append(cRun, commentAlignCandidate{idx: i, codeWidth: codeWidth})
+	}
+	flushCRun()
+
+	return eqPads, commentPads
+}
+
+// collectBlockHeaderComments collects interior comments appearing between a
+// block's type keyword, labels, optional folded type/labels, and opening token
+// (BodyRef or LBrace).
+func collectBlockHeaderComments(typeTok Token, labels []Token, foldedType Token, foldedLabels []Token, endTok Token) []commentLine {
+	var extra []commentLine
+	if c := extractTrailingComment(typeTok.Trailing); c != "" {
+		extra = append(extra, commentLine{text: c})
+	}
+	for _, lbl := range labels {
+		extra = append(extra, parseLeadingTrivia(lbl.Leading).comments...)
+		if c := extractTrailingComment(lbl.Trailing); c != "" {
+			extra = append(extra, commentLine{text: c})
+		}
+	}
+	if !foldedType.IsZero() {
+		extra = append(extra, parseLeadingTrivia(foldedType.Leading).comments...)
+		if c := extractTrailingComment(foldedType.Trailing); c != "" {
+			extra = append(extra, commentLine{text: c})
+		}
+		for _, lbl := range foldedLabels {
+			extra = append(extra, parseLeadingTrivia(lbl.Leading).comments...)
+			if c := extractTrailingComment(lbl.Trailing); c != "" {
+				extra = append(extra, commentLine{text: c})
+			}
+		}
+	}
+	extra = append(extra, parseLeadingTrivia(endTok.Leading).comments...)
+	return extra
+}
+
+// mergeCommaAndTrailingComments merges optional comma leading/trailing comments
+// and value trailing comments into (preComments, inlineComment). When both a
+// value trailing comment and a comma trailing comment exist, valueTrail is
+// hoisted into preComments so formatting remains idempotent.
+func mergeCommaAndTrailingComments(pre []commentLine, valTrail string, comma Token) ([]commentLine, string) {
+	var commaTrail string
+	if !comma.IsZero() {
+		if cl := parseLeadingTrivia(comma.Leading).comments; len(cl) > 0 {
+			pre = appendComments(pre, cl)
+		}
+		commaTrail = extractTrailingComment(comma.Trailing)
+	}
+	inline := commaTrail
+	if valTrail != "" {
+		if inline == "" {
+			inline = valTrail
+		} else {
+			pre = appendComments(pre, []commentLine{{text: valTrail}})
+		}
+	}
+	return pre, inline
+}
+
 func indentStr(depth int) string {
 	return strings.Repeat("  ", depth)
 }
@@ -480,33 +599,9 @@ func (f *formatter) formatLetDecl(decl *LetDecl, depth int, lead parsedLeading) 
 }
 
 func (f *formatter) formatBlock(b *Block, depth int, lead parsedLeading) {
-	// Collect any interior comments between Type, Labels, FoldedType/Labels, and BodyRef/LBrace.
-	var extra []commentLine
-	if c := extractTrailingComment(b.Type.Trailing); c != "" {
-		extra = append(extra, commentLine{text: c})
-	}
-	for _, lbl := range b.Labels {
-		extra = append(extra, parseLeadingTrivia(lbl.Leading).comments...)
-		if c := extractTrailingComment(lbl.Trailing); c != "" {
-			extra = append(extra, commentLine{text: c})
-		}
-	}
-	if !b.FoldedType.IsZero() {
-		extra = append(extra, parseLeadingTrivia(b.FoldedType.Leading).comments...)
-		if c := extractTrailingComment(b.FoldedType.Trailing); c != "" {
-			extra = append(extra, commentLine{text: c})
-		}
-		for _, lbl := range b.FoldedLabels {
-			extra = append(extra, parseLeadingTrivia(lbl.Leading).comments...)
-			if c := extractTrailingComment(lbl.Trailing); c != "" {
-				extra = append(extra, commentLine{text: c})
-			}
-		}
-	}
 	if !b.BodyRef.IsZero() {
-		extra = append(extra, parseLeadingTrivia(b.BodyRef.Leading).comments...)
-		comments := appendComments(lead.comments, extra)
-		f.emitComments(comments, depth, false)
+		extra := collectBlockHeaderComments(b.Type, b.Labels, b.FoldedType, b.FoldedLabels, b.BodyRef)
+		f.emitComments(appendComments(lead.comments, extra), depth, false)
 
 		f.writeIndent(depth)
 		f.writeString(b.Type.Raw)
@@ -531,10 +626,8 @@ func (f *formatter) formatBlock(b *Block, depth int, lead parsedLeading) {
 		f.writeByte('\n')
 		return
 	}
-	extra = append(extra, parseLeadingTrivia(b.LBrace.Leading).comments...)
-
-	comments := appendComments(lead.comments, extra)
-	f.emitComments(comments, depth, false)
+	extra := collectBlockHeaderComments(b.Type, b.Labels, b.FoldedType, b.FoldedLabels, b.LBrace)
+	f.emitComments(appendComments(lead.comments, extra), depth, false)
 
 	f.writeIndent(depth)
 	tc := extractTrailingComment(b.RBrace.Trailing)
@@ -561,17 +654,7 @@ func (f *formatter) formatInlineBlock(e *InlineBlockExpr, depth int) {
 		f.writeString(e.BodyRef.Raw)
 		return
 	}
-	var extra []commentLine
-	if c := extractTrailingComment(e.Type.Trailing); c != "" {
-		extra = append(extra, commentLine{text: c})
-	}
-	for _, lbl := range e.Labels {
-		extra = append(extra, parseLeadingTrivia(lbl.Leading).comments...)
-		if c := extractTrailingComment(lbl.Trailing); c != "" {
-			extra = append(extra, commentLine{text: c})
-		}
-	}
-	extra = append(extra, parseLeadingTrivia(e.LBrace.Leading).comments...)
+	extra := collectBlockHeaderComments(e.Type, e.Labels, Token{}, nil, e.LBrace)
 	f.formatBlockCoreWithExtra(e.Type, e.Labels, Token{}, nil, e.LBrace, e.Items, e.RBrace, depth, extra, true, 0)
 }
 
@@ -627,69 +710,24 @@ func (f *formatter) formatBlockCoreWithExtra(typeTok Token, labels []Token, fold
 	}
 
 	leads := make([]parsedLeading, len(items))
-	pads := make([]int, len(items))
+	rows := make([]alignRow, len(items))
 	itemDepth := depth + 1
-	indentWidth := itemDepth * 2
-	var run []alignCandidate
-	flushRun := func() {
-		applyAlignedRun(run, itemDepth, pads)
-		run = run[:0]
-	}
-
 	for i, child := range items {
 		lead := parseLeadingTrivia(leadingTriviaOfItem(child))
 		leads[i] = lead
 		attr, ok := child.(*Attribute)
 		if !ok {
-			flushRun()
+			rows[i] = alignRow{skip: true}
 			continue
 		}
-		keyLen := utf8.RuneCountInString(formatKeyToken(attr.Key))
-		if !exprFormatsSingleLine(attr.Value, indentWidth+keyLen+3) {
-			flushRun()
-			continue
+		rows[i] = alignRow{
+			expr:          attr.Value,
+			keyLen:        utf8.RuneCountInString(formatKeyToken(attr.Key)),
+			inlineComment: trailingCommentOfExpr(attr.Value),
+			breaksRun:     lead.hasBlankBefore || len(attributePreComments(attr, lead)) > 0,
 		}
-		hasPreComment := len(attributePreComments(attr, lead)) > 0
-		if len(run) > 0 && (lead.hasBlankBefore || hasPreComment) {
-			flushRun()
-		}
-		run = append(run, alignCandidate{idx: i, keyLen: keyLen, expr: attr.Value})
 	}
-	flushRun()
-
-	// Compute Option B alignment for trailing '#' comments on consecutive
-	// single-line attributes inside the block.
-	commentPads := make([]int, len(items))
-	var cRun []commentAlignCandidate
-	flushCRun := func() {
-		applyCommentAlignRun(cRun, commentPads)
-		cRun = cRun[:0]
-	}
-	for i, child := range items {
-		attr, ok := child.(*Attribute)
-		if !ok {
-			flushCRun()
-			continue
-		}
-		tc := trailingCommentOfExpr(attr.Value)
-		if tc == "" {
-			flushCRun()
-			continue
-		}
-		keyLen := utf8.RuneCountInString(formatKeyToken(attr.Key))
-		valCol := indentWidth + keyLen + pads[i] + 3
-		valW, single := exprSingleLineWidth(attr.Value, valCol)
-		if !single {
-			flushCRun()
-			continue
-		}
-		hasPreComment := len(attributePreComments(attr, leads[i])) > 0
-		if len(cRun) > 0 && (leads[i].hasBlankBefore || hasPreComment) {
-			flushCRun()
-		}
-		cRun = append(cRun, commentAlignCandidate{idx: i, codeWidth: keyLen + pads[i] + 3 + valW})
-	}
-	flushCRun()
+	pads, commentPads := alignRows(rows, itemDepth)
 
 	for i, child := range items {
 		childLead := leads[i]
@@ -797,89 +835,34 @@ func (f *formatter) formatBlockBody(bb *BlockBodyExpr, depth int) {
 	}
 	leads := make([]parsedLeading, len(bb.Items))
 	attrPrepared := make([]preparedBodyAttr, len(bb.Items))
-	pads := make([]int, len(bb.Items))
+	rows := make([]alignRow, len(bb.Items))
 	itemDepth := depth + 1
-	indentWidth := itemDepth * 2
-	var run []alignCandidate
-	flushRun := func() {
-		applyAlignedRun(run, itemDepth, pads)
-		run = run[:0]
-	}
 
 	for i, child := range bb.Items {
 		lead := parseLeadingTrivia(leadingTriviaOfItem(child))
 		leads[i] = lead
 		attr, ok := child.(*Attribute)
 		if !ok {
-			flushRun()
+			rows[i] = alignRow{skip: true}
 			continue
 		}
-		comments := attributePreComments(attr, lead)
-		var commaLead []commentLine
-		var commaTrail string
-		if i < len(bb.Commas) && !bb.Commas[i].IsZero() {
-			commaLead = parseLeadingTrivia(bb.Commas[i].Leading).comments
-			commaTrail = extractTrailingComment(bb.Commas[i].Trailing)
+		var comma Token
+		if i < len(bb.Commas) {
+			comma = bb.Commas[i]
 		}
-		if len(commaLead) > 0 {
-			comments = appendComments(comments, commaLead)
-		}
-		valTrail := trailingCommentOfExpr(attr.Value)
-		inlineComment := commaTrail
-		if valTrail != "" {
-			if inlineComment == "" {
-				inlineComment = valTrail
-			} else {
-				comments = appendComments(comments, []commentLine{{text: valTrail}})
-			}
-		}
+		comments, inlineComment := mergeCommaAndTrailingComments(attributePreComments(attr, lead), trailingCommentOfExpr(attr.Value), comma)
 		attrPrepared[i] = preparedBodyAttr{
 			comments:      comments,
 			inlineComment: inlineComment,
 		}
-
-		keyLen := utf8.RuneCountInString(formatKeyToken(attr.Key))
-		if !exprFormatsSingleLine(attr.Value, indentWidth+keyLen+3) {
-			flushRun()
-			continue
+		rows[i] = alignRow{
+			expr:          attr.Value,
+			keyLen:        utf8.RuneCountInString(formatKeyToken(attr.Key)),
+			inlineComment: inlineComment,
+			breaksRun:     lead.hasBlankBefore || len(comments) > 0,
 		}
-		if len(run) > 0 && (lead.hasBlankBefore || len(comments) > 0) {
-			flushRun()
-		}
-		run = append(run, alignCandidate{idx: i, keyLen: keyLen, expr: attr.Value})
 	}
-	flushRun()
-
-	commentPads := make([]int, len(bb.Items))
-	var cRun []commentAlignCandidate
-	flushCRun := func() {
-		applyCommentAlignRun(cRun, commentPads)
-		cRun = cRun[:0]
-	}
-	for i, child := range bb.Items {
-		attr, ok := child.(*Attribute)
-		if !ok {
-			flushCRun()
-			continue
-		}
-		p := attrPrepared[i]
-		if p.inlineComment == "" {
-			flushCRun()
-			continue
-		}
-		keyLen := utf8.RuneCountInString(formatKeyToken(attr.Key))
-		valCol := indentWidth + keyLen + pads[i] + 3
-		valW, single := exprSingleLineWidth(attr.Value, valCol)
-		if !single {
-			flushCRun()
-			continue
-		}
-		if len(cRun) > 0 && (leads[i].hasBlankBefore || len(p.comments) > 0) {
-			flushCRun()
-		}
-		cRun = append(cRun, commentAlignCandidate{idx: i, codeWidth: keyLen + pads[i] + 3 + valW})
-	}
-	flushCRun()
+	pads, commentPads := alignRows(rows, itemDepth)
 
 	for i, child := range bb.Items {
 		childLead := leads[i]
@@ -989,62 +972,29 @@ func (f *formatter) formatList(list *ListExpr, depth int) {
 		inlineComment string
 	}
 	prepared := make([]preparedListElem, len(list.Elements))
-	commentPads := make([]int, len(list.Elements))
+	rows := make([]alignRow, len(list.Elements))
 	elemDepth := depth + 1
-	elemIndent := elemDepth * 2
-	var cRun []commentAlignCandidate
-	flushCRun := func() {
-		applyCommentAlignRun(cRun, commentPads)
-		cRun = cRun[:0]
-	}
 
 	for i, elem := range list.Elements {
 		elemLead := parseLeadingTrivia(firstLeadingOfExpr(elem))
-		var commaLead parsedLeading
-		var commaTrail string
+		var comma Token
 		if i < len(list.Commas) {
-			commaLead = parseLeadingTrivia(list.Commas[i].Leading)
-			commaTrail = extractTrailingComment(list.Commas[i].Trailing)
+			comma = list.Commas[i]
 		}
-		elemTrail := trailingCommentOfExpr(elem)
-
-		// Preserve all comments idempotently: if both elemTrail and commaTrail
-		// exist (only possible on unusual multiline comma placement), hoist
-		// elemTrail above the element and keep commaTrail after ','.
-		comments := elemLead.comments
-		if len(commaLead.comments) > 0 {
-			comments = appendComments(comments, commaLead.comments)
-		}
-		inlineComment := commaTrail
-		if elemTrail != "" {
-			if inlineComment == "" {
-				inlineComment = elemTrail
-			} else {
-				comments = appendComments(comments, []commentLine{{text: elemTrail}})
-			}
-		}
-
+		comments, inlineComment := mergeCommaAndTrailingComments(elemLead.comments, trailingCommentOfExpr(elem), comma)
 		prepared[i] = preparedListElem{
 			elemLead:      elemLead,
 			comments:      comments,
 			inlineComment: inlineComment,
 		}
-
-		if inlineComment == "" {
-			flushCRun()
-			continue
+		rows[i] = alignRow{
+			expr:          elem,
+			hasComma:      true,
+			inlineComment: inlineComment,
+			breaksRun:     elemLead.hasBlankBefore || len(comments) > 0,
 		}
-		valW, single := exprSingleLineWidth(elem, elemIndent)
-		if !single {
-			flushCRun()
-			continue
-		}
-		if len(cRun) > 0 && (elemLead.hasBlankBefore || len(comments) > 0) {
-			flushCRun()
-		}
-		cRun = append(cRun, commentAlignCandidate{idx: i, codeWidth: valW + 1}) // +1 for ','
 	}
-	flushCRun()
+	_, commentPads := alignRows(rows, elemDepth)
 
 	for i, elem := range list.Elements {
 		p := prepared[i]
@@ -1102,14 +1052,8 @@ func (f *formatter) formatObject(obj *ObjectExpr, depth int) {
 		keyStr        string
 	}
 	prepared := make([]preparedObjEntry, len(obj.Entries))
-	pads := make([]int, len(obj.Entries))
+	rows := make([]alignRow, len(obj.Entries))
 	entryDepth := depth + 1
-	indentWidth := entryDepth * 2
-	var run []alignCandidate
-	flushRun := func() {
-		applyAlignedRun(run, entryDepth, pads)
-		run = run[:0]
-	}
 
 	for i := range obj.Entries {
 		ent := &obj.Entries[i]
@@ -1120,23 +1064,7 @@ func (f *formatter) formatObject(obj *ObjectExpr, depth int) {
 			extractTrailingComment(ent.Equals.Trailing),
 			firstLeadingOfExpr(ent.Value),
 		)
-		commaLead := parseLeadingTrivia(ent.Comma.Leading)
-		if len(commaLead.comments) > 0 {
-			extra = append(extra, commaLead.comments...)
-		}
-
-		valTrail := trailingCommentOfExpr(ent.Value)
-		commaTrail := extractTrailingComment(ent.Comma.Trailing)
-
-		comments := appendComments(keyLead.comments, extra)
-		inlineComment := commaTrail
-		if valTrail != "" {
-			if inlineComment == "" {
-				inlineComment = valTrail
-			} else {
-				comments = appendComments(comments, []commentLine{{text: valTrail}})
-			}
-		}
+		comments, inlineComment := mergeCommaAndTrailingComments(appendComments(keyLead.comments, extra), trailingCommentOfExpr(ent.Value), ent.Comma)
 		keyStr := formatKeyToken(ent.Key)
 		prepared[i] = preparedObjEntry{
 			keyLead:       keyLead,
@@ -1144,47 +1072,15 @@ func (f *formatter) formatObject(obj *ObjectExpr, depth int) {
 			inlineComment: inlineComment,
 			keyStr:        keyStr,
 		}
-
-		keyLen := utf8.RuneCountInString(keyStr)
-		if !exprFormatsSingleLine(ent.Value, indentWidth+keyLen+3) {
-			flushRun()
-			continue
+		rows[i] = alignRow{
+			expr:          ent.Value,
+			keyLen:        utf8.RuneCountInString(keyStr),
+			hasComma:      true,
+			inlineComment: inlineComment,
+			breaksRun:     keyLead.hasBlankBefore || len(comments) > 0,
 		}
-		if len(run) > 0 && (keyLead.hasBlankBefore || len(comments) > 0) {
-			flushRun()
-		}
-		run = append(run, alignCandidate{idx: i, keyLen: keyLen, expr: ent.Value})
 	}
-	flushRun()
-
-	// Compute Option B alignment for trailing '#' comments on consecutive
-	// single-line object entries.
-	commentPads := make([]int, len(obj.Entries))
-	var cRun []commentAlignCandidate
-	flushCRun := func() {
-		applyCommentAlignRun(cRun, commentPads)
-		cRun = cRun[:0]
-	}
-	for i := range obj.Entries {
-		ent := &obj.Entries[i]
-		p := prepared[i]
-		if p.inlineComment == "" {
-			flushCRun()
-			continue
-		}
-		keyLen := utf8.RuneCountInString(p.keyStr)
-		valCol := indentWidth + keyLen + pads[i] + 3
-		valW, single := exprSingleLineWidth(ent.Value, valCol)
-		if !single {
-			flushCRun()
-			continue
-		}
-		if len(cRun) > 0 && (p.keyLead.hasBlankBefore || len(p.comments) > 0) {
-			flushCRun()
-		}
-		cRun = append(cRun, commentAlignCandidate{idx: i, codeWidth: keyLen + pads[i] + 3 + valW + 1}) // +1 for ','
-	}
-	flushCRun()
+	pads, commentPads := alignRows(rows, entryDepth)
 
 	for i := range obj.Entries {
 		ent := &obj.Entries[i]
@@ -1255,23 +1151,11 @@ func (f *formatter) formatCall(call *CallExpr, depth int) {
 
 	for i, arg := range call.Args {
 		argLead := parseLeadingTrivia(firstLeadingOfExpr(arg))
-		var commaLead parsedLeading
-		var commaTrail string
+		var comma Token
 		if i < len(call.Commas) {
-			commaLead = parseLeadingTrivia(call.Commas[i].Leading)
-			commaTrail = extractTrailingComment(call.Commas[i].Trailing)
+			comma = call.Commas[i]
 		}
-		argTrail := trailingCommentOfExpr(arg)
-
-		comments := appendComments(argLead.comments, commaLead.comments)
-		inlineComment := commaTrail
-		if argTrail != "" {
-			if inlineComment == "" {
-				inlineComment = argTrail
-			} else {
-				comments = appendComments(comments, []commentLine{{text: argTrail}})
-			}
-		}
+		comments, inlineComment := mergeCommaAndTrailingComments(argLead.comments, trailingCommentOfExpr(arg), comma)
 
 		if i > 0 && argLead.hasBlankBefore {
 			f.writeByte('\n')

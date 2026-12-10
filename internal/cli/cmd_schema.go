@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -38,20 +37,9 @@ func runSchema(_ context.Context, args []string, ioCfg IO, gopts globalOpts) int
 	)
 	fs.Var(&descriptorSets, "descriptor-set", "protobuf FileDescriptorSet path")
 	fs.BoolVar(&jsonOut, "json", false, "emit structured JSON output")
-	diagFmtStr, colorStr := registerCommonDiagFlags(fs, gopts)
-
-	positionals, help, err := parseFlagsInterspersed(fs, args)
-	if help {
-		printSchemaUsage(ioCfg.Stdout)
-		return ExitOK
-	}
-	if err != nil {
-		return finishOutcome(usageErrorOutcome(err.Error(), "run 'ell schema --help' for usage"), ioCfg, gopts)
-	}
-
-	gopts, diagErr := resolveCommonDiagFlags(*diagFmtStr, *colorStr, gopts)
-	if diagErr != nil {
-		return finishOutcome(runOutcome{diags: []diag.Diagnostic{*diagErr}, usageErr: true}, ioCfg, gopts)
+	positionals, gopts, exitCode, done := parseSubcommand(fs, args, printSchemaUsage, ioCfg, gopts)
+	if done {
+		return exitCode
 	}
 
 	if len(positionals) == 0 {
@@ -124,14 +112,10 @@ func runSchemaList(reg *schema.SchemaRegistry, prefix string, jsonOut bool, ioCf
 				FilePath:   t.FilePath,
 			})
 		}
-		data, err := json.MarshalIndent(entries, "", "  ")
-		if err != nil {
-			return finishOutcome(runOutcome{
-				diags:    []diag.Diagnostic{{Code: CodeLocalIO, Severity: diag.SeverityError, Message: err.Error()}},
-				usageErr: true,
-			}, ioCfg, gopts)
+		data, jDiag := marshalIndentedJSON(entries, "schema list")
+		if jDiag != nil {
+			return finishOutcome(runOutcome{diags: []diag.Diagnostic{*jDiag}, usageErr: true}, ioCfg, gopts)
 		}
-		data = append(data, '\n')
 		_, _ = ioCfg.Stdout.Write(data)
 		return finishOutcome(runOutcome{}, ioCfg, gopts)
 	}
@@ -187,7 +171,7 @@ func runSchemaDescribe(reg *schema.SchemaRegistry, target string, jsonOut bool, 
 	}
 	if !ok {
 		d := diag.Diagnostic{
-			Code:     CodeSchemaNotFound,
+			Code:     codeSchemaNotFound,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("Envoy xDS v3 type %q not found in schema registry", target),
 			Hint:     "run 'ell schema list' to browse built-in types or pass --descriptor-set <file.pb> for custom extensions",
@@ -213,14 +197,10 @@ func runSchemaDescribe(reg *schema.SchemaRegistry, target string, jsonOut bool, 
 			Fields:              fields,
 			ELLSkeleton:         skeleton,
 		}
-		data, err := json.MarshalIndent(payload, "", "  ")
-		if err != nil {
-			return finishOutcome(runOutcome{
-				diags:    []diag.Diagnostic{{Code: CodeLocalIO, Severity: diag.SeverityError, Message: err.Error()}},
-				usageErr: true,
-			}, ioCfg, gopts)
+		data, jDiag := marshalIndentedJSON(payload, "schema describe")
+		if jDiag != nil {
+			return finishOutcome(runOutcome{diags: []diag.Diagnostic{*jDiag}, usageErr: true}, ioCfg, gopts)
 		}
-		data = append(data, '\n')
 		_, _ = ioCfg.Stdout.Write(data)
 		return finishOutcome(runOutcome{}, ioCfg, gopts)
 	}
@@ -372,23 +352,7 @@ func formatSingularProtoType(fd protoreflect.FieldDescriptor) string {
 }
 
 func isWrapperField(fd protoreflect.FieldDescriptor) bool {
-	if fd.IsList() || fd.IsMap() || fd.Kind() != protoreflect.MessageKind {
-		return false
-	}
-	switch fd.Message().FullName() {
-	case "google.protobuf.BoolValue",
-		"google.protobuf.Int32Value",
-		"google.protobuf.Int64Value",
-		"google.protobuf.UInt32Value",
-		"google.protobuf.UInt64Value",
-		"google.protobuf.FloatValue",
-		"google.protobuf.DoubleValue",
-		"google.protobuf.StringValue",
-		"google.protobuf.BytesValue":
-		return true
-	default:
-		return false
-	}
+	return !fd.IsList() && !fd.IsMap() && fd.Kind() == protoreflect.MessageKind && schema.IsWrapperType(fd.Message().FullName())
 }
 
 func buildELLSkeleton(fullName string, md protoreflect.MessageDescriptor, reg *schema.SchemaRegistry) string {

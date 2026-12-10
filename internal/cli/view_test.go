@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/envoy-little-lang/ell/internal/htmlview"
 	"github.com/envoy-little-lang/ell/internal/protodocs"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -81,7 +82,7 @@ cluster "backend" {
 				Stdout: &out,
 				Stderr: &errBuf,
 			})
-			if code != ExitOK {
+			if code != exitOK {
 				t.Fatalf("ell view --theme %s failed (exit %d): %s", themeName, code, errBuf.String())
 			}
 			got := out.String()
@@ -133,7 +134,7 @@ func TestViewCommandColorModesEnvLineNumbersAndErrors(t *testing.T) {
 		Stderr:      &errNever,
 		StdoutIsTTY: true,
 	})
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("ell view --color never exit %d: %s", code, errNever.String())
 	}
 	if strings.Contains(outNever.String(), "\x1b[") {
@@ -185,7 +186,7 @@ func TestViewCommandColorModesEnvLineNumbersAndErrors(t *testing.T) {
 		Stdin:  strings.NewReader("envoy_api = \"v3\"\n# hi\n"),
 		Stdout: &outNum,
 	})
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("ell view -n exit %d", code)
 	}
 	wantNum := "1 │ envoy_api = \"v3\"\n2 │ # hi\n"
@@ -196,7 +197,7 @@ func TestViewCommandColorModesEnvLineNumbersAndErrors(t *testing.T) {
 	// 5. --list-themes lists all themes.
 	var outList bytes.Buffer
 	code = Run(context.Background(), []string{"view", "--list-themes", "--color", "always"}, IO{Stdout: &outList})
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("--list-themes exit %d", code)
 	}
 	for _, name := range viewThemeOrder {
@@ -205,22 +206,22 @@ func TestViewCommandColorModesEnvLineNumbersAndErrors(t *testing.T) {
 		}
 	}
 
-	// 6. Unknown theme -> ExitUsage (2).
+	// 6. Unknown theme -> exitUsage (2).
 	var errBad bytes.Buffer
 	code = Run(context.Background(), []string{"view", "--theme", "neon_rainbow", gwPath}, IO{Stderr: &errBad})
-	if code != ExitUsage {
-		t.Errorf("unknown theme exit = %d, want %d", code, ExitUsage)
+	if code != exitUsage {
+		t.Errorf("unknown theme exit = %d, want %d", code, exitUsage)
 	}
 
-	// 7. Syntax error in input: still renders highlighted output (with error styling) and returns ExitError (1).
+	// 7. Syntax error in input: still renders highlighted output (with error styling) and returns exitError (1).
 	var outErr, errDiag bytes.Buffer
 	code = Run(context.Background(), []string{"view", "--color", "always"}, IO{
 		Stdin:  strings.NewReader("envoy_api = ;\n"),
 		Stdout: &outErr,
 		Stderr: &errDiag,
 	})
-	if code != ExitError {
-		t.Errorf("syntax error view exit = %d, want %d", code, ExitError)
+	if code != exitError {
+		t.Errorf("syntax error view exit = %d, want %d", code, exitError)
 	}
 	if stripANSI(outErr.String()) != "envoy_api = ;\n" {
 		t.Errorf("broken file view output not lossless: %q", stripANSI(outErr.String()))
@@ -232,7 +233,7 @@ func TestViewCommandColorModesEnvLineNumbersAndErrors(t *testing.T) {
 	// 8. Help documentation for `ell view --help`, `ell help view`, and `ell --help`.
 	for _, args := range [][]string{{"view", "--help"}, {"help", "view"}, {"--help"}} {
 		var hOut bytes.Buffer
-		if c := Run(context.Background(), args, IO{Stdout: &hOut}); c != ExitOK {
+		if c := Run(context.Background(), args, IO{Stdout: &hOut}); c != exitOK {
 			t.Fatalf("ell %v exit %d", args, c)
 		}
 		if !strings.Contains(hOut.String(), "view") {
@@ -338,7 +339,7 @@ secret "tls_cert" {
 		Stdout: &stdout,
 		Stderr: &stderr,
 	})
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("ell view --html exit %d: %s", code, stderr.String())
 	}
 	if stdout.Len() != 0 {
@@ -463,7 +464,7 @@ secret "tls_cert" {
 	if jEnd < 0 {
 		t.Fatalf("unterminated backrefs JSON script")
 	}
-	var payload map[string]htmlBackrefGroup
+	var payload map[string]cliBackrefGroup
 	if err := json.Unmarshal([]byte(doc[jStart:jStart+jEnd]), &payload); err != nil {
 		t.Fatalf("invalid backrefs JSON: %v", err)
 	}
@@ -508,7 +509,7 @@ secret "tls_cert" {
 func TestViewHTMLOnRealEgressAndIngressConfigs(t *testing.T) {
 	egressPath := filepath.Join("..", "..", "test", "conformance", "corpus", "tier_c_control_plane", "egress_bootstrap.yaml")
 	var ellOut, ellErr bytes.Buffer
-	if c := Run(context.Background(), []string{"decompile", egressPath}, IO{Stdout: &ellOut, Stderr: &ellErr}); c != ExitOK {
+	if c := Run(context.Background(), []string{"decompile", egressPath}, IO{Stdout: &ellOut, Stderr: &ellErr}); c != exitOK {
 		t.Fatalf("decompile egress failed: %s", ellErr.String())
 	}
 
@@ -517,7 +518,7 @@ func TestViewHTMLOnRealEgressAndIngressConfigs(t *testing.T) {
 		Stdin:  bytes.NewReader(ellOut.Bytes()),
 		Stdout: &htmlOut,
 		Stderr: &htmlErr,
-	}); c != ExitOK {
+	}); c != exitOK {
 		t.Fatalf("view --html egress failed (exit %d): %s", c, htmlErr.String())
 	}
 	doc := htmlOut.String()
@@ -558,7 +559,7 @@ func TestViewHTMLOnRealEgressAndIngressConfigs(t *testing.T) {
 	}
 }
 
-func extractProtoDocsPayload(t *testing.T, htmlDoc string) *protodocs.DocIndex {
+func extractProtoDocsPayload(t *testing.T, htmlDoc string) *htmlview.DocsPayload {
 	t.Helper()
 	const openTag = `<script id="ell-protodocs" type="application/json">`
 	s := strings.Index(htmlDoc, openTag)
@@ -570,7 +571,7 @@ func extractProtoDocsPayload(t *testing.T, htmlDoc string) *protodocs.DocIndex {
 	if e < 0 {
 		t.Fatal("HTML missing closing </script> for #ell-protodocs")
 	}
-	idx, err := protodocs.UnmarshalJSON([]byte(htmlDoc[s : s+e]))
+	idx, err := htmlview.UnmarshalDocsPayload([]byte(htmlDoc[s : s+e]))
 	if err != nil {
 		t.Fatalf("invalid #ell-protodocs JSON: %v", err)
 	}
@@ -623,7 +624,7 @@ cluster "backend" {
 		Stdin:  strings.NewReader(sample),
 		Stdout: &out,
 		Stderr: &stderr,
-	}); c != ExitOK {
+	}); c != exitOK {
 		t.Fatalf("view --html failed (exit %d): %s", c, stderr.String())
 	}
 	doc := out.String()
@@ -744,7 +745,7 @@ func TestViewHTMLCustomDescriptorSetDocs(t *testing.T) {
 		Stdin:  strings.NewReader(sample),
 		Stdout: &out,
 		Stderr: &stderr,
-	}); c != ExitOK {
+	}); c != exitOK {
 		t.Fatalf("view --html --descriptor-set failed (exit %d): %s", c, stderr.String())
 	}
 	doc := out.String()

@@ -1,10 +1,11 @@
-package cli
+package htmlview
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"html"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -13,8 +14,8 @@ import (
 	"github.com/envoy-little-lang/ell/internal/syntax"
 )
 
-// diffHTMLOptions configures standalone HTML structural diff rendering.
-type diffHTMLOptions struct {
+// DiffOptions configures standalone HTML structural diff rendering.
+type DiffOptions struct {
 	LeftTitle           string
 	RightTitle          string
 	LeftFormat          string
@@ -257,10 +258,8 @@ func countItemDiffDeltas(it *elldiff.ItemDiff) (added, removed, modified int) {
 				modified += m
 			}
 			return added, removed, modified
-		case elldiff.ItemAttribute:
+		case elldiff.ItemAttribute, elldiff.ItemLetDecl:
 			return countExprDiffDeltas(it.ValueDiff)
-		case elldiff.ItemLetDecl:
-			return countExprDiffDeltas(it.LetDiff)
 		default:
 			return 0, 0, 1
 		}
@@ -666,11 +665,6 @@ func (lk lineKind) refChange() elldiff.ChangeKind {
 	}
 }
 
-type diffBackrefSlot struct {
-	offset int
-	defID  string
-}
-
 type diffHTMLRenderer struct {
 	syms            *diffSymbolIndex
 	docSess         *docSession
@@ -685,7 +679,7 @@ type diffHTMLRenderer struct {
 	removedLines    int
 	ctxStack        []string
 	attrKey         string
-	backrefSlots    []diffBackrefSlot
+	backrefSlots    []backrefSlot
 	emittedDefs     map[string]bool
 }
 
@@ -738,13 +732,7 @@ func (r *diffHTMLRenderer) writeEscapedSpanWithDoc(b *strings.Builder, class, te
 }
 
 func (r *diffHTMLRenderer) currentContext() string {
-	if len(r.ctxStack) == 0 {
-		return ""
-	}
-	if len(r.ctxStack) <= 3 {
-		return strings.Join(r.ctxStack, " › ")
-	}
-	return r.ctxStack[0] + " › … › " + r.ctxStack[len(r.ctxStack)-1]
+	return formatContextStack(r.ctxStack)
 }
 
 func (r *diffHTMLRenderer) claimDefID(d *diffDef) string {
@@ -779,7 +767,7 @@ func (r *diffHTMLRenderer) recordBackrefSlotAt(offset int, defID string) {
 	if defID == "" {
 		return
 	}
-	r.backrefSlots = append(r.backrefSlots, diffBackrefSlot{
+	r.backrefSlots = append(r.backrefSlots, backrefSlot{
 		offset: offset,
 		defID:  defID,
 	})
@@ -1219,20 +1207,20 @@ func computeLineOffset(leftNode, rightNode syntax.Node) (offset int, valid bool)
 // Balanced Fold Wrapper Helper
 // =============================================================================
 
-func (r *diffHTMLRenderer) writeFoldWrap(
-	lk lineKind,
-	headLineA, headLineB int,
-	closeLineA, closeLineB int,
-	indent int,
-	headPrefixHTML string,
-	openDelim, closeDelim string,
-	closeSuffixHTML string,
-	slotDefID string,
-	headExtraBefore func(), // optional line(s) emitted inside .fold-wrap before .fold-head (e.g., HeaderChanged removed line)
-	headLineKind lineKind,
-	closeLineKind lineKind,
-	emitBody func(),
-) {
+type foldSpec struct {
+	headLineA, headLineB   int
+	closeLineA, closeLineB int
+	indent                 int
+	headPrefixHTML         string
+	openDelim, closeDelim  string
+	closeSuffixHTML        string
+	slotDefID              string
+	headExtraBefore        func() // optional line(s) emitted inside .fold-wrap before .fold-head (e.g., HeaderChanged removed line)
+	headLineKind           lineKind
+	closeLineKind          lineKind
+}
+
+func (r *diffHTMLRenderer) writeFoldWrap(spec foldSpec, emitBody func()) {
 	depth := r.foldDepth
 	r.foldDepth++
 
@@ -1247,8 +1235,8 @@ func (r *diffHTMLRenderer) writeFoldWrap(
 	emitBody()
 	r.buf = parentBuf
 
-	hasAdded := headLineKind == lineAdded || closeLineKind == lineAdded || r.addedLines > addedBefore
-	hasRemoved := headLineKind == lineRemoved || closeLineKind == lineRemoved || headExtraBefore != nil || r.removedLines > removedBefore
+	hasAdded := spec.headLineKind == lineAdded || spec.closeLineKind == lineAdded || r.addedLines > addedBefore
+	hasRemoved := spec.headLineKind == lineRemoved || spec.closeLineKind == lineRemoved || spec.headExtraBefore != nil || r.removedLines > removedBefore
 	foldDiff := ""
 	switch {
 	case hasAdded && hasRemoved:
@@ -1264,9 +1252,9 @@ func (r *diffHTMLRenderer) writeFoldWrap(
 	if lineCount < 1 {
 		lineCount = 1
 	}
-	pillLabel := fmt.Sprintf("… %d lines %s", lineCount, closeDelim)
+	pillLabel := fmt.Sprintf("… %d lines %s", lineCount, spec.closeDelim)
 	if lineCount == 1 {
-		pillLabel = fmt.Sprintf("… 1 line %s", closeDelim)
+		pillLabel = fmt.Sprintf("… 1 line %s", spec.closeDelim)
 	}
 
 	r.buf.WriteString(`<div class="fold-wrap" data-depth="`)
@@ -1277,28 +1265,28 @@ func (r *diffHTMLRenderer) writeFoldWrap(
 	}
 	r.buf.WriteString(`">`)
 
-	if headExtraBefore != nil {
-		headExtraBefore()
+	if spec.headExtraBefore != nil {
+		spec.headExtraBefore()
 	}
 
 	// Open .fold-head
-	r.writeDiffLineOpen(headLineKind, "fold-head", headLineA, headLineB, false)
-	writeIndent(r.buf, indent)
-	r.buf.WriteString(headPrefixHTML)
+	r.writeDiffLineOpen(spec.headLineKind, "fold-head", spec.headLineA, spec.headLineB, false)
+	writeIndent(r.buf, spec.indent)
+	r.buf.WriteString(spec.headPrefixHTML)
 	r.buf.WriteString(`<button class="fold-btn" type="button" aria-expanded="true" title="Toggle fold (click)">▾</button><span class="tok-punct">`)
-	r.buf.WriteString(html.EscapeString(openDelim))
+	r.buf.WriteString(html.EscapeString(spec.openDelim))
 	r.buf.WriteString(`</span><button class="fold-pill" type="button" title="Expand section">`)
 	r.buf.WriteString(html.EscapeString(pillLabel))
 	r.buf.WriteString(`</button>`)
-	if slotDefID != "" {
-		r.recordBackrefSlotAt(r.buf.Len(), slotDefID)
+	if spec.slotDefID != "" {
+		r.recordBackrefSlotAt(r.buf.Len(), spec.slotDefID)
 	}
 	r.buf.WriteString(`</div><div class="fold-body">`)
 
 	bodyOffset := r.buf.Len()
 	// Shift offsets of backref slots recorded inside childBuf.
 	slotEnd := len(r.backrefSlots)
-	if slotDefID != "" {
+	if spec.slotDefID != "" {
 		slotEnd-- // exclude the header slot we just appended
 	}
 	for i := slotBase; i < slotEnd; i++ {
@@ -1308,12 +1296,12 @@ func (r *diffHTMLRenderer) writeFoldWrap(
 	r.buf.WriteString(`</div>`)
 
 	// Emit .fold-close
-	r.writeDiffLineOpen(closeLineKind, "fold-close", closeLineA, closeLineB, false)
-	writeIndent(r.buf, indent)
+	r.writeDiffLineOpen(spec.closeLineKind, "fold-close", spec.closeLineA, spec.closeLineB, false)
+	writeIndent(r.buf, spec.indent)
 	r.buf.WriteString(`<span class="tok-punct">`)
-	r.buf.WriteString(html.EscapeString(closeDelim))
+	r.buf.WriteString(html.EscapeString(spec.closeDelim))
 	r.buf.WriteString(`</span>`)
-	r.buf.WriteString(closeSuffixHTML)
+	r.buf.WriteString(spec.closeSuffixHTML)
 	r.buf.WriteString(`</div></div>`)
 
 	r.foldDepth = depth
@@ -1376,257 +1364,241 @@ func (r *diffHTMLRenderer) renderItemDiff(it *elldiff.ItemDiff, depth int, inden
 	}
 }
 
+func (r *diffHTMLRenderer) renderModifiedItemFallback(it *elldiff.ItemDiff, depth, indent int, allowHunk bool, suffixHTML string) {
+	r.openNodeDiv(elldiff.Modified, allowHunk, "")
+	if it.LeftItem != nil {
+		r.renderCSTItem(it.LeftItem, nil, lineRemoved, it.LeftItem.NodeSpan().Start.Line, 0, 0, false, depth, indent, nil, suffixHTML)
+	}
+	if it.RightItem != nil {
+		r.renderCSTItem(it.RightItem, nil, lineAdded, 0, it.RightItem.NodeSpan().Start.Line, 0, false, depth, indent, nil, suffixHTML)
+	}
+	r.closeNodeDiv()
+}
+
 func (r *diffHTMLRenderer) renderModifiedItem(it *elldiff.ItemDiff, depth int, indent int, allowHunk bool, suffixHTML string) {
 	switch it.Kind {
 	case elldiff.ItemAttribute:
-		la, okL := it.LeftItem.(*syntax.Attribute)
-		ra, okR := it.RightItem.(*syntax.Attribute)
-		if !okL || !okR {
-			r.openNodeDiv(elldiff.Modified, allowHunk, "")
-			if it.LeftItem != nil {
-				r.renderCSTItem(it.LeftItem, nil, lineRemoved, it.LeftItem.NodeSpan().Start.Line, 0, 0, false, depth, indent, nil, suffixHTML)
-			}
-			if it.RightItem != nil {
-				r.renderCSTItem(it.RightItem, nil, lineAdded, 0, it.RightItem.NodeSpan().Start.Line, 0, false, depth, indent, nil, suffixHTML)
-			}
-			r.closeNodeDiv()
-			return
-		}
-		def := r.syms.itemDef[it]
-		if def == nil {
-			def = r.syms.attrDef[ra]
-		}
-		refKind := refKindForAttrKey(ra.KeyName())
-		if refKind == strRefNone && r.inStringValType && ra.KeyName() == "value" {
-			refKind = strRefFilterChain
-		}
+		r.renderModifiedAttribute(it, depth, indent, allowHunk, suffixHTML)
+	case elldiff.ItemLetDecl:
+		r.renderModifiedLetDecl(it, depth, indent, allowHunk, suffixHTML)
+	case elldiff.ItemBlock:
+		r.renderModifiedBlock(it, depth, indent, allowHunk, suffixHTML)
+	default:
+		r.renderModifiedItemFallback(it, depth, indent, allowHunk, suffixHTML)
+	}
+}
 
-		vd := it.ValueDiff
-		if isAtomicModifiedExpr(vd) {
-			// Scalar / wholesale modified attribute (e.g. %type_alias entry or scalar attr):
-			// Attach unique defID on the enclosing .diff-node.diff-modified and splice backref badge once on B line.
-			defID := r.claimDefID(def)
-			anchorID := defID
-			if anchorID == "" {
-				anchorID = r.claimID(r.resolveItemDFAnchor(it, ra))
-			}
-			r.openNodeDiv(elldiff.Modified, allowHunk, anchorID)
-			prevKey := r.attrKey
-			r.attrKey = la.KeyName()
-			r.renderCSTAttribute(la, nil, lineRemoved, la.Span.Start.Line, 0, 0, false, depth, indent, "", "", suffixHTML)
-			r.attrKey = ra.KeyName()
-			r.renderCSTAttribute(ra, nil, lineAdded, 0, ra.Span.Start.Line, 0, false, depth, indent, "", defID, suffixHTML)
-			r.attrKey = prevKey
-			r.closeNodeDiv()
-			return
-		}
+func (r *diffHTMLRenderer) renderModifiedAttribute(it *elldiff.ItemDiff, depth, indent int, allowHunk bool, suffixHTML string) {
+	la, okL := it.LeftItem.(*syntax.Attribute)
+	ra, okR := it.RightItem.(*syntax.Attribute)
+	if !okL || !okR {
+		r.renderModifiedItemFallback(it, depth, indent, allowHunk, suffixHTML)
+		return
+	}
+	def := r.syms.itemDef[it]
+	if def == nil {
+		def = r.syms.attrDef[ra]
+	}
+	refKind := refKindForAttrKey(ra.KeyName())
+	if refKind == strRefNone && r.inStringValType && ra.KeyName() == "value" {
+		refKind = strRefFilterChain
+	}
 
-		// Container-modified attribute: keep single key = prefix on opening line and diff the container value.
-		r.openNodeDiv(elldiff.Modified, false, "")
+	vd := it.ValueDiff
+	if isAtomicModifiedExpr(vd) {
 		defID := r.claimDefID(def)
 		anchorID := defID
 		if anchorID == "" {
 			anchorID = r.claimID(r.resolveItemDFAnchor(it, ra))
 		}
+		r.openNodeDiv(elldiff.Modified, allowHunk, anchorID)
+		prevKey := r.attrKey
+		r.attrKey = la.KeyName()
+		r.renderCSTAttribute(la, nil, lineRemoved, la.Span.Start.Line, 0, 0, false, depth, indent, "", "", suffixHTML)
+		r.attrKey = ra.KeyName()
+		r.renderCSTAttribute(ra, nil, lineAdded, 0, ra.Span.Start.Line, 0, false, depth, indent, "", defID, suffixHTML)
+		r.attrKey = prevKey
+		r.closeNodeDiv()
+		return
+	}
+
+	r.openNodeDiv(elldiff.Modified, false, "")
+	defID := r.claimDefID(def)
+	anchorID := defID
+	if anchorID == "" {
+		anchorID = r.claimID(r.resolveItemDFAnchor(it, ra))
+	}
+	var pfx strings.Builder
+	r.writeInlineToken(&pfx, &ra.Key, roleKey, lineCtx, la.Span.Start.Line, ra.Span.Start.Line, anchorID, nil, "", "")
+	pfx.WriteByte(' ')
+	writeEscapedSpan(&pfx, "tok-punct", "=")
+	pfx.WriteByte(' ')
+	prevKey := r.attrKey
+	r.attrKey = ra.KeyName()
+	r.renderModifiedExpr(vd, indent, pfx.String(), suffixHTML, refKind, defID, allowHunk)
+	r.attrKey = prevKey
+	r.closeNodeDiv()
+}
+
+func (r *diffHTMLRenderer) renderModifiedLetDecl(it *elldiff.ItemDiff, depth, indent int, allowHunk bool, suffixHTML string) {
+	ll, okL := it.LeftItem.(*syntax.LetDecl)
+	rl, okR := it.RightItem.(*syntax.LetDecl)
+	if !okL || !okR {
+		r.renderModifiedItemFallback(it, depth, indent, allowHunk, suffixHTML)
+		return
+	}
+	def := r.syms.itemDef[it]
+	if def == nil {
+		def = r.syms.letDef[rl]
+	}
+	pushed := false
+	if it.VarName != "" {
+		r.ctxStack = append(r.ctxStack, "%let $"+it.VarName)
+		pushed = true
+	}
+	ld := it.ValueDiff
+	if isAtomicModifiedExpr(ld) {
+		defID := r.claimDefID(def)
+		r.openNodeDiv(elldiff.Modified, allowHunk, defID)
+		r.renderCSTLetDecl(ll, nil, lineRemoved, ll.Span.Start.Line, 0, 0, false, indent, "", "", suffixHTML)
+		r.renderCSTLetDecl(rl, nil, lineAdded, 0, rl.Span.Start.Line, 0, false, indent, "", defID, suffixHTML)
+		r.closeNodeDiv()
+	} else {
+		r.openNodeDiv(elldiff.Modified, false, "")
+		defID := r.claimDefID(def)
 		var pfx strings.Builder
-		r.writeInlineToken(&pfx, &ra.Key, roleKey, lineCtx, la.Span.Start.Line, ra.Span.Start.Line, anchorID, nil, "", "")
+		r.writeInlineToken(&pfx, &rl.Directive, roleDirective, lineCtx, ll.Span.Start.Line, rl.Span.Start.Line, defID, nil, "", "")
+		pfx.WriteByte(' ')
+		r.writeInlineToken(&pfx, &rl.Name, roleVarRef, lineCtx, ll.Span.Start.Line, rl.Span.Start.Line, "", nil, "", "")
 		pfx.WriteByte(' ')
 		writeEscapedSpan(&pfx, "tok-punct", "=")
 		pfx.WriteByte(' ')
 		prevKey := r.attrKey
-		r.attrKey = ra.KeyName()
-		r.renderModifiedExpr(vd, indent, pfx.String(), suffixHTML, refKind, defID, allowHunk)
+		r.attrKey = ""
+		r.renderModifiedExpr(ld, indent, pfx.String(), suffixHTML, strRefNone, defID, allowHunk)
 		r.attrKey = prevKey
 		r.closeNodeDiv()
+	}
+	if pushed {
+		r.ctxStack = r.ctxStack[:len(r.ctxStack)-1]
+	}
+}
 
-	case elldiff.ItemLetDecl:
-		ll, okL := it.LeftItem.(*syntax.LetDecl)
-		rl, okR := it.RightItem.(*syntax.LetDecl)
-		if !okL || !okR {
-			r.openNodeDiv(elldiff.Modified, allowHunk, "")
-			if it.LeftItem != nil {
-				r.renderCSTItem(it.LeftItem, nil, lineRemoved, it.LeftItem.NodeSpan().Start.Line, 0, 0, false, depth, indent, nil, suffixHTML)
-			}
-			if it.RightItem != nil {
-				r.renderCSTItem(it.RightItem, nil, lineAdded, 0, it.RightItem.NodeSpan().Start.Line, 0, false, depth, indent, nil, suffixHTML)
-			}
-			r.closeNodeDiv()
-			return
-		}
-		def := r.syms.itemDef[it]
-		if def == nil {
-			def = r.syms.letDef[rl]
-		}
-		pushed := false
-		if it.VarName != "" {
-			r.ctxStack = append(r.ctxStack, "%let $"+it.VarName)
-			pushed = true
-		}
-		ld := it.LetDiff
-		if isAtomicModifiedExpr(ld) {
-			// Modified scalar / wholesale-replaced %let:
-			// Attach unique id="<anchor>" on enclosing .diff-node.diff-modified, splice backref badge ONCE on B line.
-			defID := r.claimDefID(def)
-			r.openNodeDiv(elldiff.Modified, allowHunk, defID)
-			r.renderCSTLetDecl(ll, nil, lineRemoved, ll.Span.Start.Line, 0, 0, false, indent, "", "", suffixHTML)
-			r.renderCSTLetDecl(rl, nil, lineAdded, 0, rl.Span.Start.Line, 0, false, indent, "", defID, suffixHTML)
-			r.closeNodeDiv()
-		} else {
-			r.openNodeDiv(elldiff.Modified, false, "")
-			defID := r.claimDefID(def)
-			var pfx strings.Builder
-			r.writeInlineToken(&pfx, &rl.Directive, roleDirective, lineCtx, ll.Span.Start.Line, rl.Span.Start.Line, defID, nil, "", "")
-			pfx.WriteByte(' ')
-			r.writeInlineToken(&pfx, &rl.Name, roleVarRef, lineCtx, ll.Span.Start.Line, rl.Span.Start.Line, "", nil, "", "")
-			pfx.WriteByte(' ')
-			writeEscapedSpan(&pfx, "tok-punct", "=")
-			pfx.WriteByte(' ')
-			prevKey := r.attrKey
-			r.attrKey = ""
-			r.renderModifiedExpr(ld, indent, pfx.String(), suffixHTML, strRefNone, defID, allowHunk)
-			r.attrKey = prevKey
-			r.closeNodeDiv()
-		}
-		if pushed {
-			r.ctxStack = r.ctxStack[:len(r.ctxStack)-1]
-		}
+func (r *diffHTMLRenderer) renderModifiedBlock(it *elldiff.ItemDiff, depth, indent int, allowHunk bool, suffixHTML string) {
+	lb, okL := it.LeftItem.(*syntax.Block)
+	rb, okR := it.RightItem.(*syntax.Block)
+	if !okL || !okR {
+		r.renderModifiedItemFallback(it, depth, indent, allowHunk, suffixHTML)
+		return
+	}
+	def := r.syms.itemDef[it]
+	if def == nil {
+		def = r.syms.blockDef[rb]
+	}
 
-	case elldiff.ItemBlock:
-		lb, okL := it.LeftItem.(*syntax.Block)
-		rb, okR := it.RightItem.(*syntax.Block)
-		if !okL || !okR {
-			r.openNodeDiv(elldiff.Modified, allowHunk, "")
-			if it.LeftItem != nil {
-				r.renderCSTItem(it.LeftItem, nil, lineRemoved, it.LeftItem.NodeSpan().Start.Line, 0, 0, false, depth, indent, nil, suffixHTML)
-			}
-			if it.RightItem != nil {
-				r.renderCSTItem(it.RightItem, nil, lineAdded, 0, it.RightItem.NodeSpan().Start.Line, 0, false, depth, indent, nil, suffixHTML)
-			}
-			r.closeNodeDiv()
-			return
-		}
-		def := r.syms.itemDef[it]
-		if def == nil {
-			def = r.syms.blockDef[rb]
-		}
+	if isWholesaleBlockModified(it) {
+		r.openNodeDiv(elldiff.Modified, allowHunk, "")
+		r.renderCSTBlock(lb, nil, lineRemoved, lb.Span.Start.Line, 0, 0, false, depth, indent, nil, suffixHTML)
+		r.renderCSTBlock(rb, nil, lineAdded, 0, rb.Span.Start.Line, 0, false, depth, indent, def, suffixHTML)
+		r.closeNodeDiv()
+		return
+	}
 
-		// Wholesale replacement: BodyRef transition ($a -> $b, or $a <-> { ... }) or depth-guard cutoff.
-		if isWholesaleBlockModified(it) {
-			r.openNodeDiv(elldiff.Modified, allowHunk, "")
-			// Left block rendered as Removed (no defID); Right block rendered as Added (carries defID + backref slot).
-			r.renderCSTBlock(lb, nil, lineRemoved, lb.Span.Start.Line, 0, 0, false, depth, indent, nil, suffixHTML)
-			r.renderCSTBlock(rb, nil, lineAdded, 0, rb.Span.Start.Line, 0, false, depth, indent, def, suffixHTML)
-			r.closeNodeDiv()
-			return
-		}
-
-		// Modified block with empty body and HeaderChanged == true:
-		if it.HeaderChanged && len(it.Children) == 0 && len(lb.Items) == 0 && len(rb.Items) == 0 {
-			r.openNodeDiv(elldiff.Modified, false, "")
-			var oldHdr strings.Builder
-			r.writeBlockHeader(&oldHdr, lb, lineRemoved, lb.Span.Start.Line, 0, depth, "")
-			oldHdr.WriteString(` <span class="tok-punct">{}</span>`)
-			oldHdr.WriteString(suffixHTML)
-			r.emitSimpleLine(lineRemoved, lb.Span.Start.Line, 0, indent, oldHdr.String(), "", allowHunk)
-
-			defID := r.claimDefID(def)
-			anchorID := defID
-			if anchorID == "" {
-				anchorID = r.claimID(r.resolveItemDFAnchor(it, rb))
-			}
-			var newHdr strings.Builder
-			r.writeBlockHeader(&newHdr, rb, lineAdded, 0, rb.Span.Start.Line, depth, anchorID)
-			newHdr.WriteString(` <span class="tok-punct">{}</span>`)
-			newHdr.WriteString(suffixHTML)
-			r.emitSimpleLine(lineAdded, 0, rb.Span.Start.Line, indent, newHdr.String(), defID, false)
-			r.closeNodeDiv()
-			return
-		}
-
-		// Normal Modified block with Children (and possibly HeaderChanged == true):
+	if it.HeaderChanged && len(it.Children) == 0 && len(lb.Items) == 0 && len(rb.Items) == 0 {
 		r.openNodeDiv(elldiff.Modified, false, "")
+		var oldHdr strings.Builder
+		r.writeBlockHeader(&oldHdr, lb, lineRemoved, lb.Span.Start.Line, 0, depth, "")
+		oldHdr.WriteString(` <span class="tok-punct">{}</span>`)
+		oldHdr.WriteString(suffixHTML)
+		r.emitSimpleLine(lineRemoved, lb.Span.Start.Line, 0, indent, oldHdr.String(), "", allowHunk)
+
 		defID := r.claimDefID(def)
 		anchorID := defID
 		if anchorID == "" {
 			anchorID = r.claimID(r.resolveItemDFAnchor(it, rb))
 		}
-
-		headLK := lineCtx
-		headLA := lb.Span.Start.Line
-		headLB := rb.Span.Start.Line
-		var headExtra func()
-		if it.HeaderChanged {
-			headLK = lineAdded
-			headLA = 0
-			headExtra = func() {
-				var oldHdr strings.Builder
-				r.writeBlockHeader(&oldHdr, lb, lineRemoved, lb.Span.Start.Line, 0, depth, "")
-				oldHdr.WriteString(` <span class="tok-punct">{</span>`)
-				r.emitSimpleLine(lineRemoved, lb.Span.Start.Line, 0, indent, oldHdr.String(), "", allowHunk)
-			}
-		}
-
 		var newHdr strings.Builder
-		r.writeBlockHeader(&newHdr, rb, headLK, headLA, headLB, depth, anchorID)
-		newHdr.WriteByte(' ')
-
-		pushed := false
-		if first := firstBlockLabel(rb); first != "" {
-			r.ctxStack = append(r.ctxStack, rb.Type.Raw+" "+strconv.Quote(first))
-			pushed = true
-		} else if depth == 0 && rb.Type.Raw != "" {
-			r.ctxStack = append(r.ctxStack, rb.Type.Raw)
-			pushed = true
-		}
-		prevWeighted := r.inWeightedClus
-		if rb.Type.Raw == "weighted_clusters" {
-			r.inWeightedClus = true
-		}
-
-		closeLA := lb.RBrace.Span.End.Line
-		if closeLA == 0 {
-			closeLA = lb.Span.End.Line
-		}
-		closeLB := rb.RBrace.Span.End.Line
-		if closeLB == 0 {
-			closeLB = rb.Span.End.Line
-		}
-
-		r.writeFoldWrap(
-			lineCtx,
-			headLA, headLB,
-			closeLA, closeLB,
-			indent,
-			newHdr.String(),
-			"{", "}",
-			suffixHTML,
-			defID,
-			headExtra,
-			headLK,
-			lineCtx,
-			func() {
-				for _, ch := range it.Children {
-					r.renderItemDiff(ch, depth+1, indent+1, allowHunk, "")
-				}
-			},
-		)
-
-		r.inWeightedClus = prevWeighted
-		if pushed {
-			r.ctxStack = r.ctxStack[:len(r.ctxStack)-1]
-		}
+		r.writeBlockHeader(&newHdr, rb, lineAdded, 0, rb.Span.Start.Line, depth, anchorID)
+		newHdr.WriteString(` <span class="tok-punct">{}</span>`)
+		newHdr.WriteString(suffixHTML)
+		r.emitSimpleLine(lineAdded, 0, rb.Span.Start.Line, indent, newHdr.String(), defID, false)
 		r.closeNodeDiv()
-
-	default:
-		r.openNodeDiv(elldiff.Modified, allowHunk, "")
-		if it.LeftItem != nil {
-			r.renderCSTItem(it.LeftItem, nil, lineRemoved, it.LeftItem.NodeSpan().Start.Line, 0, 0, false, depth, indent, nil, suffixHTML)
-		}
-		if it.RightItem != nil {
-			r.renderCSTItem(it.RightItem, nil, lineAdded, 0, it.RightItem.NodeSpan().Start.Line, 0, false, depth, indent, nil, suffixHTML)
-		}
-		r.closeNodeDiv()
+		return
 	}
+
+	r.openNodeDiv(elldiff.Modified, false, "")
+	defID := r.claimDefID(def)
+	anchorID := defID
+	if anchorID == "" {
+		anchorID = r.claimID(r.resolveItemDFAnchor(it, rb))
+	}
+
+	headLK := lineCtx
+	headLA := lb.Span.Start.Line
+	headLB := rb.Span.Start.Line
+	var headExtra func()
+	if it.HeaderChanged {
+		headLK = lineAdded
+		headLA = 0
+		headExtra = func() {
+			var oldHdr strings.Builder
+			r.writeBlockHeader(&oldHdr, lb, lineRemoved, lb.Span.Start.Line, 0, depth, "")
+			oldHdr.WriteString(` <span class="tok-punct">{</span>`)
+			r.emitSimpleLine(lineRemoved, lb.Span.Start.Line, 0, indent, oldHdr.String(), "", allowHunk)
+		}
+	}
+
+	var newHdr strings.Builder
+	r.writeBlockHeader(&newHdr, rb, headLK, headLA, headLB, depth, anchorID)
+	newHdr.WriteByte(' ')
+
+	pushed := false
+	if first := firstBlockLabel(rb); first != "" {
+		r.ctxStack = append(r.ctxStack, rb.Type.Raw+" "+strconv.Quote(first))
+		pushed = true
+	} else if depth == 0 && rb.Type.Raw != "" {
+		r.ctxStack = append(r.ctxStack, rb.Type.Raw)
+		pushed = true
+	}
+	prevWeighted := r.inWeightedClus
+	if rb.Type.Raw == "weighted_clusters" {
+		r.inWeightedClus = true
+	}
+
+	closeLA := lb.RBrace.Span.End.Line
+	if closeLA == 0 {
+		closeLA = lb.Span.End.Line
+	}
+	closeLB := rb.RBrace.Span.End.Line
+	if closeLB == 0 {
+		closeLB = rb.Span.End.Line
+	}
+
+	r.writeFoldWrap(foldSpec{
+		headLineA:       headLA,
+		headLineB:       headLB,
+		closeLineA:      closeLA,
+		closeLineB:      closeLB,
+		indent:          indent,
+		headPrefixHTML:  newHdr.String(),
+		openDelim:       "{",
+		closeDelim:      "}",
+		closeSuffixHTML: suffixHTML,
+		slotDefID:       defID,
+		headExtraBefore: headExtra,
+		headLineKind:    headLK,
+		closeLineKind:   lineCtx,
+	}, func() {
+		for _, ch := range it.Children {
+			r.renderItemDiff(ch, depth+1, indent+1, allowHunk, "")
+		}
+	})
+
+	r.inWeightedClus = prevWeighted
+	if pushed {
+		r.ctxStack = r.ctxStack[:len(r.ctxStack)-1]
+	}
+	r.closeNodeDiv()
 }
 
 func (r *diffHTMLRenderer) writeBlockHeader(
@@ -1640,14 +1612,14 @@ func (r *diffHTMLRenderer) writeBlockHeader(
 	typeRole := roleBlockType
 	if blk.Type.Kind == syntax.TokenDirective {
 		typeRole = roleDirective
-	} else if isTypeKeywordBlock(blk.Type.Raw) {
+	} else if syntax.IsTypeKeywordBlock(blk.Type.Raw) {
 		typeRole = roleKeyword
 	}
 
 	r.writeInlineToken(b, &blk.Type, typeRole, lk, lineA, lineB, defID, nil, "", "")
 
 	lblRole := roleLabel
-	if isTypeKeywordBlock(blk.Type.Raw) {
+	if syntax.IsTypeKeywordBlock(blk.Type.Raw) {
 		lblRole = roleTypeName
 	}
 	for i := range blk.Labels {
@@ -1726,6 +1698,30 @@ func isAtomicModifiedExpr(ed *elldiff.ExprDiff) bool {
 	}
 }
 
+func (r *diffHTMLRenderer) buildCallInlinePrefix(
+	prefixHTML string,
+	callee *syntax.Token,
+	lk lineKind,
+	lineA, lineB int,
+	argCount int,
+	writeArg func(b *strings.Builder, idx int, argRef stringRefKind),
+) string {
+	var pfx strings.Builder
+	pfx.WriteString(prefixHTML)
+	r.writeInlineToken(&pfx, callee, roleFunction, lk, lineA, lineB, "", nil, "", "")
+	writeEscapedSpan(&pfx, "tok-punct", "(")
+	for i := 0; i < argCount; i++ {
+		argRef := strRefNone
+		if i == 0 && callee.Raw == "sds" {
+			argRef = strRefSecret
+		}
+		writeArg(&pfx, i, argRef)
+		writeEscapedSpan(&pfx, "tok-punct", ",")
+		pfx.WriteByte(' ')
+	}
+	return pfx.String()
+}
+
 func (r *diffHTMLRenderer) renderModifiedExpr(
 	ed *elldiff.ExprDiff,
 	indent int,
@@ -1745,28 +1741,20 @@ func (r *diffHTMLRenderer) renderModifiedExpr(
 			r.emitAtomicModifiedExpr(ed, indent, prefixHTML, suffixHTML, refKind, slotDefID, allowHunk)
 			return
 		}
-		r.writeFoldWrap(
-			lineCtx,
-			ll.Span.Start.Line, rl.Span.Start.Line,
-			ll.RBracket.Span.End.Line, rl.RBracket.Span.End.Line,
-			indent,
-			prefixHTML,
-			"[", "]",
-			suffixHTML,
-			slotDefID,
-			nil,
-			lineCtx,
-			lineCtx,
-			func() {
-				for i, el := range ed.Elements {
-					comma := ""
-					if i < len(ed.Elements)-1 {
-						comma = `<span class="tok-punct">,</span>`
-					}
-					r.renderExprDiffElement(el, indent+1, refKind, allowHunk, comma)
+		r.writeFoldWrap(foldSpec{
+			headLineA: ll.Span.Start.Line, headLineB: rl.Span.Start.Line,
+			closeLineA: ll.RBracket.Span.End.Line, closeLineB: rl.RBracket.Span.End.Line,
+			indent: indent, headPrefixHTML: prefixHTML, openDelim: "[", closeDelim: "]",
+			closeSuffixHTML: suffixHTML, slotDefID: slotDefID, headLineKind: lineCtx, closeLineKind: lineCtx,
+		}, func() {
+			for i, el := range ed.Elements {
+				comma := ""
+				if i < len(ed.Elements)-1 {
+					comma = `<span class="tok-punct">,</span>`
 				}
-			},
-		)
+				r.renderExprDiffElement(el, indent+1, refKind, allowHunk, comma)
+			}
+		})
 
 	case elldiff.ExprObject:
 		lo, okL := ed.LeftExpr.(*syntax.ObjectExpr)
@@ -1775,28 +1763,20 @@ func (r *diffHTMLRenderer) renderModifiedExpr(
 			r.emitAtomicModifiedExpr(ed, indent, prefixHTML, suffixHTML, refKind, slotDefID, allowHunk)
 			return
 		}
-		r.writeFoldWrap(
-			lineCtx,
-			lo.Span.Start.Line, ro.Span.Start.Line,
-			lo.RBrace.Span.End.Line, ro.RBrace.Span.End.Line,
-			indent,
-			prefixHTML,
-			"{", "}",
-			suffixHTML,
-			slotDefID,
-			nil,
-			lineCtx,
-			lineCtx,
-			func() {
-				for i, ent := range ed.Entries {
-					comma := ""
-					if i < len(ed.Entries)-1 {
-						comma = `<span class="tok-punct">,</span>`
-					}
-					r.renderObjectEntryDiff(ent, indent+1, allowHunk, comma)
+		r.writeFoldWrap(foldSpec{
+			headLineA: lo.Span.Start.Line, headLineB: ro.Span.Start.Line,
+			closeLineA: lo.RBrace.Span.End.Line, closeLineB: ro.RBrace.Span.End.Line,
+			indent: indent, headPrefixHTML: prefixHTML, openDelim: "{", closeDelim: "}",
+			closeSuffixHTML: suffixHTML, slotDefID: slotDefID, headLineKind: lineCtx, closeLineKind: lineCtx,
+		}, func() {
+			for i, ent := range ed.Entries {
+				comma := ""
+				if i < len(ed.Entries)-1 {
+					comma = `<span class="tok-punct">,</span>`
 				}
-			},
-		)
+				r.renderObjectEntryDiff(ent, indent+1, allowHunk, comma)
+			}
+		})
 
 	case elldiff.ExprBlockBody:
 		lb, okL := ed.LeftExpr.(*syntax.BlockBodyExpr)
@@ -1805,24 +1785,16 @@ func (r *diffHTMLRenderer) renderModifiedExpr(
 			r.emitAtomicModifiedExpr(ed, indent, prefixHTML, suffixHTML, refKind, slotDefID, allowHunk)
 			return
 		}
-		r.writeFoldWrap(
-			lineCtx,
-			lb.Span.Start.Line, rb.Span.Start.Line,
-			lb.RBrace.Span.End.Line, rb.RBrace.Span.End.Line,
-			indent,
-			prefixHTML,
-			"{", "}",
-			suffixHTML,
-			slotDefID,
-			nil,
-			lineCtx,
-			lineCtx,
-			func() {
-				for _, ch := range ed.Children {
-					r.renderItemDiff(ch, 1, indent+1, allowHunk, "")
-				}
-			},
-		)
+		r.writeFoldWrap(foldSpec{
+			headLineA: lb.Span.Start.Line, headLineB: rb.Span.Start.Line,
+			closeLineA: lb.RBrace.Span.End.Line, closeLineB: rb.RBrace.Span.End.Line,
+			indent: indent, headPrefixHTML: prefixHTML, openDelim: "{", closeDelim: "}",
+			closeSuffixHTML: suffixHTML, slotDefID: slotDefID, headLineKind: lineCtx, closeLineKind: lineCtx,
+		}, func() {
+			for _, ch := range ed.Children {
+				r.renderItemDiff(ch, 1, indent+1, allowHunk, "")
+			}
+		})
 
 	case elldiff.ExprInlineBlock:
 		li, okL := ed.LeftExpr.(*syntax.InlineBlockExpr)
@@ -1841,24 +1813,16 @@ func (r *diffHTMLRenderer) renderModifiedExpr(
 			r.inStringValType = true
 		}
 
-		r.writeFoldWrap(
-			lineCtx,
-			li.Span.Start.Line, ri.Span.Start.Line,
-			li.RBrace.Span.End.Line, ri.RBrace.Span.End.Line,
-			indent,
-			hdr.String(),
-			"{", "}",
-			suffixHTML,
-			slotDefID,
-			nil,
-			lineCtx,
-			lineCtx,
-			func() {
-				for _, ch := range ed.Children {
-					r.renderItemDiff(ch, 1, indent+1, allowHunk, "")
-				}
-			},
-		)
+		r.writeFoldWrap(foldSpec{
+			headLineA: li.Span.Start.Line, headLineB: ri.Span.Start.Line,
+			closeLineA: li.RBrace.Span.End.Line, closeLineB: ri.RBrace.Span.End.Line,
+			indent: indent, headPrefixHTML: hdr.String(), openDelim: "{", closeDelim: "}",
+			closeSuffixHTML: suffixHTML, slotDefID: slotDefID, headLineKind: lineCtx, closeLineKind: lineCtx,
+		}, func() {
+			for _, ch := range ed.Children {
+				r.renderItemDiff(ch, 1, indent+1, allowHunk, "")
+			}
+		})
 		r.inStringValType = prevStrVal
 
 	case elldiff.ExprCall:
@@ -1868,8 +1832,6 @@ func (r *diffHTMLRenderer) renderModifiedExpr(
 			r.emitAtomicModifiedExpr(ed, indent, prefixHTML, suffixHTML, refKind, slotDefID, allowHunk)
 			return
 		}
-		// Fast path for idiomatic `sds("cert", typed core.ConfigSource { ... })`:
-		// all args before the last are Unchanged and single-line, and the last arg is Modified & non-atomic.
 		lastIdx := len(ed.Args) - 1
 		canInlinePrefix := true
 		for i := 0; i < lastIdx; i++ {
@@ -1881,59 +1843,40 @@ func (r *diffHTMLRenderer) renderModifiedExpr(
 		}
 		lastArg := ed.Args[lastIdx]
 		if canInlinePrefix && lastArg != nil && lastArg.Change == elldiff.Modified && !isAtomicModifiedExpr(lastArg) {
-			var pfx strings.Builder
-			pfx.WriteString(prefixHTML)
-			r.writeInlineToken(&pfx, &rc.Callee, roleFunction, lineCtx, lc.Span.Start.Line, rc.Span.Start.Line, "", nil, "", "")
-			writeEscapedSpan(&pfx, "tok-punct", "(")
-			for i := 0; i < lastIdx; i++ {
-				argRef := strRefNone
-				if i == 0 && rc.Callee.Raw == "sds" {
-					argRef = strRefSecret
-				}
+			pfx := r.buildCallInlinePrefix(prefixHTML, &rc.Callee, lineCtx, lc.Span.Start.Line, rc.Span.Start.Line, lastIdx, func(b *strings.Builder, i int, argRef stringRefKind) {
 				la, lb := exprStartLines(ed.Args[i].LeftExpr, ed.Args[i].RightExpr)
-				r.writeInlineExpr(&pfx, ed.Args[i].RightExpr, lineCtx, la, lb, argRef)
-				writeEscapedSpan(&pfx, "tok-punct", ",")
-				pfx.WriteByte(' ')
-			}
+				r.writeInlineExpr(b, ed.Args[i].RightExpr, lineCtx, la, lb, argRef)
+			})
 			lastRef := strRefNone
 			if lastIdx == 0 && rc.Callee.Raw == "sds" {
 				lastRef = strRefSecret
 			}
 			callSuffix := `<span class="tok-punct">)</span>` + suffixHTML
-			r.renderModifiedExpr(lastArg, indent, pfx.String(), callSuffix, lastRef, slotDefID, allowHunk)
+			r.renderModifiedExpr(lastArg, indent, pfx, callSuffix, lastRef, slotDefID, allowHunk)
 			return
 		}
 
-		// General multi-arg modified CallExpr: fold on `callee(` ... `)`.
 		var hdr strings.Builder
 		hdr.WriteString(prefixHTML)
 		r.writeInlineToken(&hdr, &rc.Callee, roleFunction, lineCtx, lc.Span.Start.Line, rc.Span.Start.Line, "", nil, "", "")
-		r.writeFoldWrap(
-			lineCtx,
-			lc.Span.Start.Line, rc.Span.Start.Line,
-			lc.RParen.Span.End.Line, rc.RParen.Span.End.Line,
-			indent,
-			hdr.String(),
-			"(", ")",
-			suffixHTML,
-			slotDefID,
-			nil,
-			lineCtx,
-			lineCtx,
-			func() {
-				for i, arg := range ed.Args {
-					argRef := strRefNone
-					if i == 0 && rc.Callee.Raw == "sds" {
-						argRef = strRefSecret
-					}
-					comma := ""
-					if i < len(ed.Args)-1 {
-						comma = `<span class="tok-punct">,</span>`
-					}
-					r.renderExprDiffElement(arg, indent+1, argRef, allowHunk, comma)
+		r.writeFoldWrap(foldSpec{
+			headLineA: lc.Span.Start.Line, headLineB: rc.Span.Start.Line,
+			closeLineA: lc.RParen.Span.End.Line, closeLineB: rc.RParen.Span.End.Line,
+			indent: indent, headPrefixHTML: hdr.String(), openDelim: "(", closeDelim: ")",
+			closeSuffixHTML: suffixHTML, slotDefID: slotDefID, headLineKind: lineCtx, closeLineKind: lineCtx,
+		}, func() {
+			for i, arg := range ed.Args {
+				argRef := strRefNone
+				if i == 0 && rc.Callee.Raw == "sds" {
+					argRef = strRefSecret
 				}
-			},
-		)
+				comma := ""
+				if i < len(ed.Args)-1 {
+					comma = `<span class="tok-punct">,</span>`
+				}
+				r.renderExprDiffElement(arg, indent+1, argRef, allowHunk, comma)
+			}
+		})
 
 	default:
 		r.emitAtomicModifiedExpr(ed, indent, prefixHTML, suffixHTML, refKind, slotDefID, allowHunk)
@@ -2280,26 +2223,17 @@ func (r *diffHTMLRenderer) renderCSTBlock(
 	}
 
 	closeLA, closeLB := r.closeLinesFor(blk, leftPeer, blk.RBrace, lk, lineOff, hasOff)
-	r.writeFoldWrap(
-		lk,
-		lineA, lineB,
-		closeLA, closeLB,
-		indent,
-		hdr.String(),
-		"{", "}",
-		suffixHTML,
-		defID,
-		nil,
-		lk,
-		lk,
-		func() {
-			for _, child := range blk.Items {
-				r.emitLeadingComments(child, child, lk, lineOff, hasOff, indent+1, false)
-				cla, clb := r.childLinesFor(child, lk, lineOff, hasOff)
-				r.renderCSTItem(child, nil, lk, cla, clb, lineOff, hasOff, depth+1, indent+1, nil, "")
-			}
-		},
-	)
+	r.writeFoldWrap(foldSpec{
+		headLineA: lineA, headLineB: lineB, closeLineA: closeLA, closeLineB: closeLB,
+		indent: indent, headPrefixHTML: hdr.String(), openDelim: "{", closeDelim: "}",
+		closeSuffixHTML: suffixHTML, slotDefID: defID, headLineKind: lk, closeLineKind: lk,
+	}, func() {
+		for _, child := range blk.Items {
+			r.emitLeadingComments(child, child, lk, lineOff, hasOff, indent+1, false)
+			cla, clb := r.childLinesFor(child, lk, lineOff, hasOff)
+			r.renderCSTItem(child, nil, lk, cla, clb, lineOff, hasOff, depth+1, indent+1, nil, "")
+		}
+	})
 
 	r.inWeightedClus = prevWeighted
 	if pushed {
@@ -2404,135 +2338,99 @@ func (r *diffHTMLRenderer) renderCSTExpr(
 
 	case *syntax.ConcatStringExpr:
 		closeLA, closeLB := r.closeLinesFor(e, leftPeer, e.RParen, lk, lineOff, hasOff)
-		r.writeFoldWrap(
-			lk,
-			lineA, lineB,
-			closeLA, closeLB,
-			indent,
-			prefixHTML,
-			"(", ")",
-			suffixHTML,
-			slotDefID,
-			nil,
-			lk,
-			lk,
-			func() {
-				for i := range e.Parts {
-					part := &e.Parts[i]
-					partDoc := r.docSess.Lookup(part).Single
-					pla, plb := 0, 0
-					if lk == lineRemoved {
-						pla = part.Span.Start.Line
-					} else if lk == lineAdded {
-						plb = part.Span.Start.Line
-					} else {
-						plb = part.Span.Start.Line
-						if hasOff && plb > 0 && plb+lineOff > 0 {
-							pla = plb + lineOff
-						}
-					}
-					if !strings.ContainsRune(part.Raw, '\n') {
-						var sb strings.Builder
-						r.writeEscapedSpanWithDoc(&sb, "tok-string", part.Raw, partDoc)
-						r.emitSimpleLine(lk, pla, plb, indent+1, sb.String(), "", false)
-					} else {
-						sub := strings.Split(part.Raw, "\n")
-						for j, s := range sub {
-							sla, slb := 0, 0
-							if pla > 0 {
-								sla = pla + j
-							}
-							if plb > 0 {
-								slb = plb + j
-							}
-							var sb strings.Builder
-							r.writeEscapedSpanWithDoc(&sb, "tok-string", s, partDoc)
-							ind := 0
-							if j == 0 {
-								ind = indent + 1
-							}
-							r.emitSimpleLine(lk, sla, slb, ind, sb.String(), "", false)
-						}
+		r.writeFoldWrap(foldSpec{
+			headLineA: lineA, headLineB: lineB, closeLineA: closeLA, closeLineB: closeLB,
+			indent: indent, headPrefixHTML: prefixHTML, openDelim: "(", closeDelim: ")",
+			closeSuffixHTML: suffixHTML, slotDefID: slotDefID, headLineKind: lk, closeLineKind: lk,
+		}, func() {
+			for i := range e.Parts {
+				part := &e.Parts[i]
+				partDoc := r.docSess.Lookup(part).Single
+				pla, plb := 0, 0
+				if lk == lineRemoved {
+					pla = part.Span.Start.Line
+				} else if lk == lineAdded {
+					plb = part.Span.Start.Line
+				} else {
+					plb = part.Span.Start.Line
+					if hasOff && plb > 0 && plb+lineOff > 0 {
+						pla = plb + lineOff
 					}
 				}
-			},
-		)
+				if !strings.ContainsRune(part.Raw, '\n') {
+					var sb strings.Builder
+					r.writeEscapedSpanWithDoc(&sb, "tok-string", part.Raw, partDoc)
+					r.emitSimpleLine(lk, pla, plb, indent+1, sb.String(), "", false)
+				} else {
+					sub := strings.Split(part.Raw, "\n")
+					for j, s := range sub {
+						sla, slb := 0, 0
+						if pla > 0 {
+							sla = pla + j
+						}
+						if plb > 0 {
+							slb = plb + j
+						}
+						var sb strings.Builder
+						r.writeEscapedSpanWithDoc(&sb, "tok-string", s, partDoc)
+						ind := 0
+						if j == 0 {
+							ind = indent + 1
+						}
+						r.emitSimpleLine(lk, sla, slb, ind, sb.String(), "", false)
+					}
+				}
+			}
+		})
 
 	case *syntax.ListExpr:
 		closeLA, closeLB := r.closeLinesFor(e, leftPeer, e.RBracket, lk, lineOff, hasOff)
-		r.writeFoldWrap(
-			lk,
-			lineA, lineB,
-			closeLA, closeLB,
-			indent,
-			prefixHTML,
-			"[", "]",
-			suffixHTML,
-			slotDefID,
-			nil,
-			lk,
-			lk,
-			func() {
-				for i, el := range e.Elements {
-					ela, elb := r.childLinesFor(el, lk, lineOff, hasOff)
-					comma := ""
-					if i < len(e.Elements)-1 {
-						comma = `<span class="tok-punct">,</span>`
-					}
-					r.renderCSTExpr(el, nil, lk, ela, elb, lineOff, hasOff, indent+1, "", comma, refKind, "", false)
+		r.writeFoldWrap(foldSpec{
+			headLineA: lineA, headLineB: lineB, closeLineA: closeLA, closeLineB: closeLB,
+			indent: indent, headPrefixHTML: prefixHTML, openDelim: "[", closeDelim: "]",
+			closeSuffixHTML: suffixHTML, slotDefID: slotDefID, headLineKind: lk, closeLineKind: lk,
+		}, func() {
+			for i, el := range e.Elements {
+				ela, elb := r.childLinesFor(el, lk, lineOff, hasOff)
+				comma := ""
+				if i < len(e.Elements)-1 {
+					comma = `<span class="tok-punct">,</span>`
 				}
-			},
-		)
+				r.renderCSTExpr(el, nil, lk, ela, elb, lineOff, hasOff, indent+1, "", comma, refKind, "", false)
+			}
+		})
 
 	case *syntax.ObjectExpr:
 		closeLA, closeLB := r.closeLinesFor(e, leftPeer, e.RBrace, lk, lineOff, hasOff)
-		r.writeFoldWrap(
-			lk,
-			lineA, lineB,
-			closeLA, closeLB,
-			indent,
-			prefixHTML,
-			"{", "}",
-			suffixHTML,
-			slotDefID,
-			nil,
-			lk,
-			lk,
-			func() {
-				for i := range e.Entries {
-					ent := &e.Entries[i]
-					ela, elb := r.childLinesFor(ent, lk, lineOff, hasOff)
-					comma := ""
-					if i < len(e.Entries)-1 {
-						comma = `<span class="tok-punct">,</span>`
-					}
-					r.renderCSTObjectEntry(ent, nil, lk, ela, elb, lineOff, hasOff, indent+1, comma)
+		r.writeFoldWrap(foldSpec{
+			headLineA: lineA, headLineB: lineB, closeLineA: closeLA, closeLineB: closeLB,
+			indent: indent, headPrefixHTML: prefixHTML, openDelim: "{", closeDelim: "}",
+			closeSuffixHTML: suffixHTML, slotDefID: slotDefID, headLineKind: lk, closeLineKind: lk,
+		}, func() {
+			for i := range e.Entries {
+				ent := &e.Entries[i]
+				ela, elb := r.childLinesFor(ent, lk, lineOff, hasOff)
+				comma := ""
+				if i < len(e.Entries)-1 {
+					comma = `<span class="tok-punct">,</span>`
 				}
-			},
-		)
+				r.renderCSTObjectEntry(ent, nil, lk, ela, elb, lineOff, hasOff, indent+1, comma)
+			}
+		})
 
 	case *syntax.BlockBodyExpr:
 		closeLA, closeLB := r.closeLinesFor(e, leftPeer, e.RBrace, lk, lineOff, hasOff)
-		r.writeFoldWrap(
-			lk,
-			lineA, lineB,
-			closeLA, closeLB,
-			indent,
-			prefixHTML,
-			"{", "}",
-			suffixHTML,
-			slotDefID,
-			nil,
-			lk,
-			lk,
-			func() {
-				for _, child := range e.Items {
-					r.emitLeadingComments(child, child, lk, lineOff, hasOff, indent+1, false)
-					cla, clb := r.childLinesFor(child, lk, lineOff, hasOff)
-					r.renderCSTItem(child, nil, lk, cla, clb, lineOff, hasOff, 1, indent+1, nil, "")
-				}
-			},
-		)
+		r.writeFoldWrap(foldSpec{
+			headLineA: lineA, headLineB: lineB, closeLineA: closeLA, closeLineB: closeLB,
+			indent: indent, headPrefixHTML: prefixHTML, openDelim: "{", closeDelim: "}",
+			closeSuffixHTML: suffixHTML, slotDefID: slotDefID, headLineKind: lk, closeLineKind: lk,
+		}, func() {
+			for _, child := range e.Items {
+				r.emitLeadingComments(child, child, lk, lineOff, hasOff, indent+1, false)
+				cla, clb := r.childLinesFor(child, lk, lineOff, hasOff)
+				r.renderCSTItem(child, nil, lk, cla, clb, lineOff, hasOff, 1, indent+1, nil, "")
+			}
+		})
 
 	case *syntax.InlineBlockExpr:
 		var hdr strings.Builder
@@ -2546,31 +2444,20 @@ func (r *diffHTMLRenderer) renderCSTExpr(
 		}
 
 		closeLA, closeLB := r.closeLinesFor(e, leftPeer, e.RBrace, lk, lineOff, hasOff)
-		r.writeFoldWrap(
-			lk,
-			lineA, lineB,
-			closeLA, closeLB,
-			indent,
-			hdr.String(),
-			"{", "}",
-			suffixHTML,
-			slotDefID,
-			nil,
-			lk,
-			lk,
-			func() {
-				for _, child := range e.Items {
-					r.emitLeadingComments(child, child, lk, lineOff, hasOff, indent+1, false)
-					cla, clb := r.childLinesFor(child, lk, lineOff, hasOff)
-					r.renderCSTItem(child, nil, lk, cla, clb, lineOff, hasOff, 1, indent+1, nil, "")
-				}
-			},
-		)
+		r.writeFoldWrap(foldSpec{
+			headLineA: lineA, headLineB: lineB, closeLineA: closeLA, closeLineB: closeLB,
+			indent: indent, headPrefixHTML: hdr.String(), openDelim: "{", closeDelim: "}",
+			closeSuffixHTML: suffixHTML, slotDefID: slotDefID, headLineKind: lk, closeLineKind: lk,
+		}, func() {
+			for _, child := range e.Items {
+				r.emitLeadingComments(child, child, lk, lineOff, hasOff, indent+1, false)
+				cla, clb := r.childLinesFor(child, lk, lineOff, hasOff)
+				r.renderCSTItem(child, nil, lk, cla, clb, lineOff, hasOff, 1, indent+1, nil, "")
+			}
+		})
 		r.inStringValType = prevStrVal
 
 	case *syntax.CallExpr:
-		// If all args before the last are single-line and the last arg is multi-line (e.g. sds("cert", typed ... { ... })),
-		// pass `callee(args..., ` as prefix and `)` + suffixHTML onto the last arg's fold-close!
 		lastIdx := len(e.Args) - 1
 		canInlinePrefix := lastIdx >= 0
 		for i := 0; i < lastIdx; i++ {
@@ -2580,19 +2467,9 @@ func (r *diffHTMLRenderer) renderCSTExpr(
 			}
 		}
 		if canInlinePrefix {
-			var pfx strings.Builder
-			pfx.WriteString(prefixHTML)
-			r.writeInlineToken(&pfx, &e.Callee, roleFunction, lk, lineA, lineB, "", nil, "", "")
-			writeEscapedSpan(&pfx, "tok-punct", "(")
-			for i := 0; i < lastIdx; i++ {
-				argRef := strRefNone
-				if i == 0 && e.Callee.Raw == "sds" {
-					argRef = strRefSecret
-				}
-				r.writeInlineExpr(&pfx, e.Args[i], lk, lineA, lineB, argRef)
-				writeEscapedSpan(&pfx, "tok-punct", ",")
-				pfx.WriteByte(' ')
-			}
+			pfx := r.buildCallInlinePrefix(prefixHTML, &e.Callee, lk, lineA, lineB, lastIdx, func(b *strings.Builder, i int, argRef stringRefKind) {
+				r.writeInlineExpr(b, e.Args[i], lk, lineA, lineB, argRef)
+			})
 			lastRef := strRefNone
 			if lastIdx == 0 && e.Callee.Raw == "sds" {
 				lastRef = strRefSecret
@@ -2602,42 +2479,32 @@ func (r *diffHTMLRenderer) renderCSTExpr(
 				leftLast = lc.Args[lastIdx]
 			}
 			callSuffix := `<span class="tok-punct">)</span>` + suffixHTML
-			r.renderCSTExpr(e.Args[lastIdx], leftLast, lk, lineA, lineB, lineOff, hasOff, indent, pfx.String(), callSuffix, lastRef, slotDefID, hunk)
+			r.renderCSTExpr(e.Args[lastIdx], leftLast, lk, lineA, lineB, lineOff, hasOff, indent, pfx, callSuffix, lastRef, slotDefID, hunk)
 			return
 		}
 
-		// General multi-line CallExpr: fold on `callee(` ... `)`.
 		var hdr strings.Builder
 		hdr.WriteString(prefixHTML)
 		r.writeInlineToken(&hdr, &e.Callee, roleFunction, lk, lineA, lineB, "", nil, "", "")
 		closeLA, closeLB := r.closeLinesFor(e, leftPeer, e.RParen, lk, lineOff, hasOff)
-		r.writeFoldWrap(
-			lk,
-			lineA, lineB,
-			closeLA, closeLB,
-			indent,
-			hdr.String(),
-			"(", ")",
-			suffixHTML,
-			slotDefID,
-			nil,
-			lk,
-			lk,
-			func() {
-				for i, arg := range e.Args {
-					argRef := strRefNone
-					if i == 0 && e.Callee.Raw == "sds" {
-						argRef = strRefSecret
-					}
-					ala, alb := r.childLinesFor(arg, lk, lineOff, hasOff)
-					comma := ""
-					if i < len(e.Args)-1 {
-						comma = `<span class="tok-punct">,</span>`
-					}
-					r.renderCSTExpr(arg, nil, lk, ala, alb, lineOff, hasOff, indent+1, "", comma, argRef, "", false)
+		r.writeFoldWrap(foldSpec{
+			headLineA: lineA, headLineB: lineB, closeLineA: closeLA, closeLineB: closeLB,
+			indent: indent, headPrefixHTML: hdr.String(), openDelim: "(", closeDelim: ")",
+			closeSuffixHTML: suffixHTML, slotDefID: slotDefID, headLineKind: lk, closeLineKind: lk,
+		}, func() {
+			for i, arg := range e.Args {
+				argRef := strRefNone
+				if i == 0 && e.Callee.Raw == "sds" {
+					argRef = strRefSecret
 				}
-			},
-		)
+				ala, alb := r.childLinesFor(arg, lk, lineOff, hasOff)
+				comma := ""
+				if i < len(e.Args)-1 {
+					comma = `<span class="tok-punct">,</span>`
+				}
+				r.renderCSTExpr(arg, nil, lk, ala, alb, lineOff, hasOff, indent+1, "", comma, argRef, "", false)
+			}
+		})
 
 	default:
 		var sb strings.Builder
@@ -2819,14 +2686,13 @@ func formatBackrefLineLabel(br diffBackref) string {
 	}
 }
 
-func spliceDiffBackrefBadges(rawCode string, slots []diffBackrefSlot, syms *diffSymbolIndex) string {
+func spliceDiffBackrefBadges(rawCode string, slots []backrefSlot, syms *diffSymbolIndex) string {
 	if len(slots) == 0 || syms == nil {
 		return rawCode
 	}
-	sorted := make([]diffBackrefSlot, len(slots))
-	copy(sorted, slots)
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].offset < sorted[j].offset
+	sorted := slices.Clone(slots)
+	slices.SortFunc(sorted, func(a, b backrefSlot) int {
+		return cmp.Compare(a.offset, b.offset)
 	})
 	var out strings.Builder
 	out.Grow(len(rawCode) + len(sorted)*120)
@@ -2877,13 +2743,7 @@ func spliceDiffBackrefBadges(rawCode string, slots []diffBackrefSlot, syms *diff
 			}
 			out.WriteString(`</a>`)
 		} else {
-			out.WriteString(`<button class="backref-badge" type="button" data-backrefs-for="`)
-			out.WriteString(html.EscapeString(slot.defID))
-			out.WriteString(`" aria-haspopup="true" aria-expanded="false" title="Show `)
-			out.WriteString(strconv.Itoa(len(refs)))
-			out.WriteString(` backreferences">← `)
-			out.WriteString(strconv.Itoa(len(refs)))
-			out.WriteString(` refs</button>`)
+			writeMultiBackrefBadge(&out, slot.defID, len(refs))
 		}
 	}
 	out.WriteString(rawCode[pos:])
@@ -2896,12 +2756,11 @@ func spliceDiffBackrefBadges(rawCode string, slots []diffBackrefSlot, syms *diff
 
 func buildDiffOutlineHTML(syms *diffSymbolIndex) string {
 	var b strings.Builder
-	catOrder := []string{"%type_alias", "%let", "bootstrap", "listener", "filter_chain", "route_config", "cluster", "endpoints", "secret"}
 	byCat := make(map[string][]diffOutlineEntry)
 	for _, ent := range syms.outline {
 		byCat[ent.category] = append(byCat[ent.category], ent)
 	}
-	for _, cat := range catOrder {
+	for _, cat := range outlineCategoryOrder {
 		entries := byCat[cat]
 		if len(entries) == 0 {
 			continue
@@ -2960,19 +2819,7 @@ func buildDiffOutlineHTML(syms *diffSymbolIndex) string {
 				b.WriteString(`</span>`)
 			}
 			if len(refs) > 0 {
-				b.WriteString(`<button class="ref-badge" type="button" data-toggle-refs="`)
-				b.WriteString(html.EscapeString(ent.anchor))
-				b.WriteString(`" data-refs-for="`)
-				b.WriteString(html.EscapeString(ent.anchor))
-				b.WriteString(`" aria-expanded="false" title="Toggle `)
-				b.WriteString(strconv.Itoa(len(refs)))
-				b.WriteString(` backreference`)
-				if len(refs) != 1 {
-					b.WriteByte('s')
-				}
-				b.WriteString(`">← `)
-				b.WriteString(strconv.Itoa(len(refs)))
-				b.WriteString(`</button>`)
+				writeOutlineRefToggleButton(&b, ent.anchor, len(refs))
 			}
 			b.WriteString(`</div>`)
 			if len(refs) > 0 {
@@ -3018,7 +2865,7 @@ func buildDiffOutlineHTML(syms *diffSymbolIndex) string {
 	return b.String()
 }
 
-func buildToolbarStatusHTML(diff *elldiff.DocumentDiff, opts diffHTMLOptions, symCount, linkCount int) string {
+func buildToolbarStatusHTML(diff *elldiff.DocumentDiff, opts DiffOptions, symCount, linkCount int) string {
 	var b strings.Builder
 	hasChanges := diff != nil && diff.HasChanges()
 	var stats elldiff.DiffStats
@@ -3066,7 +2913,10 @@ func buildToolbarStatusHTML(diff *elldiff.DocumentDiff, opts diffHTMLOptions, sy
 // Standalone HTML Document Assembly
 // =============================================================================
 
-func renderHTMLDiff(diff *elldiff.DocumentDiff, opts diffHTMLOptions) string {
+// RenderDiff renders a standalone interactive HTML structural diff document
+// with full/changes-only modes, collapsible sections, dataflow graph, and
+// Envoy protobuf documentation.
+func RenderDiff(diff *elldiff.DocumentDiff, opts DiffOptions) string {
 	if diff == nil {
 		diff = &elldiff.DocumentDiff{
 			LeftAliases:  make(map[string]string),
@@ -3081,10 +2931,7 @@ func renderHTMLDiff(diff *elldiff.DocumentDiff, opts diffHTMLOptions) string {
 	if rightTitle == "" {
 		rightTitle = "B"
 	}
-	themeName := opts.ThemeName
-	if _, ok := lookupViewTheme(themeName); !ok {
-		themeName = "dark"
-	}
+	themeName := normalizeThemeName(opts.ThemeName)
 
 	docs := opts.Docs
 	if docs == nil {
@@ -3129,20 +2976,6 @@ func renderHTMLDiff(diff *elldiff.DocumentDiff, opts diffHTMLOptions) string {
 		backrefJSONBytes = []byte("{}")
 	}
 
-	// Build theme selector options.
-	var themeOpts strings.Builder
-	for _, name := range viewThemeOrder {
-		themeOpts.WriteString(`<option value="`)
-		themeOpts.WriteString(html.EscapeString(name))
-		themeOpts.WriteByte('"')
-		if name == themeName {
-			themeOpts.WriteString(` selected`)
-		}
-		themeOpts.WriteByte('>')
-		themeOpts.WriteString(html.EscapeString(name))
-		themeOpts.WriteString(`</option>`)
-	}
-
 	lnClass := ""
 	if !opts.ShowLineNumbers {
 		lnClass = " hide-ln"
@@ -3168,397 +3001,8 @@ func renderHTMLDiff(diff *elldiff.DocumentDiff, opts diffHTMLOptions) string {
 
 	var doc strings.Builder
 	doc.Grow(len(codeHTML) + len(outlineHTML) + 18000)
-	doc.WriteString(`<!DOCTYPE html>
-<html lang="en" data-theme="`)
-	doc.WriteString(html.EscapeString(themeName))
-	doc.WriteString(`">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>`)
-	doc.WriteString(html.EscapeString(leftTitle))
-	doc.WriteString(` → `)
-	doc.WriteString(html.EscapeString(rightTitle))
-	doc.WriteString(` — ELL Diff</title>
-<style>
-:root {
-  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-  --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-}
-
-/* Themes */
-html[data-theme="dark"] {
-  --bg: #0f1419; --bg-panel: #151b23; --bg-elev: #1d2633; --border: #283344;
-  --fg: #e6edf3; --fg-muted: #8b949e; --accent: #58a6ff; --flash: rgba(88,166,255,0.28);
-  --tok-comment: #7d8590; --tok-directive: #ff7edb; --tok-var: #56d4dd;
-  --tok-block: #79c0ff; --tok-keyword: #d2a8ff; --tok-label: #f2cc60;
-  --tok-type-alias: #d4a373; --tok-type: #ffa657; --tok-key: #9cdcfe;
-  --tok-fn: #ffd580; --tok-string: #7ee787; --tok-number: #ff9e64;
-  --tok-unit: #ffb86c; --tok-bool: #ff7b72; --tok-enum: #d2a8ff;
-  --tok-punct: #8b949e; --tok-error: #ff5555;
-  --diff-add-bg: rgba(46,160,67,0.16); --diff-add-border: #3fb950; --diff-add-fg: #3fb950; --diff-add-gutter: rgba(46,160,67,0.28);
-  --diff-del-bg: rgba(248,81,73,0.16); --diff-del-border: #f85149; --diff-del-fg: #ff7b72; --diff-del-gutter: rgba(248,81,73,0.28);
-  --diff-mod-bg: rgba(163,113,247,0.18); --diff-mod-border: #a371f7; --diff-mod-fg: #d2a8ff;
-  --diff-mix-bg: rgba(163,113,247,0.18); --diff-mix-border: #a371f7; --diff-mix-fg: #d2a8ff; --diff-mix-gutter: rgba(163,113,247,0.30);
-}
-html[data-theme="light"] {
-  --bg: #ffffff; --bg-panel: #f6f8fa; --bg-elev: #eaeef2; --border: #d0d7de;
-  --fg: #1f2328; --fg-muted: #57606a; --accent: #0969da; --flash: rgba(9,105,218,0.18);
-  --tok-comment: #6e7781; --tok-directive: #8250df; --tok-var: #0e7490;
-  --tok-block: #0550ae; --tok-keyword: #8250df; --tok-label: #953800;
-  --tok-type-alias: #7c4d00; --tok-type: #bc4c00; --tok-key: #0a3069;
-  --tok-fn: #9a6700; --tok-string: #116329; --tok-number: #cf222e;
-  --tok-unit: #953800; --tok-bool: #a40e26; --tok-enum: #6639ba;
-  --tok-punct: #57606a; --tok-error: #cf222e;
-  --diff-add-bg: #e6ffec; --diff-add-border: #1a7f37; --diff-add-fg: #116329; --diff-add-gutter: #ccffd8;
-  --diff-del-bg: #ffebe9; --diff-del-border: #cf222e; --diff-del-fg: #a40e26; --diff-del-gutter: #ffd7d5;
-  --diff-mod-bg: #f5ecff; --diff-mod-border: #8250df; --diff-mod-fg: #6639ba;
-  --diff-mix-bg: #f5ecff; --diff-mix-border: #8250df; --diff-mix-fg: #6639ba; --diff-mix-gutter: #e8d5ff;
-}
-html[data-theme="monokai"] {
-  --bg: #272822; --bg-panel: #1e1f1c; --bg-elev: #3e3d32; --border: #49483e;
-  --fg: #f8f8f2; --fg-muted: #75715e; --accent: #66d9ef; --flash: rgba(102,217,239,0.25);
-  --tok-comment: #75715e; --tok-directive: #f92672; --tok-var: #fd971f;
-  --tok-block: #66d9ef; --tok-keyword: #f92672; --tok-label: #a6e22e;
-  --tok-type-alias: #66d9ef; --tok-type: #66d9ef; --tok-key: #f8f8f2;
-  --tok-fn: #a6e22e; --tok-string: #e6db74; --tok-number: #ae81ff;
-  --tok-unit: #ae81ff; --tok-bool: #ae81ff; --tok-enum: #fd971f;
-  --tok-punct: #a6a69c; --tok-error: #f92672;
-  --diff-add-bg: rgba(166,226,46,0.14); --diff-add-border: #a6e22e; --diff-add-fg: #a6e22e; --diff-add-gutter: rgba(166,226,46,0.24);
-  --diff-del-bg: rgba(249,38,114,0.16); --diff-del-border: #f92672; --diff-del-fg: #ff669d; --diff-del-gutter: rgba(249,38,114,0.28);
-  --diff-mod-bg: rgba(174,129,255,0.16); --diff-mod-border: #ae81ff; --diff-mod-fg: #c9a8ff;
-  --diff-mix-bg: rgba(174,129,255,0.16); --diff-mix-border: #ae81ff; --diff-mix-fg: #c9a8ff; --diff-mix-gutter: rgba(174,129,255,0.28);
-}
-html[data-theme="nord"] {
-  --bg: #2e3440; --bg-panel: #272c36; --bg-elev: #3b4252; --border: #434c5e;
-  --fg: #eceff4; --fg-muted: #7b88a1; --accent: #88c0d0; --flash: rgba(136,192,208,0.28);
-  --tok-comment: #616e88; --tok-directive: #b48ead; --tok-var: #81a1c1;
-  --tok-block: #88c0d0; --tok-keyword: #81a1c1; --tok-label: #ebcb8b;
-  --tok-type-alias: #88c0d0; --tok-type: #8fbcbb; --tok-key: #d8dee9;
-  --tok-fn: #8fbcbb; --tok-string: #a3be8c; --tok-number: #b48ead;
-  --tok-unit: #d08770; --tok-bool: #bf616a; --tok-enum: #b48ead;
-  --tok-punct: #81a1c1; --tok-error: #bf616a;
-  --diff-add-bg: rgba(163,190,140,0.17); --diff-add-border: #a3be8c; --diff-add-fg: #a3be8c; --diff-add-gutter: rgba(163,190,140,0.28);
-  --diff-del-bg: rgba(191,97,106,0.20); --diff-del-border: #bf616a; --diff-del-fg: #d9828b; --diff-del-gutter: rgba(191,97,106,0.32);
-  --diff-mod-bg: rgba(180,142,173,0.20); --diff-mod-border: #b48ead; --diff-mod-fg: #d0a9c9;
-  --diff-mix-bg: rgba(180,142,173,0.20); --diff-mix-border: #b48ead; --diff-mix-fg: #d0a9c9; --diff-mix-gutter: rgba(180,142,173,0.32);
-}
-html[data-theme="solarized"] {
-  --bg: #002b36; --bg-panel: #073642; --bg-elev: #0c4452; --border: #195363;
-  --fg: #93a1a1; --fg-muted: #657b83; --accent: #268bd2; --flash: rgba(38,139,210,0.3);
-  --tok-comment: #586e75; --tok-directive: #d33682; --tok-var: #cb4b16;
-  --tok-block: #268bd2; --tok-keyword: #859900; --tok-label: #b58900;
-  --tok-type-alias: #6c71c4; --tok-type: #b58900; --tok-key: #268bd2;
-  --tok-fn: #2aa198; --tok-string: #2aa198; --tok-number: #d33682;
-  --tok-unit: #cb4b16; --tok-bool: #dc322f; --tok-enum: #6c71c4;
-  --tok-punct: #839496; --tok-error: #dc322f;
-  --diff-add-bg: rgba(133,153,0,0.18); --diff-add-border: #859900; --diff-add-fg: #a6be00; --diff-add-gutter: rgba(133,153,0,0.30);
-  --diff-del-bg: rgba(220,50,47,0.18); --diff-del-border: #dc322f; --diff-del-fg: #f0605d; --diff-del-gutter: rgba(220,50,47,0.30);
-  --diff-mod-bg: rgba(108,113,196,0.22); --diff-mod-border: #6c71c4; --diff-mod-fg: #9ea3f0;
-  --diff-mix-bg: rgba(108,113,196,0.22); --diff-mix-border: #6c71c4; --diff-mix-fg: #9ea3f0; --diff-mix-gutter: rgba(108,113,196,0.34);
-}
-html[data-theme="ansi16"] {
-  --bg: #111111; --bg-panel: #1a1a1a; --bg-elev: #262626; --border: #333333;
-  --fg: #e5e5e5; --fg-muted: #808080; --accent: #3b8eea; --flash: rgba(59,142,234,0.3);
-  --tok-comment: #808080; --tok-directive: #d670d6; --tok-var: #29b8db;
-  --tok-block: #3b8eea; --tok-keyword: #d670d6; --tok-label: #e5e510;
-  --tok-type-alias: #e5e510; --tok-type: #f5f543; --tok-key: #11a8cd;
-  --tok-fn: #f5f543; --tok-string: #23d18b; --tok-number: #bc3fbc;
-  --tok-unit: #e5e510; --tok-bool: #f14c4c; --tok-enum: #d670d6;
-  --tok-punct: #cccccc; --tok-error: #f14c4c;
-  --diff-add-bg: rgba(35,209,139,0.16); --diff-add-border: #23d18b; --diff-add-fg: #23d18b; --diff-add-gutter: rgba(35,209,139,0.28);
-  --diff-del-bg: rgba(241,76,76,0.18); --diff-del-border: #f14c4c; --diff-del-fg: #ff6b6b; --diff-del-gutter: rgba(241,76,76,0.30);
-  --diff-mod-bg: rgba(188,63,188,0.20); --diff-mod-border: #d670d6; --diff-mod-fg: #e599e5;
-  --diff-mix-bg: rgba(188,63,188,0.20); --diff-mix-border: #d670d6; --diff-mix-fg: #e599e5; --diff-mix-gutter: rgba(188,63,188,0.32);
-}
-
-* { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--fg); font-family: var(--font-ui); }
-
-.app { display: flex; flex-direction: column; height: 100vh; }
-
-.toolbar {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  padding: 8px 14px; background: var(--bg-panel); border-bottom: 1px solid var(--border);
-  font-size: 13px; flex-shrink: 0;
-}
-.title { font-family: var(--font-mono); font-weight: 600; color: var(--fg); margin-right: 4px; }
-.title-arrow { color: var(--fg-muted); padding: 0 3px; }
-.meta { color: var(--fg-muted); font-size: 12px; margin-right: auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.stat-pills { display: inline-flex; align-items: center; gap: 4px; font-family: var(--font-mono); font-weight: 600; font-size: 11px; }
-.stat-pill { padding: 1px 6px; border-radius: 9px; border: 1px solid transparent; }
-.stat-del { color: var(--diff-del-fg); background: var(--diff-del-bg); border-color: var(--diff-del-border); }
-.stat-add { color: var(--diff-add-fg); background: var(--diff-add-bg); border-color: var(--diff-add-border); }
-.stat-mod { color: var(--diff-mod-fg); background: var(--diff-mod-bg); border-color: var(--diff-mod-border); }
-.meta-badge { padding: 1px 7px; border-radius: 9px; font-size: 11px; font-weight: 600; border: 1px solid var(--border); }
-.meta-equiv { color: var(--diff-add-fg); background: var(--diff-add-bg); border-color: var(--diff-add-border); }
-.meta-xds-diff { color: var(--diff-mod-fg); background: var(--diff-mod-bg); border-color: var(--diff-mod-border); }
-
-.mode-group { display: inline-flex; border-radius: 5px; overflow: hidden; border: 1px solid var(--border); }
-.mode-group button { border: none; border-radius: 0; padding: 4px 10px; }
-.mode-group button + button { border-left: 1px solid var(--border); }
-.mode-group button[aria-pressed="true"] {
-  background: var(--accent); color: #ffffff; font-weight: 600;
-}
-
-.toolbar button, .toolbar select {
-  background: var(--bg-elev); color: var(--fg); border: 1px solid var(--border);
-  border-radius: 5px; padding: 4px 9px; font-size: 12px; cursor: pointer; font-family: var(--font-ui);
-}
-.toolbar button:hover:not(:disabled), .toolbar select:hover { border-color: var(--accent); }
-.toolbar button:disabled { opacity: 0.4; cursor: default; }
-
-.workspace { display: flex; flex: 1; min-height: 0; overflow: hidden; }
-
-.sidebar {
-  width: 300px; flex-shrink: 0; background: var(--bg-panel); border-right: 1px solid var(--border);
-  display: flex; flex-direction: column; overflow: hidden;
-}
-.sidebar.hidden { display: none; }
-.sidebar-search { padding: 8px; border-bottom: 1px solid var(--border); }
-.sidebar-search input {
-  width: 100%; padding: 5px 8px; border-radius: 5px; border: 1px solid var(--border);
-  background: var(--bg); color: var(--fg); font-size: 12px; font-family: var(--font-mono);
-}
-.sidebar-search input:focus { outline: none; border-color: var(--accent); }
-.outline-list { overflow-y: auto; padding: 6px 0 24px; flex: 1; }
-.outline-group { margin-bottom: 10px; }
-.outline-heading {
-  padding: 4px 12px; font-size: 11px; font-weight: 700; text-transform: uppercase;
-  letter-spacing: 0.04em; color: var(--fg-muted); display: flex; justify-content: space-between;
-}
-.outline-count { opacity: 0.7; }
-.outline-row {
-  display: flex; align-items: center; gap: 4px; padding: 0 8px 0 6px;
-  border-left: 3px solid transparent;
-}
-.outline-row:hover { background: var(--bg-elev); border-left-color: var(--accent); }
-.outline-entry.diff-removed > .outline-row { border-left-color: var(--diff-del-border); background: var(--diff-del-bg); }
-.outline-entry.diff-removed > .outline-row .outline-name { color: var(--diff-del-fg); }
-.outline-entry.diff-added > .outline-row { border-left-color: var(--diff-add-border); background: var(--diff-add-bg); }
-.outline-entry.diff-added > .outline-row .outline-name { color: var(--diff-add-fg); }
-.outline-entry.diff-modified > .outline-row { border-left-color: var(--diff-mod-border); background: var(--diff-mod-bg); }
-.outline-entry.diff-modified > .outline-row .outline-name { color: var(--diff-mod-fg); }
-
-.diff-badge {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 15px; height: 15px; border-radius: 3px; font-family: var(--font-mono);
-  font-size: 11px; font-weight: 700; flex-shrink: 0;
-}
-.diff-badge-del { color: var(--diff-del-fg); background: var(--diff-del-gutter); }
-.diff-badge-add { color: var(--diff-add-fg); background: var(--diff-add-gutter); }
-.diff-badge-mod { color: var(--diff-mod-fg); background: var(--diff-mod-bg); }
-
-.outline-item {
-  display: flex; align-items: center; flex: 1; min-width: 0;
-  padding: 3px 4px; font-family: var(--font-mono); font-size: 12px;
-  color: var(--fg); text-decoration: none;
-}
-.outline-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.outline-delta {
-  display: inline-flex; gap: 3px; font-family: var(--font-mono); font-size: 10px;
-  font-weight: 600; flex-shrink: 0;
-}
-.delta-del { color: var(--diff-del-fg); }
-.delta-add { color: var(--diff-add-fg); }
-.delta-mod { color: var(--diff-mod-fg); }
-
-.ref-badge {
-  font-size: 10px; padding: 1px 6px; border-radius: 9px; background: var(--bg-elev);
-  color: var(--fg-muted); border: 1px solid var(--border); flex-shrink: 0;
-  cursor: pointer; font-family: var(--font-mono); line-height: 1.3;
-}
-.ref-badge:hover, .ref-badge[aria-expanded="true"] {
-  border-color: var(--accent); color: var(--accent);
-}
-.outline-backrefs {
-  display: none; margin: 2px 8px 6px 14px; padding-left: 8px;
-  border-left: 1px solid var(--border);
-}
-.outline-backrefs.open { display: block; }
-.backref-item {
-  display: flex; align-items: flex-start; gap: 6px; padding: 3px 6px; border-radius: 4px;
-  text-decoration: none; color: var(--fg); font-family: var(--font-mono); font-size: 11px;
-}
-.backref-item:hover { background: var(--bg-elev); }
-.backref-line { color: var(--accent); font-weight: 600; flex-shrink: 0; min-width: 4ch; }
-.backref-meta { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
-.backref-ctx { color: var(--fg-muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.backref-snip { color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-.br-diff {
-  display: inline-block; padding: 0 4px; border-radius: 3px; font-family: var(--font-mono);
-  font-size: 10px; font-weight: 700; flex-shrink: 0;
-}
-.br-diff-del { color: var(--diff-del-fg); background: var(--diff-del-gutter); }
-.br-diff-add { color: var(--diff-add-fg); background: var(--diff-add-gutter); }
-
-.code-pane { flex: 1; overflow: auto; padding: 10px 0 48px; }
-.ell-code {
-  margin: 0; font-family: var(--font-mono); font-size: 13px; line-height: 1.5;
-  white-space: pre; tab-size: 2; min-width: max-content;
-}
-
-.empty-changes-banner {
-  margin: 20px 24px; padding: 14px 18px; border-radius: 8px;
-  background: var(--bg-panel); border: 1px solid var(--border);
-  color: var(--fg); font-family: var(--font-ui); font-size: 13px;
-}
-.empty-changes-banner.hidden { display: none; }
-
-/* Diff rows & gutters */
-.diff-line {
-  display: block; padding-right: 18px; border-left: 3px solid transparent;
-  min-height: 1.5em;
-}
-.diff-line-removed {
-  background: var(--diff-del-bg); border-left-color: var(--diff-del-border);
-}
-.diff-line-added {
-  background: var(--diff-add-bg); border-left-color: var(--diff-add-border);
-}
-.diff-line-removed > .diff-sign { color: var(--diff-del-fg); background: var(--diff-del-gutter); font-weight: 700; }
-.diff-line-added > .diff-sign { color: var(--diff-add-fg); background: var(--diff-add-gutter); font-weight: 700; }
-.diff-line-ctx > .diff-sign { color: var(--fg-muted); }
-
-.ln {
-  display: inline-block; width: 4.2ch; padding-right: 0.7ch;
-  text-align: right; color: var(--fg-muted); opacity: 0.6;
-  border-right: 1px solid var(--border); user-select: none; -webkit-user-select: none;
-}
-.ln::before { content: attr(data-line); }
-.hide-ln .ln { display: none; }
-.diff-sign {
-  display: inline-block; width: 2.2ch; margin-right: 0.8ch; text-align: center;
-  user-select: none; -webkit-user-select: none;
-}
-
-/* Changes-Only filtering & reveal-on-jump */
-.changes-only .diff-node.diff-unchanged { display: none; }
-.changes-only .diff-node.diff-unchanged.force-visible { display: block; }
-
-/* Token colors */
-.tok-comment    { color: var(--tok-comment); font-style: italic; }
-.tok-directive  { color: var(--tok-directive); font-weight: 700; }
-.tok-var        { color: var(--tok-var); font-weight: 600; }
-.tok-block      { color: var(--tok-block); font-weight: 700; }
-.tok-keyword    { color: var(--tok-keyword); font-weight: 700; }
-.tok-label      { color: var(--tok-label); }
-.tok-type-alias { color: var(--tok-type-alias); }
-.tok-type       { color: var(--tok-type); }
-.tok-key        { color: var(--tok-key); }
-.tok-fn         { color: var(--tok-fn); }
-.tok-string     { color: var(--tok-string); }
-.tok-number     { color: var(--tok-number); }
-.tok-unit       { color: var(--tok-unit); }
-.tok-bool       { color: var(--tok-bool); font-weight: 700; }
-.tok-enum       { color: var(--tok-enum); }
-.tok-punct      { color: var(--tok-punct); }
-.tok-error      { color: var(--tok-error); font-weight: 700; text-decoration: wavy underline; }
-
-/* Cross-reference links & inline backreference badges */
-a.sym-ref {
-  text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 2px;
-  border-radius: 3px; cursor: pointer;
-}
-a.sym-ref:hover { text-decoration-style: solid; background: var(--flash); }
-a.sym-ref[data-target-diff="removed"] { text-decoration-color: var(--diff-del-border); }
-a.sym-ref[data-target-diff="added"] { text-decoration-color: var(--diff-add-border); }
-.sym-def { border-radius: 3px; transition: background 0.3s ease; }
-.jump-flash { background: var(--flash); outline: 2px solid var(--accent); border-radius: 3px; }
-.backref-badge {
-  display: inline-block; margin-left: 7px; padding: 0 6px; border-radius: 9px;
-  border: 1px solid var(--border); background: var(--bg-elev); color: var(--fg-muted);
-  font-family: var(--font-mono); font-size: 11px; line-height: 1.45; text-decoration: none;
-  cursor: pointer; vertical-align: baseline; user-select: none; -webkit-user-select: none;
-}
-.backref-badge:hover, .backref-badge[aria-expanded="true"] {
-  border-color: var(--accent); color: var(--accent); background: var(--bg-panel);
-}
-
-/* Floating backreferences popover */
-.backref-popover {
-  position: fixed; z-index: 1000; min-width: 300px; max-width: min(520px, calc(100vw - 24px));
-  max-height: 360px; display: flex; flex-direction: column;
-  background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35); overflow: hidden;
-}
-.backref-popover.hidden { display: none; }
-.backref-popover-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--bg-elev);
-  font-size: 12px; font-weight: 600; font-family: var(--font-mono);
-}
-.backref-popover-close {
-  border: none; background: transparent; color: var(--fg-muted); cursor: pointer;
-  font-size: 16px; line-height: 1; padding: 0 4px;
-}
-.backref-popover-close:hover { color: var(--fg); }
-.backref-popover-body { overflow-y: auto; padding: 6px; }
-.popover-ref {
-  display: flex; align-items: flex-start; gap: 8px; padding: 5px 8px; border-radius: 5px;
-  text-decoration: none; color: var(--fg); font-family: var(--font-mono); font-size: 12px;
-}
-.popover-ref:hover { background: var(--bg-elev); }
-
-/* Balanced block-level collapsible sections */
-.fold-btn {
-  display: inline-block; padding: 0 2px; margin: 0 1px 0 -2px; border: none; background: transparent;
-  color: var(--fg-muted); font-family: var(--font-mono); font-size: 11px; line-height: 1;
-  cursor: pointer; user-select: none; -webkit-user-select: none; transition: transform 0.12s ease;
-}
-.fold-btn:hover { color: var(--accent); }
-.fold-pill {
-  display: none; margin: 0 4px; padding: 0 6px; border-radius: 4px;
-  border: 1px solid var(--border); background: var(--bg-elev); color: var(--fg-muted);
-  font-family: var(--font-mono); font-size: 11px; cursor: pointer;
-  user-select: none; -webkit-user-select: none;
-}
-.fold-pill:hover { border-color: var(--accent); color: var(--fg); }
-.fold-wrap.collapsed > .fold-body,
-.fold-wrap.collapsed > .fold-close { display: none; }
-.fold-wrap.collapsed > .fold-head .fold-pill { display: inline-block; }
-.fold-wrap.collapsed > .fold-head .fold-btn { transform: rotate(-90deg); color: var(--accent); }
-.fold-wrap.collapsed[data-fold-diff="added"] > .fold-head {
-  background: var(--diff-add-bg); border-left-color: var(--diff-add-border);
-}
-.fold-wrap.collapsed[data-fold-diff="added"] > .fold-head > .diff-sign {
-  color: var(--diff-add-fg); background: var(--diff-add-gutter); font-weight: 700;
-}
-.fold-wrap.collapsed[data-fold-diff="added"] > .fold-head .fold-pill {
-  border-color: var(--diff-add-border); color: var(--diff-add-fg);
-}
-.fold-wrap.collapsed[data-fold-diff="removed"] > .fold-head {
-  background: var(--diff-del-bg); border-left-color: var(--diff-del-border);
-}
-.fold-wrap.collapsed[data-fold-diff="removed"] > .fold-head > .diff-sign {
-  color: var(--diff-del-fg); background: var(--diff-del-gutter); font-weight: 700;
-}
-.fold-wrap.collapsed[data-fold-diff="removed"] > .fold-head .fold-pill {
-  border-color: var(--diff-del-border); color: var(--diff-del-fg);
-}
-.fold-wrap.collapsed[data-fold-diff="mixed"] > .fold-head {
-  background: var(--diff-mix-bg); border-left-color: var(--diff-mix-border);
-}
-.fold-wrap.collapsed[data-fold-diff="mixed"] > .fold-head > .diff-sign {
-  color: var(--diff-mix-fg); background: var(--diff-mix-gutter); font-weight: 700;
-}
-.fold-wrap.collapsed[data-fold-diff="mixed"] > .fold-head .fold-pill {
-  border-color: var(--diff-mix-border); color: var(--diff-mix-fg);
-}
-
-`)
-	doc.WriteString(docInspectorCSS)
-	doc.WriteString("\n")
-	doc.WriteString(dataflowGraphCSS)
-	doc.WriteString(`
-@media (max-width: 780px) {
-  .sidebar { width: 220px; }
-}
-</style>
-</head>
-<body>
-<div class="app">
+	writeHTMLDocumentHead(&doc, themeName, leftTitle+" → "+rightTitle+" — ELL Diff", diffViewerCSS)
+	doc.WriteString(`<div class="app">
   <header class="toolbar">
     <span class="title">`)
 	doc.WriteString(html.EscapeString(leftTitle))
@@ -3592,7 +3036,7 @@ a.sym-ref[data-target-diff="added"] { text-decoration-color: var(--diff-add-bord
 	writeDocToolbarButton(&doc)
 	doc.WriteString(`
     <select id="sel-theme" aria-label="Color theme">`)
-	doc.WriteString(themeOpts.String())
+	writeThemeOptions(&doc, themeName)
 	doc.WriteString(`</select>
   </header>
   <div class="workspace">
@@ -3624,479 +3068,7 @@ a.sym-ref[data-target-diff="added"] { text-decoration-color: var(--diff-add-bord
 	writeDataflowPanelHTML(&doc, "diff")
 	doc.WriteString(`
 </div>
-<div id="backref-popover" class="backref-popover hidden" role="dialog" aria-label="Backreferences">
-  <div class="backref-popover-head">
-    <span id="backref-popover-title">References</span>
-    <button id="backref-popover-close" class="backref-popover-close" type="button" aria-label="Close">×</button>
-  </div>
-  <div id="backref-popover-body" class="backref-popover-body"></div>
-</div>
-<script id="ell-backrefs" type="application/json">`)
-	doc.Write(backrefJSONBytes)
-	doc.WriteString(`</script>
 `)
-	writeProtoDocsScript(&doc, protoDocsJSONBytes)
-	doc.WriteString("\n")
-	writeDataflowScript(&doc, dataflowJSONBytes)
-	doc.WriteString(`
-<script>
-`)
-	doc.WriteString(docInspectorJS)
-	doc.WriteString(`
-(function() {
-  const code = document.getElementById("ell-code");
-  const sidebar = document.getElementById("sidebar");
-  const selTheme = document.getElementById("sel-theme");
-  const btnModeFull = document.getElementById("btn-mode-full");
-  const btnModeChanges = document.getElementById("btn-mode-changes");
-  const btnPrevChange = document.getElementById("btn-prev-change");
-  const btnNextChange = document.getElementById("btn-next-change");
-  const btnBack = document.getElementById("btn-nav-back");
-  const btnFwd = document.getElementById("btn-nav-fwd");
-  const emptyBanner = document.getElementById("empty-changes-banner");
-  const popover = document.getElementById("backref-popover");
-  const popoverTitle = document.getElementById("backref-popover-title");
-  const popoverBody = document.getElementById("backref-popover-body");
-  const popoverClose = document.getElementById("backref-popover-close");
-  const filterInput = document.getElementById("outline-filter");
-
-  const hasChanges = code && code.getAttribute("data-has-changes") === "true";
-
-  let backrefsData = {};
-  const backrefsEl = document.getElementById("ell-backrefs");
-  if (backrefsEl) {
-    try { backrefsData = JSON.parse(backrefsEl.textContent || "{}"); } catch (_) {}
-  }
-
-  let activePopoverBtn = null;
-  const backStack = [];
-  const fwdStack = [];
-  const navListeners = [];
-  const modeListeners = [];
-  let currentAnchor = (typeof location !== "undefined" && location.hash && location.hash.length > 1) ? location.hash.slice(1) : "";
-  let currentChangeIdx = -1;
-
-  function updateNavButtons() {
-    if (btnBack) btnBack.disabled = backStack.length === 0;
-    if (btnFwd) btnFwd.disabled = fwdStack.length === 0;
-  }
-
-  function formatRefLine(ref) {
-    if (ref.diff === "removed") return ref.lineA ? ("A:L" + ref.lineA) : "A";
-    if (ref.diff === "added") return ref.lineB ? ("B:L" + ref.lineB) : "B";
-    if (ref.lineB) return "L" + ref.lineB;
-    if (ref.lineA) return "L" + ref.lineA;
-    return "ref";
-  }
-
-  function setCollapsed(wrap, collapsed) {
-    wrap.classList.toggle("collapsed", collapsed);
-    let head = null;
-    const children = wrap.children || [];
-    for (let i = 0; i < children.length; i++) {
-      if (children[i].classList && children[i].classList.contains("fold-head")) {
-        head = children[i];
-        break;
-      }
-    }
-    if (!head) return;
-    const btn = head.querySelector(".fold-btn");
-    if (btn) btn.setAttribute("aria-expanded", String(!collapsed));
-    const foldDiff = wrap.getAttribute("data-fold-diff");
-    if (foldDiff) {
-      let sign = null;
-      const hch = head.children || [];
-      for (let i = 0; i < hch.length; i++) {
-        if (hch[i].classList && hch[i].classList.contains("diff-sign")) {
-          sign = hch[i];
-          break;
-        }
-      }
-      if (sign) {
-        if (sign.getAttribute("data-orig-sign") === null) {
-          sign.setAttribute("data-orig-sign", sign.textContent);
-        }
-        if (collapsed) {
-          if (foldDiff === "mixed") sign.textContent = "\u00b1";
-          else if (foldDiff === "added") sign.textContent = "+";
-          else if (foldDiff === "removed") sign.textContent = "-";
-        } else {
-          const orig = sign.getAttribute("data-orig-sign");
-          if (orig !== null) sign.textContent = orig;
-        }
-      }
-    }
-  }
-
-  function expandAncestors(el) {
-    let cur = el ? el.parentElement : null;
-    while (cur) {
-      if (cur.classList && cur.classList.contains("fold-wrap") && cur.classList.contains("collapsed")) {
-        setCollapsed(cur, false);
-      }
-      cur = cur.parentElement;
-    }
-  }
-
-  function clearForceVisible() {
-    if (!code) return;
-    code.querySelectorAll(".diff-node.diff-unchanged.force-visible").forEach(function(n) {
-      n.classList.remove("force-visible");
-    });
-  }
-
-  function revealIfHidden(el) {
-    if (!el || !code || !code.classList.contains("changes-only")) return;
-    let cur = el;
-    while (cur && cur !== code) {
-      if (cur.classList && cur.classList.contains("diff-node") && cur.classList.contains("diff-unchanged")) {
-        cur.classList.add("force-visible");
-      }
-      cur = cur.parentElement;
-    }
-  }
-
-  function applyOutlineFilters() {
-    const q = filterInput ? filterInput.value.trim().toLowerCase() : "";
-    const changesOnly = !!(code && code.classList.contains("changes-only"));
-    document.querySelectorAll("#outline-list .outline-group").forEach(function(grp) {
-      const entries = grp.querySelectorAll(".outline-entry");
-      let total = entries.length;
-      let visible = 0;
-      entries.forEach(function(entry) {
-        const lbl = entry.getAttribute("data-label") || "";
-        const matchSearch = !q || lbl.indexOf(q) >= 0;
-        const matchMode = !changesOnly || entry.getAttribute("data-diff") !== "unchanged";
-        const show = matchSearch && matchMode;
-        entry.style.display = show ? "" : "none";
-        if (show) visible++;
-      });
-      grp.style.display = visible > 0 ? "" : "none";
-      const cnt = grp.querySelector(".outline-count");
-      if (cnt) {
-        cnt.textContent = (visible === total) ? String(total) : (visible + "/" + total);
-      }
-    });
-  }
-
-  function setDiffMode(mode) {
-    const changesOnly = mode === "changes";
-    clearForceVisible();
-    if (code) {
-      code.classList.toggle("changes-only", changesOnly);
-      code.setAttribute("data-mode", changesOnly ? "changes" : "full");
-    }
-    if (btnModeFull) btnModeFull.setAttribute("aria-pressed", String(!changesOnly));
-    if (btnModeChanges) btnModeChanges.setAttribute("aria-pressed", String(changesOnly));
-    if (changesOnly && code) {
-      code.querySelectorAll('[data-change-hunk="true"]').forEach(function(h) {
-        expandAncestors(h);
-      });
-    }
-    if (emptyBanner) {
-      emptyBanner.classList.toggle("hidden", !(changesOnly && !hasChanges));
-    }
-    applyOutlineFilters();
-    modeListeners.forEach(function(fn) { try { fn(changesOnly ? "changes" : "full"); } catch (_) {} });
-  }
-
-  function closePopover() {
-    if (!popover) return;
-    popover.classList.add("hidden");
-    if (activePopoverBtn) {
-      activePopoverBtn.setAttribute("aria-expanded", "false");
-      activePopoverBtn = null;
-    }
-  }
-
-  function openPopover(defId, anchorEl) {
-    if (!popover || !popoverBody || !popoverTitle) return;
-    const grp = backrefsData[defId];
-    if (!grp || !grp.refs || grp.refs.length === 0) return;
-
-    if (activePopoverBtn === anchorEl && !popover.classList.contains("hidden")) {
-      closePopover();
-      return;
-    }
-    closePopover();
-
-    activePopoverBtn = anchorEl;
-    anchorEl.setAttribute("aria-expanded", "true");
-    popoverTitle.textContent = grp.label + " — " + grp.refs.length + (grp.refs.length === 1 ? " reference" : " references");
-    popoverBody.textContent = "";
-
-    grp.refs.forEach(function(ref) {
-      const a = document.createElement("a");
-      a.className = "popover-ref";
-      a.href = "#" + ref.refId;
-      a.setAttribute("data-target", ref.refId);
-      a.setAttribute("data-from", defId);
-
-      if (ref.diff === "removed" || ref.diff === "added") {
-        const pill = document.createElement("span");
-        pill.className = "br-diff " + (ref.diff === "removed" ? "br-diff-del" : "br-diff-add");
-        pill.textContent = ref.diff === "removed" ? "-" : "+";
-        a.appendChild(pill);
-      }
-
-      const ln = document.createElement("span");
-      ln.className = "backref-line";
-      ln.textContent = formatRefLine(ref);
-      a.appendChild(ln);
-
-      const meta = document.createElement("span");
-      meta.className = "backref-meta";
-      if (ref.context) {
-        const ctx = document.createElement("span");
-        ctx.className = "backref-ctx";
-        ctx.textContent = ref.context;
-        meta.appendChild(ctx);
-      }
-      if (ref.snippet) {
-        const snip = document.createElement("span");
-        snip.className = "backref-snip";
-        snip.textContent = ref.snippet;
-        meta.appendChild(snip);
-      }
-      a.appendChild(meta);
-      popoverBody.appendChild(a);
-    });
-
-    popover.classList.remove("hidden");
-    if (anchorEl.getBoundingClientRect) {
-      const rect = anchorEl.getBoundingClientRect();
-      const pw = popover.offsetWidth || 340;
-      const ph = popover.offsetHeight || 200;
-      const vw = (typeof window !== "undefined" && window.innerWidth) ? window.innerWidth : 1280;
-      const vh = (typeof window !== "undefined" && window.innerHeight) ? window.innerHeight : 800;
-      let left = rect.left || 0;
-      let top = (rect.bottom || 0) + 6;
-      if (left + pw > vw - 12) left = Math.max(12, vw - pw - 12);
-      if (top + ph > vh - 12) top = Math.max(12, (rect.top || 0) - ph - 6);
-      popover.style.left = left + "px";
-      popover.style.top = top + "px";
-    }
-  }
-
-  function flashElement(el) {
-    if (!el) return;
-    if (el.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "center" });
-    el.classList.remove("jump-flash");
-    void el.offsetWidth;
-    el.classList.add("jump-flash");
-    if (typeof setTimeout === "function") {
-      setTimeout(function() { el.classList.remove("jump-flash"); }, 1400);
-    }
-  }
-
-  function jumpToTarget(id) {
-    if (!id) return;
-    const el = document.getElementById(id);
-    if (!el) return;
-    revealIfHidden(el);
-    expandAncestors(el);
-    flashElement(el);
-    currentAnchor = id;
-    navListeners.forEach(function(fn) { try { fn(id); } catch (_) {} });
-  }
-
-  function navigateTo(targetId, originId) {
-    if (!targetId) return;
-    const prev = originId || currentAnchor;
-    if (prev && prev !== targetId) {
-      backStack.push(prev);
-      fwdStack.length = 0;
-      updateNavButtons();
-    }
-    closePopover();
-    if (typeof history !== "undefined" && history.pushState) {
-      history.pushState({ target: targetId }, "", "#" + targetId);
-    } else if (typeof location !== "undefined") {
-      location.hash = targetId;
-    }
-    jumpToTarget(targetId);
-  }
-
-  function goBack() {
-    if (backStack.length === 0) return;
-    const prev = backStack.pop();
-    if (currentAnchor) fwdStack.push(currentAnchor);
-    updateNavButtons();
-    closePopover();
-    if (typeof history !== "undefined" && history.pushState) {
-      history.pushState({ target: prev }, "", "#" + prev);
-    } else if (typeof location !== "undefined") {
-      location.hash = prev;
-    }
-    jumpToTarget(prev);
-  }
-
-  function goForward() {
-    if (fwdStack.length === 0) return;
-    const next = fwdStack.pop();
-    if (currentAnchor) backStack.push(currentAnchor);
-    updateNavButtons();
-    closePopover();
-    if (typeof history !== "undefined" && history.pushState) {
-      history.pushState({ target: next }, "", "#" + next);
-    } else if (typeof location !== "undefined") {
-      location.hash = next;
-    }
-    jumpToTarget(next);
-  }
-
-  function stepChange(delta) {
-    if (!code) return;
-    const hunks = code.querySelectorAll('[data-change-hunk="true"]');
-    if (!hunks || hunks.length === 0) return;
-    if (currentChangeIdx < 0) {
-      currentChangeIdx = delta > 0 ? 0 : hunks.length - 1;
-    } else {
-      currentChangeIdx = (currentChangeIdx + delta + hunks.length) % hunks.length;
-    }
-    const target = hunks[currentChangeIdx];
-    revealIfHidden(target);
-    expandAncestors(target);
-    flashElement(target);
-  }
-
-  if (code) {
-    code.addEventListener("click", function(e) {
-      const foldBtn = e.target.closest(".fold-btn");
-      if (foldBtn) {
-        const wrap = foldBtn.closest(".fold-wrap");
-        if (wrap) setCollapsed(wrap, !wrap.classList.contains("collapsed"));
-        return;
-      }
-      const pill = e.target.closest(".fold-pill");
-      if (pill) {
-        const wrap = pill.closest(".fold-wrap");
-        if (wrap) setCollapsed(wrap, false);
-        return;
-      }
-      const brBtn = e.target.closest("button.backref-badge[data-backrefs-for]");
-      if (brBtn) {
-        e.stopPropagation();
-        openPopover(brBtn.getAttribute("data-backrefs-for"), brBtn);
-        return;
-      }
-    });
-  }
-
-  document.addEventListener("click", function(e) {
-    const toggleBtn = e.target.closest("button[data-toggle-refs]");
-    if (toggleBtn) {
-      const defId = toggleBtn.getAttribute("data-toggle-refs");
-      const list = document.getElementById("refs-list-" + defId);
-      if (list) {
-        const open = list.classList.toggle("open");
-        toggleBtn.setAttribute("aria-expanded", String(open));
-      }
-      return;
-    }
-    const link = e.target.closest("a[data-target]");
-    if (link) {
-      const id = link.getAttribute("data-target");
-      if (!id) return;
-      e.preventDefault();
-      const origin = link.getAttribute("data-from") || link.id || currentAnchor;
-      navigateTo(id, origin);
-      return;
-    }
-    if (popover && !popover.classList.contains("hidden") && !popover.contains(e.target)) {
-      closePopover();
-    }
-  });
-
-  if (popoverClose) popoverClose.addEventListener("click", closePopover);
-  if (btnModeFull) btnModeFull.addEventListener("click", function() { setDiffMode("full"); });
-  if (btnModeChanges) btnModeChanges.addEventListener("click", function() { setDiffMode("changes"); });
-  if (btnPrevChange) btnPrevChange.addEventListener("click", function() { stepChange(-1); });
-  if (btnNextChange) btnNextChange.addEventListener("click", function() { stepChange(1); });
-  if (btnBack) btnBack.addEventListener("click", goBack);
-  if (btnFwd) btnFwd.addEventListener("click", goForward);
-
-  document.addEventListener("keydown", function(e) {
-    if (e.key === "Escape") {
-      closePopover();
-    } else if (e.altKey && e.key === "ArrowLeft") {
-      e.preventDefault();
-      goBack();
-    } else if (e.altKey && e.key === "ArrowRight") {
-      e.preventDefault();
-      goForward();
-    }
-  });
-
-  if (typeof window !== "undefined" && window.addEventListener) {
-    window.addEventListener("hashchange", function() {
-      if (location.hash && location.hash.length > 1) jumpToTarget(location.hash.slice(1));
-    });
-    window.addEventListener("popstate", function(e) {
-      const id = (e.state && e.state.target) || (location.hash && location.hash.length > 1 ? location.hash.slice(1) : "");
-      if (id) jumpToTarget(id);
-    });
-  }
-
-  const btnExpandAll = document.getElementById("btn-expand-all");
-  if (btnExpandAll) btnExpandAll.addEventListener("click", function() {
-    if (!code) return;
-    code.querySelectorAll(".fold-wrap.collapsed").forEach(function(w) { setCollapsed(w, false); });
-  });
-  const btnCollapseAll = document.getElementById("btn-collapse-all");
-  if (btnCollapseAll) btnCollapseAll.addEventListener("click", function() {
-    if (!code) return;
-    code.querySelectorAll(".fold-wrap").forEach(function(w) { setCollapsed(w, true); });
-  });
-  const btnCollapseTop = document.getElementById("btn-collapse-top");
-  if (btnCollapseTop) btnCollapseTop.addEventListener("click", function() {
-    if (!code) return;
-    code.querySelectorAll(".fold-wrap").forEach(function(w) {
-      setCollapsed(w, w.getAttribute("data-depth") === "0");
-    });
-  });
-  const btnLineNums = document.getElementById("btn-line-nums");
-  if (btnLineNums) btnLineNums.addEventListener("click", function() {
-    if (code) code.classList.toggle("hide-ln");
-  });
-  const btnOutline = document.getElementById("btn-outline");
-  if (btnOutline) btnOutline.addEventListener("click", function() {
-    if (sidebar) sidebar.classList.toggle("hidden");
-  });
-  if (selTheme) selTheme.addEventListener("change", function() {
-    document.documentElement.setAttribute("data-theme", selTheme.value);
-  });
-  if (filterInput) {
-    filterInput.addEventListener("input", applyOutlineFilters);
-  }
-
-  if (typeof window !== "undefined") {
-    window.__ellNav = {
-      navigateTo: navigateTo,
-      jumpToTarget: jumpToTarget,
-      getCurrentAnchor: function() { return currentAnchor; },
-      onNavigate: function(fn) { if (typeof fn === "function") navListeners.push(fn); },
-      onDiffModeChange: function(fn) { if (typeof fn === "function") modeListeners.push(fn); },
-      openProtoDoc: function(typeName) {
-        if (typeof window.__ellOpenProtoDoc === "function") window.__ellOpenProtoDoc(typeName);
-      }
-    };
-    if (typeof window.dispatchEvent === "function" && typeof Event === "function") {
-      window.dispatchEvent(new Event("ell:nav-ready"));
-    }
-  }
-
-  updateNavButtons();
-  if (currentAnchor) {
-    jumpToTarget(currentAnchor);
-  }
-})();
-`)
-	doc.WriteString(dataflowGraphJS)
-	doc.WriteString(`
-</script>
-</body>
-</html>
-`)
+	writeBackrefPopoverAndScripts(&doc, backrefJSONBytes, protoDocsJSONBytes, dataflowJSONBytes)
 	return doc.String()
 }

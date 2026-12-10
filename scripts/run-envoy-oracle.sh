@@ -11,14 +11,20 @@ EXPECTED_VER="${ENVOY_RELEASE_VERSION#v}"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
-if [[ -n "${ELL_ENVOY_BIN:-}" ]]; then
-  echo "Verifying explicit ELL_ENVOY_BIN=${ELL_ENVOY_BIN} against Envoy ${ENVOY_RELEASE_VERSION}..." >&2
-  ver_out="$("${ELL_ENVOY_BIN}" --version 2>&1 || true)"
+verify_envoy_version() {
+  local label="$1"
+  local ver_out="$2"
   if [[ "${ver_out}" != *"/${EXPECTED_VER}/"* ]] && [[ "${ver_out}" != *" ${EXPECTED_VER} "* ]]; then
-    echo "error: ELL_ENVOY_BIN version mismatch (want ${ENVOY_RELEASE_VERSION}):" >&2
+    echo "error: ${label} version mismatch (want ${ENVOY_RELEASE_VERSION}):" >&2
     echo "  ${ver_out}" >&2
     exit 1
   fi
+}
+
+if [[ -n "${ELL_ENVOY_BIN:-}" ]]; then
+  echo "Verifying explicit ELL_ENVOY_BIN=${ELL_ENVOY_BIN} against Envoy ${ENVOY_RELEASE_VERSION}..." >&2
+  ver_out="$("${ELL_ENVOY_BIN}" --version 2>&1 || true)"
+  verify_envoy_version "ELL_ENVOY_BIN" "${ver_out}"
   ORACLE_BIN="${ELL_ENVOY_BIN}"
 else
   CONTAINER_CLI="${CONTAINER_CLI:-}"
@@ -36,10 +42,7 @@ else
   echo "Verifying digest-pinned Envoy oracle image ${ENVOY_IMAGE}..." >&2
   ver_out="$("${CONTAINER_CLI}" run --rm "${ENVOY_IMAGE}" envoy --version 2>&1)"
   echo "  ${ver_out}" >&2
-  if [[ "${ver_out}" != *"/${EXPECTED_VER}/"* ]] && [[ "${ver_out}" != *" ${EXPECTED_VER} "* ]]; then
-    echo "error: container image ${ENVOY_IMAGE} did not report Envoy ${ENVOY_RELEASE_VERSION}" >&2
-    exit 1
-  fi
+  verify_envoy_version "container image ${ENVOY_IMAGE}" "${ver_out}"
 
   ORACLE_BIN="${WORK_DIR}/envoy-oracle-wrapper.sh"
   cat > "${ORACLE_BIN}" <<EOF

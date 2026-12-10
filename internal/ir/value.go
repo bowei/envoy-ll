@@ -3,6 +3,7 @@ package ir
 import (
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -10,12 +11,75 @@ import (
 )
 
 const (
-	minDurationSeconds int64 = -315576000000
-	maxDurationSeconds int64 = 315576000000
+	MinDurationSeconds int64 = -315576000000
+	MaxDurationSeconds int64 = 315576000000
+	minDurationSeconds       = MinDurationSeconds
+	maxDurationSeconds       = MaxDurationSeconds
 	minDurationNanos   int32 = -999999999
 	maxDurationNanos   int32 = 999999999
 	nanosPerSecond     int64 = 1_000_000_000
 )
+
+// FormatOpenEnum formats an unknown open proto3 enum value as "enum(<n>)".
+func FormatOpenEnum(num int32) string {
+	return fmt.Sprintf("enum(%d)", num)
+}
+
+// ParseOpenEnum parses an "enum(<n>)" string back into its int32 value.
+func ParseOpenEnum(val string) (int32, bool) {
+	if !strings.HasPrefix(val, "enum(") || !strings.HasSuffix(val, ")") {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(val[len("enum("):len(val)-1], 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return int32(n), true
+}
+
+// Validate checks protobuf Duration range and sign invariants on d.
+func (d DurationValue) Validate() error {
+	if d.Seconds < minDurationSeconds || d.Seconds > maxDurationSeconds {
+		return fmt.Errorf("DurationValue.Seconds (%d) out of protobuf Duration range [%d, %d]", d.Seconds, minDurationSeconds, maxDurationSeconds)
+	}
+	if d.Nanos < minDurationNanos || d.Nanos > maxDurationNanos {
+		return fmt.Errorf("DurationValue.Nanos (%d) out of range [%d, %d]", d.Nanos, minDurationNanos, maxDurationNanos)
+	}
+	if (d.Seconds > 0 && d.Nanos < 0) || (d.Seconds < 0 && d.Nanos > 0) {
+		return fmt.Errorf("DurationValue.Seconds (%d) and Nanos (%d) have opposite signs", d.Seconds, d.Nanos)
+	}
+	return nil
+}
+
+// FormatProtoJSON formats d into canonical ProtoJSON duration string syntax
+// (e.g., "0s", "5s", "1.5s", "-0.001s") without int64 overflow.
+func (d DurationValue) FormatProtoJSON() string {
+	if d.Seconds == 0 && d.Nanos == 0 {
+		return "0s"
+	}
+	neg := d.Seconds < 0 || d.Nanos < 0
+	var sec uint64
+	if d.Seconds < 0 {
+		sec = uint64(-(d.Seconds + 1)) + 1
+	} else {
+		sec = uint64(d.Seconds)
+	}
+	var nanos uint64
+	if d.Nanos < 0 {
+		nanos = uint64(-int64(d.Nanos))
+	} else {
+		nanos = uint64(d.Nanos)
+	}
+	prefix := ""
+	if neg {
+		prefix = "-"
+	}
+	if nanos == 0 {
+		return fmt.Sprintf("%s%ds", prefix, sec)
+	}
+	frac := strings.TrimRight(fmt.Sprintf("%09d", nanos), "0")
+	return fmt.Sprintf("%s%d.%ss", prefix, sec, frac)
+}
 
 // Value is the sealed sum type representing any attribute or expression value in IR.
 type Value interface {

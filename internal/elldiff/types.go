@@ -70,10 +70,10 @@ const (
 // ItemDiff represents the structural diff of a syntax.Item.
 //
 // Population Invariant: Children is populated only when Change == Modified and
-// the block is structurally recursed into. ValueDiff and LetDiff are populated
-// only when Change == Modified. For Unchanged, Removed, Added, and
-// wholesale-replaced Modified nodes, LeftItem/RightItem are authoritative and
-// nested child slices remain nil.
+// the block is structurally recursed into. ValueDiff is populated only when
+// Change == Modified on an ItemAttribute or ItemLetDecl. For Unchanged,
+// Removed, Added, and wholesale-replaced Modified nodes, LeftItem/RightItem are
+// authoritative and nested child slices remain nil.
 type ItemDiff struct {
 	Kind   ItemKind
 	Change ChangeKind
@@ -81,13 +81,10 @@ type ItemDiff struct {
 	LeftItem  syntax.Item // nil when Added
 	RightItem syntax.Item // nil when Removed
 
-	// ItemAttribute
-	Key       string
+	// ItemAttribute & ItemLetDecl
+	Key       string // Attribute key name (ItemAttribute)
+	VarName   string // Variable name without leading '$' (ItemLetDecl)
 	ValueDiff *ExprDiff
-
-	// ItemLetDecl
-	VarName string // without leading '$'
-	LetDiff *ExprDiff
 
 	// ItemBlock
 	BlockType     string

@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/envoy-little-lang/ell/internal/envoyver"
+	"github.com/envoy-little-lang/ell/internal/envoyver/pinning"
 )
 
 func TestEnvoyV3InitUpToDate(t *testing.T) {
@@ -15,11 +15,11 @@ func TestEnvoyV3InitUpToDate(t *testing.T) {
 		t.Fatalf("resolve repo root: %v", err)
 	}
 
-	pkgs, err := envoyver.DiscoverEnvoyV3InitPackages(repoRoot)
+	pkgs, err := pinning.DiscoverEnvoyV3InitPackages(repoRoot)
 	if err != nil {
 		t.Fatalf("DiscoverEnvoyV3InitPackages: %v", err)
 	}
-	want, err := envoyver.RenderEnvoyV3InitGo(pkgs)
+	want, err := pinning.RenderEnvoyV3InitGo(pkgs)
 	if err != nil {
 		t.Fatalf("RenderEnvoyV3InitGo: %v", err)
 	}

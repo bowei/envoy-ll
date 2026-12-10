@@ -90,7 +90,7 @@ func locationCommentText(loc *descriptorpb.SourceCodeInfo_Location) string {
 	return trail
 }
 
-func extractFileHeaderDoc(locs locationIndex) (string, ProtodocMeta) {
+func extractFileHeaderDoc(locs locationIndex) (string, protodocMeta) {
 	// Envoy places [#protodoc-title: ...] and file overview comments as a
 	// detached comment block immediately preceding the first top-level message
 	// ([4,0]) or enum ([5,0]), or attached to package ([2]) / syntax ([12]).
@@ -107,12 +107,12 @@ func extractFileHeaderDoc(locs locationIndex) (string, ProtodocMeta) {
 		}
 		for _, detached := range loc.GetLeadingDetachedComments() {
 			if strings.Contains(detached, "[#protodoc-title:") || strings.Contains(detached, "[#extension:") {
-				return CleanComment(detached)
+				return cleanComment(detached)
 			}
 		}
 		if len(p) == 1 && (p[0] == 2 || p[0] == 12) {
 			if c := locationCommentText(loc); strings.Contains(c, "[#protodoc-title:") {
-				return CleanComment(c)
+				return cleanComment(c)
 			}
 		}
 	}
@@ -124,13 +124,13 @@ func extractFileHeaderDoc(locs locationIndex) (string, ProtodocMeta) {
 			if strings.Contains(low, "copyright") || strings.Contains(low, "license") {
 				continue
 			}
-			doc, meta := CleanComment(detached)
+			doc, meta := cleanComment(detached)
 			if doc != "" || meta.Title != "" {
 				return doc, meta
 			}
 		}
 	}
-	return "", ProtodocMeta{}
+	return "", protodocMeta{}
 }
 
 func extractFile(idx *DocIndex, fdp *descriptorpb.FileDescriptorProto) {
@@ -179,8 +179,7 @@ func choosePrimaryMessageIndex(fileName string, msgs []*descriptorpb.DescriptorP
 		if strings.HasSuffix(m.GetName(), "Collection") {
 			continue
 		}
-		_, meta := CleanComment(locationCommentText(locs[encodePath([]int32{4, int32(i)})]))
-		if meta.NotImplemented {
+		if strings.Contains(locationCommentText(locs[encodePath([]int32{4, int32(i)})]), "[#not-implemented-hide:") {
 			continue
 		}
 		return i
@@ -204,14 +203,14 @@ func extractMessage(
 	locs locationIndex,
 	isPrimary bool,
 	fileDoc string,
-	fileMeta ProtodocMeta,
+	fileMeta protodocMeta,
 ) {
 	if mdp == nil || mdp.GetOptions().GetMapEntry() {
 		return
 	}
 	fullName := joinFullName(parentFullName, mdp.GetName())
 
-	doc, meta := CleanComment(locationCommentText(locs[encodePath(path)]))
+	doc, meta := cleanComment(locationCommentText(locs[encodePath(path)]))
 	if isPrimary {
 		if meta.Title == "" {
 			meta.Title = fileMeta.Title
@@ -251,14 +250,14 @@ func extractMessage(
 		oName := oo.GetName()
 		oneofNames[int32(oi)] = oName
 		oPath := appendPath(path, 8, int32(oi))
-		oDoc, _ := CleanComment(locationCommentText(locs[encodePath(oPath)]))
+		oDoc, _ := cleanComment(locationCommentText(locs[encodePath(oPath)]))
 		oneofs[oName] = &OneofDoc{Doc: oDoc}
 	}
 
 	fields := make(map[string]*FieldDoc, len(mdp.GetField()))
 	for fi, fdp := range mdp.GetField() {
 		fPath := appendPath(path, 2, int32(fi))
-		fDoc, fMeta := CleanComment(locationCommentText(locs[encodePath(fPath)]))
+		fDoc, fMeta := cleanComment(locationCommentText(locs[encodePath(fPath)]))
 		typeStr, typeRef := formatFieldDescriptorProtoType(fdp, mapEntries)
 		fd := &FieldDoc{
 			Doc:               fDoc,
@@ -301,7 +300,7 @@ func extractMessage(
 		extractEnum(idx, fileName, fullName, edp, appendPath(path, 4, int32(ei)), locs)
 	}
 	for ni, nested := range mdp.GetNestedType() {
-		extractMessage(idx, fileName, fullName, nested, appendPath(path, 3, int32(ni)), locs, false, "", ProtodocMeta{})
+		extractMessage(idx, fileName, fullName, nested, appendPath(path, 3, int32(ni)), locs, false, "", protodocMeta{})
 	}
 }
 
@@ -317,12 +316,12 @@ func extractEnum(
 		return
 	}
 	fullName := joinFullName(parentFullName, edp.GetName())
-	doc, meta := CleanComment(locationCommentText(locs[encodePath(path)]))
+	doc, meta := cleanComment(locationCommentText(locs[encodePath(path)]))
 
 	vals := make(map[string]*EnumValueDoc, len(edp.GetValue()))
 	for vi, v := range edp.GetValue() {
 		vPath := appendPath(path, 2, int32(vi))
-		vDoc, vMeta := CleanComment(locationCommentText(locs[encodePath(vPath)]))
+		vDoc, vMeta := cleanComment(locationCommentText(locs[encodePath(vPath)]))
 		vals[v.GetName()] = &EnumValueDoc{
 			Number:         v.GetNumber(),
 			Doc:            vDoc,
@@ -381,36 +380,6 @@ func formatFieldDescriptorProtoType(
 
 func formatScalarOrNamedType(f *descriptorpb.FieldDescriptorProto) (string, string) {
 	switch f.GetType() {
-	case descriptorpb.FieldDescriptorProto_TYPE_DOUBLE:
-		return "double", ""
-	case descriptorpb.FieldDescriptorProto_TYPE_FLOAT:
-		return "float", ""
-	case descriptorpb.FieldDescriptorProto_TYPE_INT64:
-		return "int64", ""
-	case descriptorpb.FieldDescriptorProto_TYPE_UINT64:
-		return "uint64", ""
-	case descriptorpb.FieldDescriptorProto_TYPE_INT32:
-		return "int32", ""
-	case descriptorpb.FieldDescriptorProto_TYPE_FIXED64:
-		return "fixed64", ""
-	case descriptorpb.FieldDescriptorProto_TYPE_FIXED32:
-		return "fixed32", ""
-	case descriptorpb.FieldDescriptorProto_TYPE_BOOL:
-		return "bool", ""
-	case descriptorpb.FieldDescriptorProto_TYPE_STRING:
-		return "string", ""
-	case descriptorpb.FieldDescriptorProto_TYPE_BYTES:
-		return "bytes", ""
-	case descriptorpb.FieldDescriptorProto_TYPE_UINT32:
-		return "uint32", ""
-	case descriptorpb.FieldDescriptorProto_TYPE_SFIXED32:
-		return "sfixed32", ""
-	case descriptorpb.FieldDescriptorProto_TYPE_SFIXED64:
-		return "sfixed64", ""
-	case descriptorpb.FieldDescriptorProto_TYPE_SINT32:
-		return "sint32", ""
-	case descriptorpb.FieldDescriptorProto_TYPE_SINT64:
-		return "sint64", ""
 	case descriptorpb.FieldDescriptorProto_TYPE_MESSAGE,
 		descriptorpb.FieldDescriptorProto_TYPE_GROUP,
 		descriptorpb.FieldDescriptorProto_TYPE_ENUM:

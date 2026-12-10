@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/envoy-little-lang/ell/internal/diag"
 	"github.com/envoy-little-lang/ell/internal/schema"
 )
 
@@ -45,20 +44,9 @@ func runCheck(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) in
 	fs.BoolVar(&strict, "strict", false, "promote warnings to errors")
 	fs.BoolVar(&validateEnvoy, "validate-envoy", false, "run external envoy --mode validate")
 	fs.StringVar(&envoyBin, "envoy-bin", "", "path to envoy binary")
-	diagFmtStr, colorStr := registerCommonDiagFlags(fs, gopts)
-
-	positionals, help, err := parseFlagsInterspersed(fs, args)
-	if help {
-		printCheckUsage(ioCfg.Stdout)
-		return ExitOK
-	}
-	if err != nil {
-		return finishOutcome(usageErrorOutcome(err.Error(), "run 'ell check --help' for usage"), ioCfg, gopts)
-	}
-
-	gopts, diagErr := resolveCommonDiagFlags(*diagFmtStr, *colorStr, gopts)
-	if diagErr != nil {
-		return finishOutcome(runOutcome{diags: []diag.Diagnostic{*diagErr}, usageErr: true}, ioCfg, gopts)
+	positionals, gopts, exitCode, done := parseSubcommand(fs, args, printCheckUsage, ioCfg, gopts)
+	if done {
+		return exitCode
 	}
 
 	return executeCompileOrCheck(ctx, compileCheckRequest{

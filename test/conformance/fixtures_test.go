@@ -15,6 +15,7 @@ import (
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	routerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/router/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+	"github.com/envoy-little-lang/ell/internal/diag"
 	"github.com/envoy-little-lang/ell/internal/schema"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -28,51 +29,68 @@ import (
 )
 
 type conformanceFixture struct {
-	name             string
-	tier             string
-	filePath         string                        // Non-empty for file-backed wire fixtures
-	format           schema.WireFormat             // Input decode format
-	compileFormat    schema.WireFormat             // Paired round-trip compile output format
-	buildEnvelopes   func(t testing.TB, reg *schema.SchemaRegistry) []*schema.XDSMessage
-	buildRaw         func(t testing.TB) []byte     // Optional programmatic serialized wire bytes
-	descriptorSets   []*descriptorpb.FileDescriptorSet
-	validateProto    bool
-	skipEncode       bool
-	envoyValidatable bool
+	name              string
+	filePath          string // Non-empty for file-backed wire fixtures
+	format            schema.WireFormat
+	buildEnvelopes    func(t testing.TB, reg *schema.SchemaRegistry) []*schema.XDSMessage
+	buildRaw          func(t testing.TB) []byte // Optional programmatic serialized wire bytes
+	descriptorSets    []*descriptorpb.FileDescriptorSet
+	skipValidateProto bool
+	skipEncode        bool
+	envoyValidatable  bool
 }
 
-func pairedCompileFormat(in schema.WireFormat) schema.WireFormat {
-	switch in {
-	case schema.FormatBootstrapYAML, schema.FormatBootstrapJSON:
-		return schema.FormatBootstrapYAML
-	case schema.FormatResourceYAML, schema.FormatResourceJSON:
+func (f conformanceFixture) compileFormat() schema.WireFormat {
+	if f.format == schema.FormatConfigDump {
 		return schema.FormatResourceYAML
-	case schema.FormatXDSSnapshotYAML, schema.FormatXDSSnapshotJSON:
-		return schema.FormatXDSSnapshotYAML
-	case schema.FormatConfigDump:
-		return schema.FormatResourceYAML
-	default:
-		return schema.FormatBootstrapYAML
 	}
+	return f.format
 }
 
-func pairedAltWireFormat(in schema.WireFormat) (schema.WireFormat, bool) {
-	switch in {
-	case schema.FormatBootstrapYAML:
-		return schema.FormatBootstrapJSON, true
-	case schema.FormatBootstrapJSON:
-		return schema.FormatBootstrapYAML, true
-	case schema.FormatResourceYAML:
-		return schema.FormatResourceJSON, true
-	case schema.FormatResourceJSON:
-		return schema.FormatResourceYAML, true
-	case schema.FormatXDSSnapshotYAML:
-		return schema.FormatXDSSnapshotJSON, true
-	case schema.FormatXDSSnapshotJSON:
-		return schema.FormatXDSSnapshotYAML, true
-	default:
-		return "", false
+func (f conformanceFixture) validateProto() bool {
+	return !f.skipValidateProto
+}
+
+func wrapHCMInBootstrap(
+	t testing.TB,
+	node *corev3.Node,
+	listenerName string,
+	hcm *hcmv3.HttpConnectionManager,
+	clusters []*clusterv3.Cluster,
+) []*schema.XDSMessage {
+	t.Helper()
+	bs := &bootstrapv3.Bootstrap{
+		Node: node,
+		StaticResources: &bootstrapv3.Bootstrap_StaticResources{
+			Listeners: []*listenerv3.Listener{
+				{
+					Name: listenerName,
+					Address: &corev3.Address{
+						Address: &corev3.Address_SocketAddress{
+							SocketAddress: &corev3.SocketAddress{
+								Address:       "0.0.0.0",
+								PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: 8080},
+							},
+						},
+					},
+					FilterChains: []*listenerv3.FilterChain{
+						{
+							Filters: []*listenerv3.Filter{
+								{
+									Name: "envoy.filters.network.http_connection_manager",
+									ConfigType: &listenerv3.Filter_TypedConfig{
+										TypedConfig: mustPackAny(t, hcm),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			Clusters: clusters,
+		},
 	}
+	return []*schema.XDSMessage{{Message: bs}}
 }
 
 func mustNewRegistry(t testing.TB, fds ...*descriptorpb.FileDescriptorSet) *schema.SchemaRegistry {
@@ -276,64 +294,22 @@ func buildAllNineWrappersEnvelopes(t testing.TB, reg *schema.SchemaRegistry) []*
 	setWrapper("d_nano", &durationpb.Duration{Seconds: 0, Nanos: 1})
 
 	anyPayload := mustPackAny(t, dm)
-	bs := &bootstrapv3.Bootstrap{
-		StaticResources: &bootstrapv3.Bootstrap_StaticResources{
-			Listeners: []*listenerv3.Listener{
-				{
-					Name: "all_wrappers_listener",
-					Address: &corev3.Address{
-						Address: &corev3.Address_SocketAddress{
-							SocketAddress: &corev3.SocketAddress{
-								Address:       "0.0.0.0",
-								PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: 8080},
-							},
-						},
-					},
-					FilterChains: []*listenerv3.FilterChain{
-						{
-							Filters: []*listenerv3.Filter{
-								{
-									Name: "envoy.filters.network.http_connection_manager",
-									ConfigType: &listenerv3.Filter_TypedConfig{
-										TypedConfig: mustPackAny(t, &hcmv3.HttpConnectionManager{
-											StatPrefix: "all_wrappers_http",
-											RouteSpecifier: &hcmv3.HttpConnectionManager_RouteConfig{
-												RouteConfig: &routev3.RouteConfiguration{
-													Name: "rc",
-													VirtualHosts: []*routev3.VirtualHost{
-														{
-															Name:    "vh",
-															Domains: []string{"*"},
-															Routes: []*routev3.Route{
-																{
-																	Match: &routev3.RouteMatch{
-																		PathSpecifier: &routev3.RouteMatch_Prefix{Prefix: "/"},
-																	},
-																	Action: &routev3.Route_DirectResponse{
-																		DirectResponse: &routev3.DirectResponseAction{Status: 200},
-																	},
-																},
-															},
-														},
-													},
-												},
-											},
-											HttpFilters: []*hcmv3.HttpFilter{
-												{
-													Name: "acme.test.all_wrappers",
-													ConfigType: &hcmv3.HttpFilter_TypedConfig{
-														TypedConfig: anyPayload,
-													},
-												},
-												{
-													Name: "envoy.filters.http.router",
-													ConfigType: &hcmv3.HttpFilter_TypedConfig{
-														TypedConfig: mustPackAny(t, &routerv3.Router{}),
-													},
-												},
-											},
-										}),
-									},
+	hcm := &hcmv3.HttpConnectionManager{
+		StatPrefix: "all_wrappers_http",
+		RouteSpecifier: &hcmv3.HttpConnectionManager_RouteConfig{
+			RouteConfig: &routev3.RouteConfiguration{
+				Name: "rc",
+				VirtualHosts: []*routev3.VirtualHost{
+					{
+						Name:    "vh",
+						Domains: []string{"*"},
+						Routes: []*routev3.Route{
+							{
+								Match: &routev3.RouteMatch{
+									PathSpecifier: &routev3.RouteMatch_Prefix{Prefix: "/"},
+								},
+								Action: &routev3.Route_DirectResponse{
+									DirectResponse: &routev3.DirectResponseAction{Status: 200},
 								},
 							},
 						},
@@ -341,8 +317,22 @@ func buildAllNineWrappersEnvelopes(t testing.TB, reg *schema.SchemaRegistry) []*
 				},
 			},
 		},
+		HttpFilters: []*hcmv3.HttpFilter{
+			{
+				Name: "acme.test.all_wrappers",
+				ConfigType: &hcmv3.HttpFilter_TypedConfig{
+					TypedConfig: anyPayload,
+				},
+			},
+			{
+				Name: "envoy.filters.http.router",
+				ConfigType: &hcmv3.HttpFilter_TypedConfig{
+					TypedConfig: mustPackAny(t, &routerv3.Router{}),
+				},
+			},
+		},
 	}
-	return []*schema.XDSMessage{{Message: bs}}
+	return wrapHCMInBootstrap(t, nil, "all_wrappers_listener", hcm, nil)
 }
 
 func buildAnyRawBinaryEnvelopes(t testing.TB, _ *schema.SchemaRegistry) []*schema.XDSMessage {
@@ -396,37 +386,7 @@ func buildAnyRawBinaryEnvelopes(t testing.TB, _ *schema.SchemaRegistry) []*schem
 		},
 	}
 
-	bs := &bootstrapv3.Bootstrap{
-		Node: &corev3.Node{Id: "any-raw-node", Cluster: "any-raw-cluster"},
-		StaticResources: &bootstrapv3.Bootstrap_StaticResources{
-			Listeners: []*listenerv3.Listener{
-				{
-					Name: "any_raw_listener",
-					Address: &corev3.Address{
-						Address: &corev3.Address_SocketAddress{
-							SocketAddress: &corev3.SocketAddress{
-								Address:       "0.0.0.0",
-								PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: 8080},
-							},
-						},
-					},
-					FilterChains: []*listenerv3.FilterChain{
-						{
-							Filters: []*listenerv3.Filter{
-								{
-									Name: "envoy.filters.network.http_connection_manager",
-									ConfigType: &listenerv3.Filter_TypedConfig{
-										TypedConfig: mustPackAny(t, hcm),
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-	return []*schema.XDSMessage{{Message: bs}}
+	return wrapHCMInBootstrap(t, &corev3.Node{Id: "any-raw-node", Cluster: "any-raw-cluster"}, "any_raw_listener", hcm, nil)
 }
 
 func buildUnknownFieldsEnvelopes(t testing.TB, _ *schema.SchemaRegistry) []*schema.XDSMessage {
@@ -575,38 +535,7 @@ func buildLargeRoutesBootstrap(t testing.TB, numVHosts, routesPerVHost, numClust
 		},
 	}
 
-	bs := &bootstrapv3.Bootstrap{
-		Node: &corev3.Node{Id: "scale-edge-01", Cluster: "scale-edge"},
-		StaticResources: &bootstrapv3.Bootstrap_StaticResources{
-			Listeners: []*listenerv3.Listener{
-				{
-					Name: "scale_ingress",
-					Address: &corev3.Address{
-						Address: &corev3.Address_SocketAddress{
-							SocketAddress: &corev3.SocketAddress{
-								Address:       "0.0.0.0",
-								PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: 8080},
-							},
-						},
-					},
-					FilterChains: []*listenerv3.FilterChain{
-						{
-							Filters: []*listenerv3.Filter{
-								{
-									Name: "envoy.filters.network.http_connection_manager",
-									ConfigType: &listenerv3.Filter_TypedConfig{
-										TypedConfig: mustPackAny(t, hcm),
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-			Clusters: clusters,
-		},
-	}
-	return []*schema.XDSMessage{{Message: bs}}
+	return wrapHCMInBootstrap(t, &corev3.Node{Id: "scale-edge-01", Cluster: "scale-edge"}, "scale_ingress", hcm, clusters)
 }
 
 // buildLargeConfigDumpJSON builds a large synthetic Envoy Admin /config_dump
@@ -828,406 +757,251 @@ func allConformanceFixtures() []conformanceFixture {
 	return []conformanceFixture{
 		// --- Tier A: Edge Cases ---
 		{
-			name:             "tier_a/gateway_yaml",
-			tier:             "tier_a",
-			filePath:         filepath.Join(tierA, "gateway.yaml"),
-			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
-			envoyValidatable: false, // contains unregistered acme.filters.http.audit.v1.AuditConfig
+			name:     "tier_a/gateway_yaml",
+			filePath: filepath.Join(tierA, "gateway.yaml"),
+			format:   schema.FormatBootstrapYAML, // unregistered acme.filters.http.audit.v1.AuditConfig
 		},
 		{
-			name:             "tier_a/gateway_with_descriptor_set",
-			tier:             "tier_a",
-			filePath:         filepath.Join(tierA, "gateway.yaml"),
-			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			descriptorSets:   []*descriptorpb.FileDescriptorSet{buildAuditDescriptorSet()},
-			validateProto:    true,
-			envoyValidatable: false,
+			name:           "tier_a/gateway_with_descriptor_set",
+			filePath:       filepath.Join(tierA, "gateway.yaml"),
+			format:         schema.FormatBootstrapYAML,
+			descriptorSets: []*descriptorpb.FileDescriptorSet{buildAuditDescriptorSet()},
 		},
 		{
-			name:             "tier_a/wrappers_zero_false",
-			tier:             "tier_a",
-			filePath:         filepath.Join(tierA, "wrappers_zero_false.yaml"),
-			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    false, // max_request_headers_kb: 0 / num_retries: 0 test wrapper-zero fidelity
-			envoyValidatable: false,
+			name:              "tier_a/wrappers_zero_false",
+			filePath:          filepath.Join(tierA, "wrappers_zero_false.yaml"),
+			format:            schema.FormatBootstrapYAML,
+			skipValidateProto: true, // max_request_headers_kb: 0 / num_retries: 0 test wrapper-zero fidelity
 		},
 		{
-			name:             "tier_a/all_9_wrappers_and_extreme_durations",
-			tier:             "tier_a",
-			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			descriptorSets:   []*descriptorpb.FileDescriptorSet{buildAllWrappersDescriptorSet()},
-			buildEnvelopes:   buildAllNineWrappersEnvelopes,
-			validateProto:    true,
-			envoyValidatable: false,
+			name:           "tier_a/all_9_wrappers_and_extreme_durations",
+			format:         schema.FormatBootstrapYAML,
+			descriptorSets: []*descriptorpb.FileDescriptorSet{buildAllWrappersDescriptorSet()},
+			buildEnvelopes: buildAllNineWrappersEnvelopes,
 		},
 		{
 			name:             "tier_a/empty_submessages",
-			tier:             "tier_a",
 			filePath:         filepath.Join(tierA, "empty_submessages.yaml"),
 			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
 			envoyValidatable: true,
 		},
 		{
-			name:             "tier_a/non_canonical_names",
-			tier:             "tier_a",
-			filePath:         filepath.Join(tierA, "non_canonical_names.yaml"),
-			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
-			envoyValidatable: false, // custom transport socket names
+			name:     "tier_a/non_canonical_names",
+			filePath: filepath.Join(tierA, "non_canonical_names.yaml"),
+			format:   schema.FormatBootstrapYAML, // custom transport socket names
 		},
 		{
-			name:             "tier_a/typed_struct_v3_v1",
-			tier:             "tier_a",
-			filePath:         filepath.Join(tierA, "typed_struct_v3_v1.yaml"),
-			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
-			envoyValidatable: false,
+			name:     "tier_a/typed_struct_v3_v1",
+			filePath: filepath.Join(tierA, "typed_struct_v3_v1.yaml"),
+			format:   schema.FormatBootstrapYAML,
 		},
 		{
-			name:             "tier_a/unregistered_any_json",
-			tier:             "tier_a",
-			filePath:         filepath.Join(tierA, "unregistered_any_json.yaml"),
-			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
-			envoyValidatable: false,
+			name:     "tier_a/unregistered_any_json",
+			filePath: filepath.Join(tierA, "unregistered_any_json.yaml"),
+			format:   schema.FormatBootstrapYAML,
 		},
 		{
-			name:             "tier_a/any_raw_binary_envelope",
-			tier:             "tier_a",
-			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			buildEnvelopes:   buildAnyRawBinaryEnvelopes,
-			validateProto:    true,
-			skipEncode:       true, // Avoids E3012 on unregistered any_raw JSON/YAML serialization
-			envoyValidatable: false,
+			name:           "tier_a/any_raw_binary_envelope",
+			format:         schema.FormatBootstrapYAML,
+			buildEnvelopes: buildAnyRawBinaryEnvelopes,
+			skipEncode:     true, // Avoids E3012 on unregistered any_raw JSON/YAML serialization
 		},
 		{
-			name:             "tier_a/unknown_fields_wire",
-			tier:             "tier_a",
-			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			buildEnvelopes:   buildUnknownFieldsEnvelopes,
-			validateProto:    true,
-			skipEncode:       true, // protojson drops wire unknown fields; test envelope-level fidelity
-			envoyValidatable: false,
+			name:           "tier_a/unknown_fields_wire",
+			format:         schema.FormatBootstrapYAML,
+			buildEnvelopes: buildUnknownFieldsEnvelopes,
+			skipEncode:     true, // protojson drops wire unknown fields; test envelope-level fidelity
 		},
 		{
-			name:             "tier_a/raw_nested_and_merge",
-			tier:             "tier_a",
-			filePath:         filepath.Join(tierA, "raw_nested_and_merge.yaml"),
-			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
-			envoyValidatable: false, // references /etc/envoy/certs paths
+			name:     "tier_a/raw_nested_and_merge",
+			filePath: filepath.Join(tierA, "raw_nested_and_merge.yaml"),
+			format:   schema.FormatBootstrapYAML, // references /etc/envoy/certs paths
 		},
 		{
 			name:             "tier_a/header_mutations_fallback",
-			tier:             "tier_a",
 			filePath:         filepath.Join(tierA, "header_mutations_fallback.yaml"),
 			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
 			envoyValidatable: true,
 		},
 		{
 			name:             "tier_a/retry_on_non_canonical",
-			tier:             "tier_a",
 			filePath:         filepath.Join(tierA, "retry_on_non_canonical.yaml"),
 			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
 			envoyValidatable: true,
 		},
 		{
-			name:             "tier_a/addresses_udp_pipe_internal",
-			tier:             "tier_a",
-			filePath:         filepath.Join(tierA, "addresses_udp_pipe_internal.yaml"),
-			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
-			envoyValidatable: false,
+			name:     "tier_a/addresses_udp_pipe_internal",
+			filePath: filepath.Join(tierA, "addresses_udp_pipe_internal.yaml"),
+			format:   schema.FormatBootstrapYAML,
 		},
 		{
-			name:             "tier_a/open_enum_unknown",
-			tier:             "tier_a",
-			filePath:         filepath.Join(tierA, "open_enum_unknown.yaml"),
-			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    false, // PGV rejects unknown enum number 99
-			envoyValidatable: false,
+			name:              "tier_a/open_enum_unknown",
+			filePath:          filepath.Join(tierA, "open_enum_unknown.yaml"),
+			format:            schema.FormatBootstrapYAML,
+			skipValidateProto: true, // PGV rejects unknown enum number 99
 		},
 		{
 			name:             "tier_a/durations_and_bytesizes",
-			tier:             "tier_a",
 			filePath:         filepath.Join(tierA, "durations_and_bytesizes.yaml"),
 			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
 			envoyValidatable: true,
 		},
 		{
-			name:             "tier_a/datasources_and_unnamed",
-			tier:             "tier_a",
-			filePath:         filepath.Join(tierA, "datasources_and_unnamed.yaml"),
-			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
-			envoyValidatable: false,
+			name:     "tier_a/datasources_and_unnamed",
+			filePath: filepath.Join(tierA, "datasources_and_unnamed.yaml"),
+			format:   schema.FormatBootstrapYAML,
 		},
 		{
 			name:             "tier_a/formats_bootstrap_json",
-			tier:             "tier_a",
 			filePath:         filepath.Join(tierA, "formats_bootstrap.json"),
 			format:           schema.FormatBootstrapJSON,
-			compileFormat:    schema.FormatBootstrapJSON,
-			validateProto:    true,
 			envoyValidatable: true,
 		},
 		{
-			name:             "tier_a/formats_resource_multi_yaml",
-			tier:             "tier_a",
-			filePath:         filepath.Join(tierA, "formats_resource_multi.yaml"),
-			format:           schema.FormatResourceYAML,
-			compileFormat:    schema.FormatResourceYAML,
-			validateProto:    true,
-			envoyValidatable: false,
+			name:     "tier_a/formats_resource_multi_yaml",
+			filePath: filepath.Join(tierA, "formats_resource_multi.yaml"),
+			format:   schema.FormatResourceYAML,
 		},
 		{
-			name:             "tier_a/formats_resource_array_json",
-			tier:             "tier_a",
-			filePath:         filepath.Join(tierA, "formats_resource_array.json"),
-			format:           schema.FormatResourceJSON,
-			compileFormat:    schema.FormatResourceJSON,
-			validateProto:    true,
-			envoyValidatable: false,
+			name:     "tier_a/formats_resource_array_json",
+			filePath: filepath.Join(tierA, "formats_resource_array.json"),
+			format:   schema.FormatResourceJSON,
 		},
 		{
-			name:             "tier_a/formats_snapshot_yaml",
-			tier:             "tier_a",
-			filePath:         filepath.Join(tierA, "formats_snapshot.yaml"),
-			format:           schema.FormatXDSSnapshotYAML,
-			compileFormat:    schema.FormatXDSSnapshotYAML,
-			validateProto:    true,
-			envoyValidatable: false,
+			name:     "tier_a/formats_snapshot_yaml",
+			filePath: filepath.Join(tierA, "formats_snapshot.yaml"),
+			format:   schema.FormatXDSSnapshotYAML,
 		},
 		{
-			name:             "tier_a/formats_snapshot_json",
-			tier:             "tier_a",
-			filePath:         filepath.Join(tierA, "formats_snapshot.json"),
-			format:           schema.FormatXDSSnapshotJSON,
-			compileFormat:    schema.FormatXDSSnapshotJSON,
-			validateProto:    true,
-			envoyValidatable: false,
+			name:     "tier_a/formats_snapshot_json",
+			filePath: filepath.Join(tierA, "formats_snapshot.json"),
+			format:   schema.FormatXDSSnapshotJSON,
 		},
 
 		// --- Tier B: Envoy Real-World Examples ---
 		{
 			name:             "tier_b/front_proxy",
-			tier:             "tier_b",
 			filePath:         filepath.Join(tierB, "front_proxy.yaml"),
 			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
 			envoyValidatable: true,
 		},
 		{
-			name:             "tier_b/mtls_downstream_upstream",
-			tier:             "tier_b",
-			filePath:         filepath.Join(tierB, "mtls_downstream_upstream.yaml"),
-			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
-			envoyValidatable: false, // references cert filenames
+			name:     "tier_b/mtls_downstream_upstream",
+			filePath: filepath.Join(tierB, "mtls_downstream_upstream.yaml"),
+			format:   schema.FormatBootstrapYAML, // references cert filenames
 		},
 		{
 			name:             "tier_b/weighted_clusters_traffic_split",
-			tier:             "tier_b",
 			filePath:         filepath.Join(tierB, "weighted_clusters_traffic_split.yaml"),
 			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
 			envoyValidatable: true,
 		},
 		{
 			name:             "tier_b/http_filters_all_tier1",
-			tier:             "tier_b",
 			filePath:         filepath.Join(tierB, "http_filters_all_tier1.yaml"),
 			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
 			envoyValidatable: true,
 		},
 		{
 			name:             "tier_b/tcp_proxy",
-			tier:             "tier_b",
 			filePath:         filepath.Join(tierB, "tcp_proxy.yaml"),
 			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
 			envoyValidatable: true,
 		},
 		{
 			name:             "tier_b/dynamic_ads_bootstrap",
-			tier:             "tier_b",
 			filePath:         filepath.Join(tierB, "dynamic_ads_bootstrap.yaml"),
 			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
 			envoyValidatable: true,
 		},
 		{
-			name:             "tier_b/multi_listener_sni_chains",
-			tier:             "tier_b",
-			filePath:         filepath.Join(tierB, "multi_listener_sni_chains.yaml"),
-			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
-			envoyValidatable: false, // references cert filenames
+			name:     "tier_b/multi_listener_sni_chains",
+			filePath: filepath.Join(tierB, "multi_listener_sni_chains.yaml"),
+			format:   schema.FormatBootstrapYAML, // references cert filenames
 		},
 		{
 			name:             "tier_b/http2_outlier_circuit_breakers",
-			tier:             "tier_b",
 			filePath:         filepath.Join(tierB, "http2_outlier_circuit_breakers.yaml"),
 			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
 			envoyValidatable: true,
 		},
 		{
 			name:             "tier_b/bootstrap_json_gateway",
-			tier:             "tier_b",
 			filePath:         filepath.Join(tierB, "bootstrap_json_gateway.json"),
 			format:           schema.FormatBootstrapJSON,
-			compileFormat:    schema.FormatBootstrapJSON,
-			validateProto:    true,
 			envoyValidatable: true,
 		},
 		{
 			name:             "tier_b/tier2_filters_brotli_buffer_ratelimit",
-			tier:             "tier_b",
 			filePath:         filepath.Join(tierB, "tier2_filters_brotli_buffer_ratelimit.yaml"),
 			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
 			envoyValidatable: true,
 		},
 		{
-			name:             "tier_b/standalone_multi_resource_yaml",
-			tier:             "tier_b",
-			filePath:         filepath.Join(tierB, "standalone_multi_resource.yaml"),
-			format:           schema.FormatResourceYAML,
-			compileFormat:    schema.FormatResourceYAML,
-			validateProto:    true,
-			envoyValidatable: false,
+			name:     "tier_b/standalone_multi_resource_yaml",
+			filePath: filepath.Join(tierB, "standalone_multi_resource.yaml"),
+			format:   schema.FormatResourceYAML,
 		},
 		{
-			name:             "tier_b/standalone_multi_resource_json",
-			tier:             "tier_b",
-			filePath:         filepath.Join(tierB, "standalone_multi_resource.json"),
-			format:           schema.FormatResourceJSON,
-			compileFormat:    schema.FormatResourceJSON,
-			validateProto:    true,
-			envoyValidatable: false,
+			name:     "tier_b/standalone_multi_resource_json",
+			filePath: filepath.Join(tierB, "standalone_multi_resource.json"),
+			format:   schema.FormatResourceJSON,
 		},
 
 		// --- Tier C: Control Plane & Admin /config_dump ---
 		{
-			name:             "tier_c/istio_sidecar_snapshot",
-			tier:             "tier_c",
-			filePath:         filepath.Join(tierC, "istio_sidecar_snapshot.json"),
-			format:           schema.FormatXDSSnapshotJSON,
-			compileFormat:    schema.FormatXDSSnapshotJSON,
-			validateProto:    true,
-			envoyValidatable: false,
+			name:     "tier_c/istio_sidecar_snapshot",
+			filePath: filepath.Join(tierC, "istio_sidecar_snapshot.json"),
+			format:   schema.FormatXDSSnapshotJSON,
 		},
 		{
-			name:             "tier_c/envoy_gateway_snapshot",
-			tier:             "tier_c",
-			filePath:         filepath.Join(tierC, "envoy_gateway_snapshot.yaml"),
-			format:           schema.FormatXDSSnapshotYAML,
-			compileFormat:    schema.FormatXDSSnapshotYAML,
-			validateProto:    true,
-			envoyValidatable: false,
+			name:     "tier_c/envoy_gateway_snapshot",
+			filePath: filepath.Join(tierC, "envoy_gateway_snapshot.yaml"),
+			format:   schema.FormatXDSSnapshotYAML,
 		},
 		{
-			name:             "tier_c/config_dump_mixed_static_dynamic",
-			tier:             "tier_c",
-			filePath:         filepath.Join(tierC, "config_dump_mixed_static_dynamic.json"),
-			format:           schema.FormatConfigDump,
-			compileFormat:    schema.FormatResourceYAML,
-			validateProto:    true,
-			skipEncode:       true,
-			envoyValidatable: false,
+			name:       "tier_c/config_dump_mixed_static_dynamic",
+			filePath:   filepath.Join(tierC, "config_dump_mixed_static_dynamic.json"),
+			format:     schema.FormatConfigDump,
+			skipEncode: true,
 		},
 		{
-			name:             "tier_c/config_dump_static_only",
-			tier:             "tier_c",
-			filePath:         filepath.Join(tierC, "config_dump_static_only.json"),
-			format:           schema.FormatConfigDump,
-			compileFormat:    schema.FormatResourceYAML,
-			validateProto:    true,
-			skipEncode:       true,
-			envoyValidatable: false,
+			name:       "tier_c/config_dump_static_only",
+			filePath:   filepath.Join(tierC, "config_dump_static_only.json"),
+			format:     schema.FormatConfigDump,
+			skipEncode: true,
 		},
 		{
-			name:             "tier_c/egress_bootstrap",
-			tier:             "tier_c",
-			filePath:         filepath.Join(tierC, "egress_bootstrap.yaml"),
-			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
-			envoyValidatable: false, // references filesystem SDS & dynamic module paths
+			name:     "tier_c/egress_bootstrap",
+			filePath: filepath.Join(tierC, "egress_bootstrap.yaml"),
+			format:   schema.FormatBootstrapYAML, // references filesystem SDS & dynamic module paths
 		},
 		{
 			name:             "tier_c/ingress_bootstrap",
-			tier:             "tier_c",
 			filePath:         filepath.Join(tierC, "ingress_bootstrap.yaml"),
 			format:           schema.FormatBootstrapYAML,
-			compileFormat:    schema.FormatBootstrapYAML,
-			validateProto:    true,
 			envoyValidatable: true,
 		},
 		{
-			name:             "tier_c/ingress_xds_snapshot",
-			tier:             "tier_c",
-			filePath:         filepath.Join(tierC, "ingress_xds_snapshot.yaml"),
-			format:           schema.FormatXDSSnapshotYAML,
-			compileFormat:    schema.FormatXDSSnapshotYAML,
-			validateProto:    true,
-			envoyValidatable: false, // xDS snapshot (not standalone bootstrap)
+			name:     "tier_c/ingress_xds_snapshot",
+			filePath: filepath.Join(tierC, "ingress_xds_snapshot.yaml"),
+			format:   schema.FormatXDSSnapshotYAML,
 		},
 		{
-			name:          "tier_c/scale_300_routes_bootstrap",
-			tier:          "tier_c",
-			format:        schema.FormatBootstrapYAML,
-			compileFormat: schema.FormatBootstrapYAML,
+			name:   "tier_c/scale_300_routes_bootstrap",
+			format: schema.FormatBootstrapYAML,
 			buildEnvelopes: func(t testing.TB, _ *schema.SchemaRegistry) []*schema.XDSMessage {
 				return buildLargeRoutesBootstrap(t, 10, 30, 20)
 			},
-			validateProto:    true,
 			envoyValidatable: true,
 		},
 		{
-			name:          "tier_c/scale_config_dump_100_clusters_200_routes",
-			tier:          "tier_c",
-			format:        schema.FormatConfigDump,
-			compileFormat: schema.FormatResourceYAML,
+			name:   "tier_c/scale_config_dump_100_clusters_200_routes",
+			format: schema.FormatConfigDump,
 			buildRaw: func(t testing.TB) []byte {
 				return buildLargeConfigDumpJSON(t, 100, 200)
 			},
-			validateProto:    true,
-			skipEncode:       true,
-			envoyValidatable: false,
+			skipEncode: true,
 		},
 	}
 }
@@ -1248,12 +1022,8 @@ func (f conformanceFixture) loadInput(t testing.TB, reg *schema.SchemaRegistry) 
 		}
 	}
 	envs, detected, decDiags := schema.DecodeWire(raw, f.format, reg, schema.DefaultDecodeOptions())
-	if len(decDiags) > 0 {
-		for _, d := range decDiags {
-			if d.Severity == 1 { // SeverityError
-				t.Fatalf("DecodeWire(%s, %s) failed: %v", f.name, f.format, decDiags)
-			}
-		}
+	if diag.HasErrors(decDiags) {
+		t.Fatalf("DecodeWire(%s, %s) failed: %v", f.name, f.format, decDiags)
 	}
 	return envs, raw, detected
 }

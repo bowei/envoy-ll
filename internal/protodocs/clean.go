@@ -5,8 +5,8 @@ import (
 	"strings"
 )
 
-// ProtodocMeta holds structured metadata parsed out of Envoy [#...] directives.
-type ProtodocMeta struct {
+// protodocMeta holds structured metadata parsed out of Envoy [#...] directives.
+type protodocMeta struct {
 	Title             string
 	Extension         string
 	ExtensionCategory string
@@ -33,10 +33,10 @@ var (
 	reRSTDirective = regexp.MustCompile(`^\.\.\s+([a-zA-Z0-9_-]+)::(.*)$`)
 )
 
-// CleanComment normalizes raw protobuf/Envoy RST comments into clean Markdown
+// cleanComment normalizes raw protobuf/Envoy RST comments into clean Markdown
 // and extracts structured Envoy [#...] directives.
-func CleanComment(raw string) (string, ProtodocMeta) {
-	var meta ProtodocMeta
+func cleanComment(raw string) (string, protodocMeta) {
+	var meta protodocMeta
 	if strings.TrimSpace(raw) == "" {
 		return "", meta
 	}
@@ -50,11 +50,7 @@ func CleanComment(raw string) (string, ProtodocMeta) {
 	text := strings.Join(lines, "\n")
 
 	// Extract and strip Envoy [#...] directives.
-	text = reEnvoyDirective.ReplaceAllStringFunc(text, func(match string) string {
-		sub := reEnvoyDirective.FindStringSubmatch(match)
-		if len(sub) < 3 {
-			return ""
-		}
+	text = replaceSubmatch(reEnvoyDirective, text, func(sub []string) string {
 		tag := strings.ToLower(strings.TrimSpace(sub[1]))
 		val := collapseSpaces(sub[2])
 		switch tag {
@@ -72,11 +68,8 @@ func CleanComment(raw string) (string, ProtodocMeta) {
 			}
 		case "not-implemented-hide":
 			meta.NotImplemented = true
-		case "next-free-field", "comment", "next-major-version", "extension-status",
-			"todo", "protodoc-dependencies", "v2-migration", "xds-proto-status":
-			// Strip internal maintainer directives.
 		default:
-			// Strip unknown [#...] metadata tags so they don't clutter UI docs.
+			// Strip internal/unknown [#...] metadata tags so they don't clutter UI docs.
 		}
 		return ""
 	})
@@ -99,12 +92,33 @@ func collapseSpaces(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-func normalizeSphinxInline(s string) string {
-	s = reSphinxRefAngle.ReplaceAllStringFunc(s, func(m string) string {
-		sub := reSphinxRefAngle.FindStringSubmatch(m)
-		if len(sub) < 3 {
-			return m
+// replaceSubmatch replaces each match of re in s in a single regex pass,
+// passing the matched full string and capture groups to fn.
+func replaceSubmatch(re *regexp.Regexp, s string, fn func(sub []string) string) string {
+	idxs := re.FindAllStringSubmatchIndex(s, -1)
+	if len(idxs) == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	last := 0
+	for _, loc := range idxs {
+		b.WriteString(s[last:loc[0]])
+		sub := make([]string, len(loc)/2)
+		for i := range sub {
+			if loc[2*i] >= 0 {
+				sub[i] = s[loc[2*i]:loc[2*i+1]]
+			}
 		}
+		b.WriteString(fn(sub))
+		last = loc[1]
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+func normalizeSphinxInline(s string) string {
+	s = replaceSubmatch(reSphinxRefAngle, s, func(sub []string) string {
 		label := collapseSpaces(sub[1])
 		target := collapseSpaces(sub[2])
 		if protoTarget, ok := resolveEnvoyRefTarget(target); ok {
@@ -113,11 +127,7 @@ func normalizeSphinxInline(s string) string {
 		return label
 	})
 
-	s = reSphinxRefBare.ReplaceAllStringFunc(s, func(m string) string {
-		sub := reSphinxRefBare.FindStringSubmatch(m)
-		if len(sub) < 2 {
-			return m
-		}
+	s = replaceSubmatch(reSphinxRefBare, s, func(sub []string) string {
 		target := collapseSpaces(sub[1])
 		if protoTarget, ok := resolveEnvoyRefTarget(target); ok {
 			label := shortLabelForProtoTarget(protoTarget)
@@ -126,11 +136,7 @@ func normalizeSphinxInline(s string) string {
 		return target
 	})
 
-	s = reRSTExternalLink.ReplaceAllStringFunc(s, func(m string) string {
-		sub := reRSTExternalLink.FindStringSubmatch(m)
-		if len(sub) < 3 {
-			return m
-		}
+	s = replaceSubmatch(reRSTExternalLink, s, func(sub []string) string {
 		return "[" + collapseSpaces(sub[1]) + "](" + strings.TrimSpace(sub[2]) + ")"
 	})
 
@@ -142,33 +148,29 @@ func normalizeSphinxInline(s string) string {
 // resolveEnvoyRefTarget converts Envoy Sphinx anchor names into canonical
 // "proto:<fullName>" or "proto:<fullName>#<member>" URIs.
 func resolveEnvoyRefTarget(target string) (string, bool) {
-	switch {
-	case strings.HasPrefix(target, "envoy_v3_api_msg_"):
-		rest := strings.TrimPrefix(target, "envoy_v3_api_msg_")
-		return "proto:" + qualifyEnvoySymbol(rest), true
-	case strings.HasPrefix(target, "envoy_v3_api_enum_value_"):
-		rest := strings.TrimPrefix(target, "envoy_v3_api_enum_value_")
-		sym := qualifyEnvoySymbol(rest)
-		if dot := strings.LastIndexByte(sym, '.'); dot > 0 {
-			return "proto:" + sym[:dot] + "#" + sym[dot+1:], true
+	for _, p := range []struct {
+		prefix   string
+		isMember bool
+	}{
+		{"envoy_v3_api_msg_", false},
+		{"envoy_v3_api_enum_value_", true},
+		{"envoy_v3_api_enum_", false},
+		{"envoy_v3_api_field_", true},
+	} {
+		if rest, ok := strings.CutPrefix(target, p.prefix); ok {
+			sym := qualifyEnvoySymbol(rest)
+			if p.isMember {
+				if dot := strings.LastIndexByte(sym, '.'); dot > 0 {
+					return "proto:" + sym[:dot] + "#" + sym[dot+1:], true
+				}
+			}
+			return "proto:" + sym, true
 		}
-		return "proto:" + sym, true
-	case strings.HasPrefix(target, "envoy_v3_api_enum_"):
-		rest := strings.TrimPrefix(target, "envoy_v3_api_enum_")
-		return "proto:" + qualifyEnvoySymbol(rest), true
-	case strings.HasPrefix(target, "envoy_v3_api_field_"):
-		rest := strings.TrimPrefix(target, "envoy_v3_api_field_")
-		sym := qualifyEnvoySymbol(rest)
-		if dot := strings.LastIndexByte(sym, '.'); dot > 0 {
-			return "proto:" + sym[:dot] + "#" + sym[dot+1:], true
-		}
-		return "proto:" + sym, true
-	case strings.HasPrefix(target, "envoy_v3_api_file_"):
-		rest := strings.TrimPrefix(target, "envoy_v3_api_file_")
-		return "file:" + rest, true
-	default:
-		return "", false
 	}
+	if rest, ok := strings.CutPrefix(target, "envoy_v3_api_file_"); ok {
+		return "file:" + rest, true
+	}
+	return "", false
 }
 
 func qualifyEnvoySymbol(rest string) string {

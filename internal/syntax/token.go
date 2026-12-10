@@ -856,10 +856,9 @@ func parseDurationExact(raw string) (int64, int32, bool, error) {
 	return secs, nanos, usedMicro, nil
 }
 
-// formatCanonicalDuration produces the canonical ELL duration representation
-// for google.protobuf.Duration (Seconds, Nanos).
-func formatCanonicalDuration(seconds int64, nanos int32) string {
-	// Normalize out-of-range nanos or mismatched signs safely.
+// NormalizeDuration normalizes out-of-range nanos or mismatched signs into
+// canonical google.protobuf.Duration (Seconds, Nanos) form.
+func NormalizeDuration(seconds int64, nanos int32) (int64, int32) {
 	if nanos >= 1_000_000_000 || nanos <= -1_000_000_000 {
 		seconds += int64(nanos / 1_000_000_000)
 		nanos %= 1_000_000_000
@@ -871,6 +870,30 @@ func formatCanonicalDuration(seconds int64, nanos int32) string {
 		seconds++
 		nanos -= 1_000_000_000
 	}
+	return seconds, nanos
+}
+
+// ParseDuration parses an ELL duration literal into exact (Seconds, Nanos).
+func ParseDuration(raw string) (int64, int32, error) {
+	secs, nanos, _, err := parseDurationExact(raw)
+	return secs, nanos, err
+}
+
+// FormatDuration produces the canonical ELL duration representation for
+// google.protobuf.Duration (Seconds, Nanos), safe across the full int64 range.
+func FormatDuration(seconds int64, nanos int32) string {
+	return formatCanonicalDuration(seconds, nanos)
+}
+
+// ParseByteSize parses a byte-size literal into exact (bytes, unit).
+func ParseByteSize(raw string) (uint64, ByteUnit, error) {
+	return parseByteSizeExact(raw)
+}
+
+// formatCanonicalDuration produces the canonical ELL duration representation
+// for google.protobuf.Duration (Seconds, Nanos).
+func formatCanonicalDuration(seconds int64, nanos int32) string {
+	seconds, nanos = NormalizeDuration(seconds, nanos)
 
 	if seconds == 0 && nanos == 0 {
 		return "0s"
@@ -879,13 +902,13 @@ func formatCanonicalDuration(seconds int64, nanos int32) string {
 	neg := seconds < 0 || nanos < 0
 	var absSec uint64
 	if seconds < 0 {
-		absSec = uint64(-seconds)
+		absSec = uint64(-(seconds + 1)) + 1
 	} else {
 		absSec = uint64(seconds)
 	}
 	var absNanos uint64
 	if nanos < 0 {
-		absNanos = uint64(-nanos)
+		absNanos = uint64(-int64(nanos))
 	} else {
 		absNanos = uint64(nanos)
 	}

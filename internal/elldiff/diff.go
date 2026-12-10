@@ -1,7 +1,8 @@
 package elldiff
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 
 	"github.com/envoy-little-lang/ell/internal/syntax"
 )
@@ -122,16 +123,10 @@ func makeExprDiff(change ChangeKind, left, right syntax.Expr) *ExprDiff {
 }
 
 func (d *differ) itemsEqual(a, b syntax.Item, depth int) bool {
-	if itemStructHash(a, d.leftAliases, depth) != itemStructHash(b, d.rightAliases, depth) {
-		return false
-	}
 	return itemsStructEqual(a, b, d.leftAliases, d.rightAliases, depth)
 }
 
 func (d *differ) exprsEqual(a, b syntax.Expr, depth int) bool {
-	if exprStructHash(a, d.leftAliases, depth) != exprStructHash(b, d.rightAliases, depth) {
-		return false
-	}
 	return exprsStructEqual(a, b, d.leftAliases, d.rightAliases, depth)
 }
 
@@ -153,19 +148,19 @@ func (d *differ) diffItem(left, right syntax.Item, depth int) *ItemDiff {
 	case *syntax.LetDecl:
 		if rb, ok := right.(*syntax.LetDecl); ok {
 			it := makeItemDiff(Modified, left, right)
-			it.LetDiff = d.diffExpr(la.Value, rb.Value, depth+1)
+			it.ValueDiff = d.diffExpr(la.Value, rb.Value, depth+1)
 			return it
 		}
 	case *syntax.Block:
 		if rb, ok := right.(*syntax.Block); ok {
 			it := makeItemDiff(Modified, left, right)
 			it.HeaderChanged = la.Type.Raw != rb.Type.Raw ||
-				!stringSlicesEqual(
+				!slices.Equal(
 					normalizedBlockLabels(la.Type.Raw, la.Labels, d.leftAliases),
 					normalizedBlockLabels(rb.Type.Raw, rb.Labels, d.rightAliases),
 				) ||
 				la.FoldedType.Raw != rb.FoldedType.Raw ||
-				!stringSlicesEqual(
+				!slices.Equal(
 					normalizedFoldedLabels(la.FoldedLabels, d.leftAliases),
 					normalizedFoldedLabels(rb.FoldedLabels, d.rightAliases),
 				)
@@ -212,7 +207,7 @@ func (d *differ) diffExpr(left, right syntax.Expr, depth int) *ExprDiff {
 		if rb, ok := right.(*syntax.InlineBlockExpr); ok {
 			ed := makeExprDiff(Modified, left, right)
 			sameHeader := la.Type.Raw == rb.Type.Raw &&
-				stringSlicesEqual(
+				slices.Equal(
 					normalizedBlockLabels(la.Type.Raw, la.Labels, d.leftAliases),
 					normalizedBlockLabels(rb.Type.Raw, rb.Labels, d.rightAliases),
 				)
@@ -249,10 +244,41 @@ type seqItemResult struct {
 	rightIdx int // original index in right slice, or -1 if Removed
 }
 
-type pendingRemovedItem struct {
-	diff            *ItemDiff
+type pendingRemoved[R any] struct {
+	diff            R
 	leftIdx         int
 	seqNextRightIdx int // >= 0 if attached before a specific rightIdx from the same sequence gap
+}
+
+// spliceRemovedInOrder merges rightDiffs (preserving B's ordering) with removed
+// items from A, placing each removed item immediately before its sequence-gap
+// successor (when >= 0) or the next surviving sibling in A's original order.
+func spliceRemovedInOrder[R any](rightDiffs []R, leftSurvivingRight []int, removed []pendingRemoved[R]) []R {
+	slices.SortFunc(removed, func(a, b pendingRemoved[R]) int {
+		return cmp.Compare(a.leftIdx, b.leftIdx)
+	})
+	removedBeforeRight := make([][]R, len(rightDiffs)+1)
+	for _, rem := range removed {
+		target := rem.seqNextRightIdx
+		if target < 0 {
+			for j := rem.leftIdx + 1; j < len(leftSurvivingRight); j++ {
+				if leftSurvivingRight[j] >= 0 {
+					target = leftSurvivingRight[j]
+					break
+				}
+			}
+		}
+		if target < 0 || target > len(rightDiffs) {
+			target = len(rightDiffs)
+		}
+		removedBeforeRight[target] = append(removedBeforeRight[target], rem.diff)
+	}
+	out := make([]R, 0, len(rightDiffs)+len(removed))
+	for rIdx, rd := range rightDiffs {
+		out = append(out, removedBeforeRight[rIdx]...)
+		out = append(out, rd)
+	}
+	return append(out, removedBeforeRight[len(rightDiffs)]...)
 }
 
 func (d *differ) diffItemSlice(left, right []syntax.Item, parentBlockType string, depth int) []*ItemDiff {
@@ -311,7 +337,7 @@ func (d *differ) diffItemSlice(left, right []syntax.Item, parentBlockType string
 	for i := range leftSurvivingRight {
 		leftSurvivingRight[i] = -1
 	}
-	var removedPending []pendingRemovedItem
+	var removedPending []pendingRemoved[*ItemDiff]
 
 	for _, k := range groupKeys {
 		gL := leftGroups[k]
@@ -323,7 +349,7 @@ func (d *differ) diffItemSlice(left, right []syntax.Item, parentBlockType string
 			}
 		case len(gR) == 0:
 			for _, li := range gL {
-				removedPending = append(removedPending, pendingRemovedItem{
+				removedPending = append(removedPending, pendingRemoved[*ItemDiff]{
 					diff:            makeItemDiff(Removed, li.item, nil),
 					leftIdx:         li.idx,
 					seqNextRightIdx: -1,
@@ -353,7 +379,7 @@ func (d *differ) diffItemSlice(left, right []syntax.Item, parentBlockType string
 						leftSurvivingRight[res.leftIdx] = res.rightIdx
 					}
 				} else {
-					removedPending = append(removedPending, pendingRemovedItem{
+					removedPending = append(removedPending, pendingRemoved[*ItemDiff]{
 						diff:            res.diff,
 						leftIdx:         res.leftIdx,
 						seqNextRightIdx: nextRight[i],
@@ -363,38 +389,7 @@ func (d *differ) diffItemSlice(left, right []syntax.Item, parentBlockType string
 		}
 	}
 
-	// Deterministic display order:
-	// Preserve B's ordering for surviving/added items, and splice each removed item
-	// from A immediately before its sequence-gap successor (if any) or the next
-	// surviving sibling in A's original order (or at the end if none survives).
-	sort.Slice(removedPending, func(i, j int) bool {
-		return removedPending[i].leftIdx < removedPending[j].leftIdx
-	})
-
-	removedBeforeRight := make([][]*ItemDiff, len(right)+1)
-	for _, rem := range removedPending {
-		target := rem.seqNextRightIdx
-		if target < 0 {
-			for j := rem.leftIdx + 1; j < len(left); j++ {
-				if leftSurvivingRight[j] >= 0 {
-					target = leftSurvivingRight[j]
-					break
-				}
-			}
-		}
-		if target < 0 || target > len(right) {
-			target = len(right)
-		}
-		removedBeforeRight[target] = append(removedBeforeRight[target], rem.diff)
-	}
-
-	out := make([]*ItemDiff, 0, len(right)+len(removedPending))
-	for rIdx := 0; rIdx < len(right); rIdx++ {
-		out = append(out, removedBeforeRight[rIdx]...)
-		out = append(out, rightDiffs[rIdx])
-	}
-	out = append(out, removedBeforeRight[len(right)]...)
-	return out
+	return spliceRemovedInOrder(rightDiffs, leftSurvivingRight, removedPending)
 }
 
 func wrapItems(items []syntax.Item) []indexedItem {
@@ -408,11 +403,6 @@ func wrapItems(items []syntax.Item) []indexedItem {
 type indexedEntry struct {
 	entry *syntax.ObjectEntry
 	idx   int
-}
-
-type pendingRemovedEntry struct {
-	diff    *ObjectEntryDiff
-	leftIdx int
 }
 
 func (d *differ) diffObjectEntries(left, right []syntax.ObjectEntry, depth int) []*ObjectEntryDiff {
@@ -465,15 +455,12 @@ func (d *differ) diffObjectEntries(left, right []syntax.ObjectEntry, depth int) 
 	for i := range leftSurvivingRight {
 		leftSurvivingRight[i] = -1
 	}
-	var removedPending []pendingRemovedEntry
+	var removedPending []pendingRemoved[*ObjectEntryDiff]
 
 	for _, k := range keys {
 		gL := leftGroups[k]
 		gR := rightGroups[k]
-		common := len(gL)
-		if len(gR) < common {
-			common = len(gR)
-		}
+		common := min(len(gL), len(gR))
 		for i := 0; i < common; i++ {
 			le := gL[i].entry
 			re := gR[i].entry
@@ -507,40 +494,19 @@ func (d *differ) diffObjectEntries(left, right []syntax.ObjectEntry, depth int) 
 		}
 		for i := common; i < len(gL); i++ {
 			le := gL[i].entry
-			removedPending = append(removedPending, pendingRemovedEntry{
+			removedPending = append(removedPending, pendingRemoved[*ObjectEntryDiff]{
 				diff: &ObjectEntryDiff{
 					Key:       k,
 					Change:    Removed,
 					LeftEntry: le,
 				},
-				leftIdx: gL[i].idx,
+				leftIdx:         gL[i].idx,
+				seqNextRightIdx: -1,
 			})
 		}
 	}
 
-	sort.Slice(removedPending, func(i, j int) bool {
-		return removedPending[i].leftIdx < removedPending[j].leftIdx
-	})
-
-	removedBeforeRight := make([][]*ObjectEntryDiff, len(right)+1)
-	for _, rem := range removedPending {
-		target := len(right)
-		for j := rem.leftIdx + 1; j < len(left); j++ {
-			if leftSurvivingRight[j] >= 0 {
-				target = leftSurvivingRight[j]
-				break
-			}
-		}
-		removedBeforeRight[target] = append(removedBeforeRight[target], rem.diff)
-	}
-
-	out := make([]*ObjectEntryDiff, 0, len(right)+len(removedPending))
-	for rIdx := 0; rIdx < len(right); rIdx++ {
-		out = append(out, removedBeforeRight[rIdx]...)
-		out = append(out, rightDiffs[rIdx])
-	}
-	out = append(out, removedBeforeRight[len(right)]...)
-	return out
+	return spliceRemovedInOrder(rightDiffs, leftSurvivingRight, removedPending)
 }
 
 // =============================================================================
@@ -633,7 +599,7 @@ func computeMonotonicPairs(m, n int, sim func(i, j int) float64) []anchorPair {
 			}
 			if s := scores[i*n+j]; s > 0 {
 				pairScore := s + dp[(i+1)*cols+j+1]
-				if pairScore > best+eps || (pairScore >= best-eps && ch != 1) {
+				if pairScore >= best-eps {
 					best = pairScore
 					ch = 1 // pair (i, j)
 				}
@@ -660,211 +626,32 @@ func computeMonotonicPairs(m, n int, sim func(i, j int) float64) []anchorPair {
 	return pairs
 }
 
-func (d *differ) diffIndexedItemSequence(left, right []indexedItem, depth int) []seqItemResult {
-	m, n := len(left), len(right)
-	leftHashes := make([]uint64, m)
-	for i, li := range left {
-		leftHashes[i] = itemStructHash(li.item, d.leftAliases, depth)
-	}
-	rightHashes := make([]uint64, n)
-	for j, ri := range right {
-		rightHashes[j] = itemStructHash(ri.item, d.rightAliases, depth)
-	}
-
-	eq := func(i, j int) bool {
-		return leftHashes[i] == rightHashes[j] &&
-			itemsStructEqual(left[i].item, right[j].item, d.leftAliases, d.rightAliases, depth)
-	}
-
-	// Step A: Prefix/suffix strip.
-	prefix := 0
-	for prefix < m && prefix < n && eq(prefix, prefix) {
-		prefix++
-	}
-	suffix := 0
-	for suffix < m-prefix && suffix < n-prefix && eq(m-1-suffix, n-1-suffix) {
-		suffix++
-	}
-
-	var out []seqItemResult
-	for i := 0; i < prefix; i++ {
-		out = append(out, seqItemResult{
-			diff:     makeItemDiff(Unchanged, left[i].item, right[i].item),
-			leftIdx:  left[i].idx,
-			rightIdx: right[i].idx,
-		})
-	}
-
-	midL := left[prefix : m-suffix]
-	midR := right[prefix : n-suffix]
-	midLH := leftHashes[prefix : m-suffix]
-	midRH := rightHashes[prefix : n-suffix]
-
-	emitItemGap := func(gapL, gapR []indexedItem) {
-		if len(gapL) == 0 {
-			for _, ri := range gapR {
-				out = append(out, seqItemResult{
-					diff:     makeItemDiff(Added, nil, ri.item),
-					leftIdx:  -1,
-					rightIdx: ri.idx,
-				})
-			}
-			return
-		}
-		if len(gapR) == 0 {
-			for _, li := range gapL {
-				out = append(out, seqItemResult{
-					diff:     makeItemDiff(Removed, li.item, nil),
-					leftIdx:  li.idx,
-					rightIdx: -1,
-				})
-			}
-			return
-		}
-		pairs := computeMonotonicPairs(len(gapL), len(gapR), func(i, j int) float64 {
-			return d.itemSimilarity(gapL[i].item, gapR[j].item, len(gapL), len(gapR), depth)
-		})
-		ai, bj := 0, 0
-		for _, p := range pairs {
-			for ai < p.i {
-				out = append(out, seqItemResult{
-					diff:     makeItemDiff(Removed, gapL[ai].item, nil),
-					leftIdx:  gapL[ai].idx,
-					rightIdx: -1,
-				})
-				ai++
-			}
-			for bj < p.j {
-				out = append(out, seqItemResult{
-					diff:     makeItemDiff(Added, nil, gapR[bj].item),
-					leftIdx:  -1,
-					rightIdx: gapR[bj].idx,
-				})
-				bj++
-			}
-			out = append(out, seqItemResult{
-				diff:     d.diffItem(gapL[p.i].item, gapR[p.j].item, depth),
-				leftIdx:  gapL[p.i].idx,
-				rightIdx: gapR[p.j].idx,
-			})
-			ai = p.i + 1
-			bj = p.j + 1
-		}
-		for ai < len(gapL) {
-			out = append(out, seqItemResult{
-				diff:     makeItemDiff(Removed, gapL[ai].item, nil),
-				leftIdx:  gapL[ai].idx,
-				rightIdx: -1,
-			})
-			ai++
-		}
-		for bj < len(gapR) {
-			out = append(out, seqItemResult{
-				diff:     makeItemDiff(Added, nil, gapR[bj].item),
-				leftIdx:  -1,
-				rightIdx: gapR[bj].idx,
-			})
-			bj++
-		}
-	}
-
-	// Step B: Bounded LCS.
-	if len(midL) == 0 || len(midR) == 0 {
-		emitItemGap(midL, midR)
-	} else if len(midL)*len(midR) <= maxLCSCells {
-		anchors := computeLCSAnchors(len(midL), len(midR), func(i, j int) bool {
-			return midLH[i] == midRH[j] &&
-				itemsStructEqual(midL[i].item, midR[j].item, d.leftAliases, d.rightAliases, depth)
-		})
-		ai, bj := 0, 0
-		for _, anc := range anchors {
-			emitItemGap(midL[ai:anc.i], midR[bj:anc.j])
-			out = append(out, seqItemResult{
-				diff:     makeItemDiff(Unchanged, midL[anc.i].item, midR[anc.j].item),
-				leftIdx:  midL[anc.i].idx,
-				rightIdx: midR[anc.j].idx,
-			})
-			ai = anc.i + 1
-			bj = anc.j + 1
-		}
-		emitItemGap(midL[ai:], midR[bj:])
-	} else {
-		// Deterministic O(N) fallback above maxLCSCells.
-		limit := len(midL)
-		if len(midR) < limit {
-			limit = len(midR)
-		}
-		for i := 0; i < limit; i++ {
-			if midLH[i] == midRH[i] && itemsStructEqual(midL[i].item, midR[i].item, d.leftAliases, d.rightAliases, depth) {
-				out = append(out, seqItemResult{
-					diff:     makeItemDiff(Unchanged, midL[i].item, midR[i].item),
-					leftIdx:  midL[i].idx,
-					rightIdx: midR[i].idx,
-				})
-			} else if d.itemSimilarity(midL[i].item, midR[i].item, len(midL), len(midR), depth) > 0 {
-				out = append(out, seqItemResult{
-					diff:     d.diffItem(midL[i].item, midR[i].item, depth),
-					leftIdx:  midL[i].idx,
-					rightIdx: midR[i].idx,
-				})
-			} else {
-				out = append(out, seqItemResult{
-					diff:     makeItemDiff(Removed, midL[i].item, nil),
-					leftIdx:  midL[i].idx,
-					rightIdx: -1,
-				})
-				out = append(out, seqItemResult{
-					diff:     makeItemDiff(Added, nil, midR[i].item),
-					leftIdx:  -1,
-					rightIdx: midR[i].idx,
-				})
-			}
-		}
-		for i := limit; i < len(midL); i++ {
-			out = append(out, seqItemResult{
-				diff:     makeItemDiff(Removed, midL[i].item, nil),
-				leftIdx:  midL[i].idx,
-				rightIdx: -1,
-			})
-		}
-		for j := limit; j < len(midR); j++ {
-			out = append(out, seqItemResult{
-				diff:     makeItemDiff(Added, nil, midR[j].item),
-				leftIdx:  -1,
-				rightIdx: midR[j].idx,
-			})
-		}
-	}
-
-	for i := 0; i < suffix; i++ {
-		li := left[m-suffix+i]
-		ri := right[n-suffix+i]
-		out = append(out, seqItemResult{
-			diff:     makeItemDiff(Unchanged, li.item, ri.item),
-			leftIdx:  li.idx,
-			rightIdx: ri.idx,
-		})
-	}
-	return out
+type seqAlignOps[T, R any] struct {
+	hashLeft  func(T) uint64
+	hashRight func(T) uint64
+	equal     func(T, T) bool
+	sim       func(a, b T, gapLenA, gapLenB int) float64
+	unchanged func(T, T) R
+	modified  func(T, T) R
+	removed   func(T) R
+	added     func(T) R
 }
 
-func (d *differ) diffExprSequence(left, right []syntax.Expr, depth int) []*ExprDiff {
+func alignSequence[T, R any](left, right []T, ops seqAlignOps[T, R]) []R {
 	m, n := len(left), len(right)
 	if m == 0 && n == 0 {
 		return nil
 	}
 	leftHashes := make([]uint64, m)
-	for i, le := range left {
-		leftHashes[i] = exprStructHash(le, d.leftAliases, depth)
+	for i, l := range left {
+		leftHashes[i] = ops.hashLeft(l)
 	}
 	rightHashes := make([]uint64, n)
-	for j, re := range right {
-		rightHashes[j] = exprStructHash(re, d.rightAliases, depth)
+	for j, r := range right {
+		rightHashes[j] = ops.hashRight(r)
 	}
-
 	eq := func(i, j int) bool {
-		return leftHashes[i] == rightHashes[j] &&
-			exprsStructEqual(left[i], right[j], d.leftAliases, d.rightAliases, depth)
+		return leftHashes[i] == rightHashes[j] && ops.equal(left[i], right[j])
 	}
 
 	// Step A: Prefix/suffix strip.
@@ -877,9 +664,9 @@ func (d *differ) diffExprSequence(left, right []syntax.Expr, depth int) []*ExprD
 		suffix++
 	}
 
-	var out []*ExprDiff
+	var out []R
 	for i := 0; i < prefix; i++ {
-		out = append(out, makeExprDiff(Unchanged, left[i], right[i]))
+		out = append(out, ops.unchanged(left[i], right[i]))
 	}
 
 	midL := left[prefix : m-suffix]
@@ -887,90 +674,126 @@ func (d *differ) diffExprSequence(left, right []syntax.Expr, depth int) []*ExprD
 	midLH := leftHashes[prefix : m-suffix]
 	midRH := rightHashes[prefix : n-suffix]
 
-	emitExprGap := func(gapL, gapR []syntax.Expr) {
+	emitGap := func(gapL, gapR []T) {
 		if len(gapL) == 0 {
-			for _, re := range gapR {
-				out = append(out, makeExprDiff(Added, nil, re))
+			for _, r := range gapR {
+				out = append(out, ops.added(r))
 			}
 			return
 		}
 		if len(gapR) == 0 {
-			for _, le := range gapL {
-				out = append(out, makeExprDiff(Removed, le, nil))
+			for _, l := range gapL {
+				out = append(out, ops.removed(l))
 			}
 			return
 		}
 		pairs := computeMonotonicPairs(len(gapL), len(gapR), func(i, j int) float64 {
-			return d.exprSimilarity(gapL[i], gapR[j], len(gapL), len(gapR), depth)
+			return ops.sim(gapL[i], gapR[j], len(gapL), len(gapR))
 		})
 		ai, bj := 0, 0
 		for _, p := range pairs {
 			for ai < p.i {
-				out = append(out, makeExprDiff(Removed, gapL[ai], nil))
+				out = append(out, ops.removed(gapL[ai]))
 				ai++
 			}
 			for bj < p.j {
-				out = append(out, makeExprDiff(Added, nil, gapR[bj]))
+				out = append(out, ops.added(gapR[bj]))
 				bj++
 			}
-			out = append(out, d.diffExpr(gapL[p.i], gapR[p.j], depth))
+			out = append(out, ops.modified(gapL[p.i], gapR[p.j]))
 			ai = p.i + 1
 			bj = p.j + 1
 		}
-		for ai < len(gapL) {
-			out = append(out, makeExprDiff(Removed, gapL[ai], nil))
-			ai++
+		for ; ai < len(gapL); ai++ {
+			out = append(out, ops.removed(gapL[ai]))
 		}
-		for bj < len(gapR) {
-			out = append(out, makeExprDiff(Added, nil, gapR[bj]))
-			bj++
+		for ; bj < len(gapR); bj++ {
+			out = append(out, ops.added(gapR[bj]))
 		}
 	}
 
 	// Step B: Bounded LCS.
 	if len(midL) == 0 || len(midR) == 0 {
-		emitExprGap(midL, midR)
+		emitGap(midL, midR)
 	} else if len(midL)*len(midR) <= maxLCSCells {
 		anchors := computeLCSAnchors(len(midL), len(midR), func(i, j int) bool {
-			return midLH[i] == midRH[j] &&
-				exprsStructEqual(midL[i], midR[j], d.leftAliases, d.rightAliases, depth)
+			return midLH[i] == midRH[j] && ops.equal(midL[i], midR[j])
 		})
 		ai, bj := 0, 0
 		for _, anc := range anchors {
-			emitExprGap(midL[ai:anc.i], midR[bj:anc.j])
-			out = append(out, makeExprDiff(Unchanged, midL[anc.i], midR[anc.j]))
+			emitGap(midL[ai:anc.i], midR[bj:anc.j])
+			out = append(out, ops.unchanged(midL[anc.i], midR[anc.j]))
 			ai = anc.i + 1
 			bj = anc.j + 1
 		}
-		emitExprGap(midL[ai:], midR[bj:])
+		emitGap(midL[ai:], midR[bj:])
 	} else {
 		// Deterministic O(N) fallback above maxLCSCells.
-		limit := len(midL)
-		if len(midR) < limit {
-			limit = len(midR)
-		}
+		limit := min(len(midL), len(midR))
 		for i := 0; i < limit; i++ {
-			if midLH[i] == midRH[i] && exprsStructEqual(midL[i], midR[i], d.leftAliases, d.rightAliases, depth) {
-				out = append(out, makeExprDiff(Unchanged, midL[i], midR[i]))
-			} else if d.exprSimilarity(midL[i], midR[i], len(midL), len(midR), depth) > 0 {
-				out = append(out, d.diffExpr(midL[i], midR[i], depth))
+			if midLH[i] == midRH[i] && ops.equal(midL[i], midR[i]) {
+				out = append(out, ops.unchanged(midL[i], midR[i]))
+			} else if ops.sim(midL[i], midR[i], len(midL), len(midR)) > 0 {
+				out = append(out, ops.modified(midL[i], midR[i]))
 			} else {
-				out = append(out, makeExprDiff(Removed, midL[i], nil))
-				out = append(out, makeExprDiff(Added, nil, midR[i]))
+				out = append(out, ops.removed(midL[i]))
+				out = append(out, ops.added(midR[i]))
 			}
 		}
 		for i := limit; i < len(midL); i++ {
-			out = append(out, makeExprDiff(Removed, midL[i], nil))
+			out = append(out, ops.removed(midL[i]))
 		}
 		for j := limit; j < len(midR); j++ {
-			out = append(out, makeExprDiff(Added, nil, midR[j]))
+			out = append(out, ops.added(midR[j]))
 		}
 	}
 
 	for i := 0; i < suffix; i++ {
-		out = append(out, makeExprDiff(Unchanged, left[m-suffix+i], right[n-suffix+i]))
+		out = append(out, ops.unchanged(left[m-suffix+i], right[n-suffix+i]))
 	}
 	return out
+}
+
+func (d *differ) diffIndexedItemSequence(left, right []indexedItem, depth int) []seqItemResult {
+	return alignSequence(left, right, seqAlignOps[indexedItem, seqItemResult]{
+		hashLeft:  func(li indexedItem) uint64 { return itemStructHash(li.item, d.leftAliases, depth) },
+		hashRight: func(ri indexedItem) uint64 { return itemStructHash(ri.item, d.rightAliases, depth) },
+		equal: func(a, b indexedItem) bool {
+			return itemsStructEqual(a.item, b.item, d.leftAliases, d.rightAliases, depth)
+		},
+		sim: func(a, b indexedItem, gapLenA, gapLenB int) float64 {
+			return d.itemSimilarity(a.item, b.item, gapLenA, gapLenB, depth)
+		},
+		unchanged: func(a, b indexedItem) seqItemResult {
+			return seqItemResult{diff: makeItemDiff(Unchanged, a.item, b.item), leftIdx: a.idx, rightIdx: b.idx}
+		},
+		modified: func(a, b indexedItem) seqItemResult {
+			return seqItemResult{diff: d.diffItem(a.item, b.item, depth), leftIdx: a.idx, rightIdx: b.idx}
+		},
+		removed: func(a indexedItem) seqItemResult {
+			return seqItemResult{diff: makeItemDiff(Removed, a.item, nil), leftIdx: a.idx, rightIdx: -1}
+		},
+		added: func(b indexedItem) seqItemResult {
+			return seqItemResult{diff: makeItemDiff(Added, nil, b.item), leftIdx: -1, rightIdx: b.idx}
+		},
+	})
+}
+
+func (d *differ) diffExprSequence(left, right []syntax.Expr, depth int) []*ExprDiff {
+	return alignSequence(left, right, seqAlignOps[syntax.Expr, *ExprDiff]{
+		hashLeft:  func(le syntax.Expr) uint64 { return exprStructHash(le, d.leftAliases, depth) },
+		hashRight: func(re syntax.Expr) uint64 { return exprStructHash(re, d.rightAliases, depth) },
+		equal: func(a, b syntax.Expr) bool {
+			return exprsStructEqual(a, b, d.leftAliases, d.rightAliases, depth)
+		},
+		sim: func(a, b syntax.Expr, gapLenA, gapLenB int) float64 {
+			return d.exprSimilarity(a, b, gapLenA, gapLenB, depth)
+		},
+		unchanged: func(a, b syntax.Expr) *ExprDiff { return makeExprDiff(Unchanged, a, b) },
+		modified:  func(a, b syntax.Expr) *ExprDiff { return d.diffExpr(a, b, depth) },
+		removed:   func(a syntax.Expr) *ExprDiff { return makeExprDiff(Removed, a, nil) },
+		added:     func(b syntax.Expr) *ExprDiff { return makeExprDiff(Added, nil, b) },
+	})
 }
 
 // =============================================================================
@@ -996,7 +819,7 @@ func (d *differ) exprSimilarity(a, b syntax.Expr, gapLenA, gapLenB, depth int) f
 		if la.Type.Raw != rb.Type.Raw {
 			return 0
 		}
-		if !stringSlicesEqual(
+		if !slices.Equal(
 			normalizedBlockLabels(la.Type.Raw, la.Labels, d.leftAliases),
 			normalizedBlockLabels(rb.Type.Raw, rb.Labels, d.rightAliases),
 		) {
@@ -1051,6 +874,24 @@ func (d *differ) exprSimilarity(a, b syntax.Expr, gapLenA, gapLenB, depth int) f
 	}
 }
 
+func mapSimilarity[V any](mapA, mapB map[string]V, eq func(V, V) bool) float64 {
+	shared := 0
+	equalVals := 0
+	for k, va := range mapA {
+		if vb, ok := mapB[k]; ok {
+			shared++
+			if eq(va, vb) {
+				equalVals++
+			}
+		}
+	}
+	if shared == 0 {
+		return 0
+	}
+	union := len(mapA) + len(mapB) - shared
+	return 0.5*float64(shared)/float64(union) + 0.5*float64(equalVals)/float64(union)
+}
+
 func (d *differ) objectSimilarity(a, b *syntax.ObjectExpr, depth int) float64 {
 	if len(a.Entries) == 0 || len(b.Entries) == 0 {
 		return 0
@@ -1063,21 +904,9 @@ func (d *differ) objectSimilarity(a, b *syntax.ObjectExpr, depth int) float64 {
 	for i := range b.Entries {
 		mapB[b.Entries[i].KeyName()] = b.Entries[i].Value
 	}
-	shared := 0
-	equalVals := 0
-	for k, va := range mapA {
-		if vb, ok := mapB[k]; ok {
-			shared++
-			if d.exprsEqual(va, vb, depth+1) {
-				equalVals++
-			}
-		}
-	}
-	if shared == 0 {
-		return 0
-	}
-	union := len(mapA) + len(mapB) - shared
-	return 0.5*float64(shared)/float64(union) + 0.5*float64(equalVals)/float64(union)
+	return mapSimilarity(mapA, mapB, func(va, vb syntax.Expr) bool {
+		return d.exprsEqual(va, vb, depth+1)
+	})
 }
 
 func (d *differ) itemSimilarity(a, b syntax.Item, gapLenA, gapLenB, depth int) float64 {
@@ -1093,7 +922,7 @@ func (d *differ) itemSimilarity(a, b syntax.Item, gapLenA, gapLenB, depth int) f
 		if len(la.Labels) > 0 {
 			normA := normalizedBlockLabels(la.Type.Raw, la.Labels, d.leftAliases)
 			normB := normalizedBlockLabels(rb.Type.Raw, rb.Labels, d.rightAliases)
-			if !stringSlicesEqual(normA, normB) {
+			if !slices.Equal(normA, normB) {
 				return 0
 			}
 			// Same block type & matching labels (e.g. filter "x" typed a.V1 vs a.V2).
@@ -1149,21 +978,9 @@ func (d *differ) childItemsSimilarity(itemsA, itemsB []syntax.Item, parentType s
 			mapB[k] = it
 		}
 	}
-	shared := 0
-	equalItems := 0
-	for k, ia := range mapA {
-		if ib, ok := mapB[k]; ok {
-			shared++
-			if d.itemsEqual(ia, ib, depth) {
-				equalItems++
-			}
-		}
-	}
-	if shared == 0 {
-		return 0
-	}
-	union := len(mapA) + len(mapB) - shared
-	return 0.5*float64(shared)/float64(union) + 0.5*float64(equalItems)/float64(union)
+	return mapSimilarity(mapA, mapB, func(ia, ib syntax.Item) bool {
+		return d.itemsEqual(ia, ib, depth)
+	})
 }
 
 func (d *differ) routeMatchBonus(a, b *syntax.Block, depth int) float64 {
@@ -1225,15 +1042,9 @@ func computeItemStats(items []*ItemDiff) DiffStats {
 			stats.Removed++
 		case Modified:
 			switch it.Kind {
-			case ItemAttribute:
+			case ItemAttribute, ItemLetDecl:
 				if it.ValueDiff != nil {
 					addStats(&stats, computeExprStats(it.ValueDiff))
-				} else {
-					stats.Modified++
-				}
-			case ItemLetDecl:
-				if it.LetDiff != nil {
-					addStats(&stats, computeExprStats(it.LetDiff))
 				} else {
 					stats.Modified++
 				}

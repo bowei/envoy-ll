@@ -1,8 +1,7 @@
-package cli
+package htmlview
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"html"
 	"os"
@@ -257,20 +256,20 @@ secret "tls_cert" {
 	}
 
 	viewFile := parseFile("parity.ell", src)
-	viewHTML := renderHTMLELLWithDocs(viewFile, "parity.ell", "dark", true, docs)
+	viewHTML := RenderFile(viewFile, "parity.ell", "dark", true, docs)
 
 	sameDiff := elldiff.CompareFiles(parseFile("left.ell", src), parseFile("right.ell", src))
-	sameHTML := renderHTMLDiff(sameDiff, diffHTMLOptions{
+	sameHTML := RenderDiff(sameDiff, DiffOptions{
 		LeftTitle: "left.ell", RightTitle: "right.ell", ThemeName: "dark", ShowLineNumbers: true, Docs: docs,
 	})
 
 	addedDiff := elldiff.CompareFiles(parseFile("empty.ell", ""), parseFile("right.ell", src))
-	addedHTML := renderHTMLDiff(addedDiff, diffHTMLOptions{
+	addedHTML := RenderDiff(addedDiff, DiffOptions{
 		LeftTitle: "empty.ell", RightTitle: "right.ell", ThemeName: "dark", ShowLineNumbers: true, Docs: docs,
 	})
 
 	removedDiff := elldiff.CompareFiles(parseFile("left.ell", src), parseFile("empty.ell", ""))
-	removedHTML := renderHTMLDiff(removedDiff, diffHTMLOptions{
+	removedHTML := RenderDiff(removedDiff, DiffOptions{
 		LeftTitle: "left.ell", RightTitle: "empty.ell", ThemeName: "dark", ShowLineNumbers: true, Docs: docs,
 	})
 
@@ -389,7 +388,7 @@ cluster "backend" {
 }
 `
 	diff := parseAndDiff(t, left, right)
-	out := renderHTMLDiff(diff, diffHTMLOptions{
+	out := RenderDiff(diff, DiffOptions{
 		LeftTitle: "left.ell", RightTitle: "right.ell", ThemeName: "dark", ShowLineNumbers: true,
 	})
 	validateDiffHTMLDocument(t, out)
@@ -547,38 +546,19 @@ cluster "backend" {
 }
 `
 
-	// Generate real CLI outputs for both `ell view --html` and `ell diff --html`.
-	var viewOut, viewErr bytes.Buffer
-	if c := Run(context.Background(), []string{"view", "--html"}, IO{
-		Stdin:  strings.NewReader(rightSrc),
-		Stdout: &viewOut,
-		Stderr: &viewErr,
-	}); c != ExitOK {
-		t.Fatalf("view --html failed (exit %d): %s", c, viewErr.String())
-	}
+	// Generate real outputs for both file view and diff HTML.
+	rightFile, _ := syntax.Parse("b.ell", []byte(rightSrc))
+	viewHTMLStr := RenderFile(rightFile, "b.ell", "dark", true, nil)
 
-	tmpDir := t.TempDir()
-	lPath := filepath.Join(tmpDir, "a.ell")
-	rPath := filepath.Join(tmpDir, "b.ell")
-	if err := os.WriteFile(lPath, []byte(leftSrc), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(rPath, []byte(rightSrc), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	diffCode, diffOut, diffErr := runCLI([]string{"diff", "--html", lPath, rPath}, "", nil)
-	if diffCode != ExitMismatch {
-		t.Fatalf("diff --html exit = %d, want %d; stderr=%s", diffCode, ExitMismatch, diffErr)
-	}
+	leftFile, _ := syntax.Parse("a.ell", []byte(leftSrc))
+	diffOut := RenderDiff(elldiff.CompareFiles(leftFile, rightFile), DiffOptions{
+		LeftTitle:       "a.ell",
+		RightTitle:      "b.ell",
+		ThemeName:       "dark",
+		ShowLineNumbers: true,
+	})
 
-	// Build a shared doc-inspector DOM test script by reusing the lightweight DOM
-	// parser prefix from nodeDOMVerifierJS up to vm.runInNewContext.
-	const splitMarker = "// Execute the actual embedded script"
-	idx := strings.Index(nodeDOMVerifierJS, splitMarker)
-	if idx < 0 {
-		t.Fatalf("nodeDOMVerifierJS missing marker %q", splitMarker)
-	}
-	harnessPrefix := nodeDOMVerifierJS[:idx]
+	harnessPrefix := loadDOMHarnessPrefix(t)
 
 	docInspectorAssertionsJS := harnessPrefix + `
 vm.runInNewContext(inlineScript, sandbox, { filename: "ell-doc-inspector.js" });
@@ -712,7 +692,7 @@ process.exit(0);
 	}
 
 	t.Run("view_html", func(t *testing.T) {
-		runSharedVerifier(t, "file", viewOut.String())
+		runSharedVerifier(t, "file", viewHTMLStr)
 	})
 	t.Run("diff_html", func(t *testing.T) {
 		runSharedVerifier(t, "diff", diffOut)
@@ -720,17 +700,18 @@ process.exit(0);
 }
 
 func TestLoadProtoDocsErrors(t *testing.T) {
-	if _, diags := loadProtoDocs([]string{"/nonexistent/path/to/missing.pb"}); len(diags) == 0 {
-		t.Fatal("expected error diagnostic for missing descriptor set")
+	if _, err := LoadProtoDocs([]string{"/nonexistent/path/to/missing.pb"}); err == nil {
+		t.Fatal("expected error for missing descriptor set")
 	}
-	docs, diags := loadProtoDocs(nil)
-	if len(diags) != 0 {
-		t.Fatalf("unexpected diagnostics: %v", diags)
+	docs, err := LoadProtoDocs(nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 	if docs == nil || len(docs.Messages) == 0 {
 		t.Fatal("expected non-empty bundled proto docs")
 	}
 	// Deterministic sorted check on language docs map keys.
+	ensureSugarDocsInitialized()
 	keys := make([]string, 0, len(ellLanguageDocs))
 	for k := range ellLanguageDocs {
 		keys = append(keys, k)
@@ -742,6 +723,7 @@ func TestLoadProtoDocsErrors(t *testing.T) {
 }
 
 func TestSugarDocsReferentialIntegrity(t *testing.T) {
+	ensureSugarDocsInitialized()
 	docs, err := protodocs.Bundled()
 	if err != nil {
 		t.Fatalf("protodocs.Bundled: %v", err)
@@ -799,23 +781,38 @@ func TestSugarDocsReferentialIntegrity(t *testing.T) {
 			t.Errorf("tier1TopBlockSugars[%q] = %q missing from ellSugarDocs", kw, sid)
 		}
 	}
-	for parent, m := range tier1ChildBlockSugars {
-		if docs.Messages[parent] == nil {
-			t.Errorf("tier1ChildBlockSugars parent %q not found in bundled protodocs", parent)
+	for parent, children := range tier1ChildSpecs {
+		md := docs.Messages[parent]
+		if md == nil {
+			t.Errorf("tier1ChildSpecs parent %q not found in bundled protodocs", parent)
+			continue
 		}
-		for kw, sid := range m {
-			if ellSugarDocs[sid] == nil {
-				t.Errorf("tier1ChildBlockSugars[%q][%q] = %q missing from ellSugarDocs", parent, kw, sid)
+		for kw, spec := range children {
+			if spec.childType != "" && docs.Messages[spec.childType] == nil {
+				t.Errorf("tier1ChildSpecs[%q][%q].childType = %q not found", parent, kw, spec.childType)
+			}
+			if spec.fieldName != "" && md.Fields[spec.fieldName] == nil {
+				t.Errorf("tier1ChildSpecs[%q][%q].fieldName = %q not found on %s", parent, kw, spec.fieldName, parent)
+			}
+			if spec.sugarID != "" && ellSugarDocs[spec.sugarID] == nil {
+				t.Errorf("tier1ChildSpecs[%q][%q].sugarID = %q missing from ellSugarDocs", parent, kw, spec.sugarID)
 			}
 		}
 	}
-	for parent, m := range tier1AttrSugarIDs {
+	for parent, attrs := range tier1AttrSpecs {
 		if docs.Messages[parent] == nil {
-			t.Errorf("tier1AttrSugarIDs parent %q not found in bundled protodocs", parent)
+			t.Errorf("tier1AttrSpecs parent %q not found in bundled protodocs", parent)
+			continue
 		}
-		for attr, sid := range m {
-			if ellSugarDocs[sid] == nil {
-				t.Errorf("tier1AttrSugarIDs[%q][%q] = %q missing from ellSugarDocs", parent, attr, sid)
+		for attr, spec := range attrs {
+			if spec.target.Type != "" {
+				md := docs.Messages[spec.target.Type]
+				if md == nil || md.Fields[spec.target.Field] == nil {
+					t.Errorf("tier1AttrSpecs[%q][%q].target -> %s.%s not found", parent, attr, spec.target.Type, spec.target.Field)
+				}
+			}
+			if spec.sugarID != "" && ellSugarDocs[spec.sugarID] == nil {
+				t.Errorf("tier1AttrSpecs[%q][%q].sugarID = %q missing from ellSugarDocs", parent, attr, spec.sugarID)
 			}
 		}
 	}
@@ -838,29 +835,6 @@ func TestSugarDocsReferentialIntegrity(t *testing.T) {
 			}
 			if strings.TrimSpace(hint) == "" {
 				t.Errorf("ellFieldHints[%q][%q] hint is empty", msgName, fn)
-			}
-		}
-	}
-
-	// Verify tier1ChildBlockTypes and tier1AttrFieldTargets resolve against bundled protodocs.
-	for parent, children := range tier1ChildBlockTypes {
-		if docs.Messages[parent] == nil {
-			t.Errorf("tier1ChildBlockTypes parent %q not found", parent)
-		}
-		for kw, childType := range children {
-			if docs.Messages[childType] == nil {
-				t.Errorf("tier1ChildBlockTypes[%q][%q] = %q not found", parent, kw, childType)
-			}
-		}
-	}
-	for parent, attrs := range tier1AttrFieldTargets {
-		if docs.Messages[parent] == nil {
-			t.Errorf("tier1AttrFieldTargets parent %q not found", parent)
-		}
-		for attr, target := range attrs {
-			md := docs.Messages[target.Type]
-			if md == nil || md.Fields[target.Field] == nil {
-				t.Errorf("tier1AttrFieldTargets[%q][%q] -> %s.%s not found", parent, attr, target.Type, target.Field)
 			}
 		}
 	}
@@ -991,7 +965,7 @@ secret "stk" {
 	if err != nil {
 		t.Fatalf("Bundled: %v", err)
 	}
-	viewHTML := renderHTMLELLWithDocs(file, "sugar_all.ell", "dark", true, docs)
+	viewHTML := RenderFile(file, "sugar_all.ell", "dark", true, docs)
 	spans := extractCodeDocSpans(t, viewHTML)
 
 	findSpan := func(text, sugar string) *extractedDocSpan {
@@ -1098,6 +1072,12 @@ secret "stk" {
 	if payload.FieldHints["envoy.config.route.v3.RouteMatch"]["path"] != "exact" {
 		t.Errorf("expected RouteMatch.path reverse ELL hint, got %+v", payload.FieldHints["envoy.config.route.v3.RouteMatch"])
 	}
+	if md := payload.Messages["envoy.config.cluster.v3.Cluster"]; md == nil || md.Fields["per_connection_buffer_limit_bytes"] == nil || !md.Fields["per_connection_buffer_limit_bytes"].ByteSize {
+		t.Errorf("expected Cluster.per_connection_buffer_limit_bytes to carry byte_size=true in pruned payload")
+	}
+	if md := payload.Messages["envoy.config.core.v3.Http2ProtocolOptions"]; md == nil || md.Fields["initial_stream_window_size"] == nil || !md.Fields["initial_stream_window_size"].ByteSize {
+		t.Errorf("expected curated Http2ProtocolOptions.initial_stream_window_size to carry byte_size=true in pruned payload")
+	}
 	for _, wantMsg := range []string{
 		"envoy.config.core.v3.TransportSocket",
 		"envoy.extensions.transport_sockets.tls.v3.CommonTlsContext",
@@ -1173,35 +1153,18 @@ cluster "be" {
   }
 }
 `
-	var viewOut, viewErr bytes.Buffer
-	if c := Run(context.Background(), []string{"view", "--html"}, IO{
-		Stdin:  strings.NewReader(src),
-		Stdout: &viewOut,
-		Stderr: &viewErr,
-	}); c != ExitOK {
-		t.Fatalf("view --html failed (exit %d): %s", c, viewErr.String())
-	}
+	fRight, _ := syntax.Parse("b.ell", []byte(src))
+	viewHTMLStr := RenderFile(fRight, "b.ell", "dark", true, nil)
 
-	tmpDir := t.TempDir()
-	lPath := filepath.Join(tmpDir, "a.ell")
-	rPath := filepath.Join(tmpDir, "b.ell")
-	if err := os.WriteFile(lPath, []byte(strings.Replace(src, "connect_timeout             = 2s", "connect_timeout             = 5s", 1)), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(rPath, []byte(src), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	diffCode, diffOut, diffErr := runCLI([]string{"diff", "--html", lPath, rPath}, "", nil)
-	if diffCode != ExitMismatch {
-		t.Fatalf("diff --html exit = %d, want %d; stderr=%s", diffCode, ExitMismatch, diffErr)
-	}
+	fLeft, _ := syntax.Parse("a.ell", []byte(strings.Replace(src, "connect_timeout             = 2s", "connect_timeout             = 5s", 1)))
+	diffOut := RenderDiff(elldiff.CompareFiles(fLeft, fRight), DiffOptions{
+		LeftTitle:       "a.ell",
+		RightTitle:      "b.ell",
+		ThemeName:       "dark",
+		ShowLineNumbers: true,
+	})
 
-	const splitMarker = "// Execute the actual embedded script"
-	idx := strings.Index(nodeDOMVerifierJS, splitMarker)
-	if idx < 0 {
-		t.Fatalf("nodeDOMVerifierJS missing marker %q", splitMarker)
-	}
-	harnessPrefix := nodeDOMVerifierJS[:idx]
+	harnessPrefix := loadDOMHarnessPrefix(t)
 
 	sugarDOMAssertionsJS := harnessPrefix + `
 vm.runInNewContext(inlineScript, sandbox, { filename: "ell-doc-inspector-sugar.js" });
@@ -1367,7 +1330,7 @@ process.exit(0);
 	}
 
 	t.Run("view_html", func(t *testing.T) {
-		runVerifier(t, "file", viewOut.String())
+		runVerifier(t, "file", viewHTMLStr)
 	})
 	t.Run("diff_html", func(t *testing.T) {
 		runVerifier(t, "diff", diffOut)

@@ -2,6 +2,44 @@
   const MAX_UNCHANGED_SUBS_COLLAPSED = 6;
   const COLLAPSE_SUB_THRESHOLD = 10;
 
+  // Bidirectional BFS collecting all nodes and edges reachable downstream or
+  // upstream from seedIds along directed edges.
+  function bfsConnected(edges, seedIds) {
+    const outAdj = Object.create(null);
+    const inAdj = Object.create(null);
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i];
+      if (!outAdj[e.fromNode]) outAdj[e.fromNode] = [];
+      if (!inAdj[e.toNode]) inAdj[e.toNode] = [];
+      outAdj[e.fromNode].push(e);
+      inAdj[e.toNode].push(e);
+    }
+    const keepNodes = Object.create(null);
+    const keepEdges = Object.create(null);
+    for (let i = 0; i < seedIds.length; i++) {
+      keepNodes[seedIds[i]] = true;
+    }
+    function traverse(adj, nextField) {
+      const q = seedIds.slice();
+      while (q.length > 0) {
+        const cur = q.shift();
+        const list = adj[cur] || [];
+        for (let i = 0; i < list.length; i++) {
+          const e = list[i];
+          if (!keepEdges[e.id]) keepEdges[e.id] = true;
+          const nxt = e[nextField];
+          if (!keepNodes[nxt]) {
+            keepNodes[nxt] = true;
+            q.push(nxt);
+          }
+        }
+      }
+    }
+    traverse(outAdj, "toNode");
+    traverse(inAdj, "fromNode");
+    return { nodes: keepNodes, edges: keepEdges };
+  }
+
   // Pure subgraph filter & Sugiyama-lite layered DAG layout engine.
   // Exported on globalThis.__ellDataflowEngine for deterministic Node tests.
   function filterDataflowGraph(raw, opts) {
@@ -70,35 +108,7 @@
         edges = edges.filter(function(e) { return !!changedSet[e.fromNode] && !!changedSet[e.toNode]; });
       } else {
         // "paths": keep all changed nodes plus upstream/downstream context along directed paths.
-        const outAdj = Object.create(null);
-        const inAdj = Object.create(null);
-        edges.forEach(function(e) {
-          if (!outAdj[e.fromNode]) outAdj[e.fromNode] = [];
-          if (!inAdj[e.toNode]) inAdj[e.toNode] = [];
-          outAdj[e.fromNode].push(e.toNode);
-          inAdj[e.toNode].push(e.fromNode);
-        });
-        const keep = Object.create(null);
-        const seeds = Object.keys(changedSet);
-        seeds.forEach(function(id) { keep[id] = true; });
-        // Downstream BFS
-        let q = seeds.slice();
-        while (q.length > 0) {
-          const cur = q.shift();
-          const nxt = outAdj[cur] || [];
-          for (let i = 0; i < nxt.length; i++) {
-            if (!keep[nxt[i]]) { keep[nxt[i]] = true; q.push(nxt[i]); }
-          }
-        }
-        // Upstream BFS
-        q = seeds.slice();
-        while (q.length > 0) {
-          const cur = q.shift();
-          const prv = inAdj[cur] || [];
-          for (let i = 0; i < prv.length; i++) {
-            if (!keep[prv[i]]) { keep[prv[i]] = true; q.push(prv[i]); }
-          }
-        }
+        const keep = bfsConnected(edges, Object.keys(changedSet)).nodes;
         nodes = nodes.filter(function(n) {
           if (!keep[n.id]) return false;
           if (!changedSet[n.id] && (!n.diff || n.diff === "unchanged")) {
@@ -112,26 +122,7 @@
 
     // 4. Focus connected component isolation (upstream + downstream from focusNodeId).
     if (focusNodeId && allowedIds[focusNodeId]) {
-      const outAdj = Object.create(null);
-      const inAdj = Object.create(null);
-      edges.forEach(function(e) {
-        if (!outAdj[e.fromNode]) outAdj[e.fromNode] = [];
-        if (!inAdj[e.toNode]) inAdj[e.toNode] = [];
-        outAdj[e.fromNode].push(e.toNode);
-        inAdj[e.toNode].push(e.fromNode);
-      });
-      const keep = Object.create(null);
-      keep[focusNodeId] = true;
-      let q = [focusNodeId];
-      while (q.length > 0) {
-        const cur = q.shift();
-        (outAdj[cur] || []).forEach(function(v) { if (!keep[v]) { keep[v] = true; q.push(v); } });
-      }
-      q = [focusNodeId];
-      while (q.length > 0) {
-        const cur = q.shift();
-        (inAdj[cur] || []).forEach(function(v) { if (!keep[v]) { keep[v] = true; q.push(v); } });
-      }
+      const keep = bfsConnected(edges, [focusNodeId]).nodes;
       nodes = nodes.filter(function(n) { return !!keep[n.id]; });
       edges = edges.filter(function(e) { return !!keep[e.fromNode] && !!keep[e.toNode]; });
     }
@@ -548,6 +539,27 @@
     if (tooltipEl) tooltipEl.classList.add("hidden");
   }
 
+  function positionInCanvas(boxEl, ev, offset, defW, defH, flipUp) {
+    const rect = canvasWrap.getBoundingClientRect();
+    const w = boxEl.offsetWidth || defW;
+    const h = boxEl.offsetHeight || defH;
+    const rawX = ev.clientX - rect.left + offset;
+    const rawY = ev.clientY - rect.top + offset;
+    const fallbackY = flipUp ? (ev.clientY - rect.top - h - 10) : undefined;
+    const nav = typeof window !== "undefined" ? window.__ellNav : null;
+    let pos;
+    if (nav && typeof nav.clampBox === "function") {
+      pos = nav.clampBox(rawX, rawY, w, h, rect.width, rect.height, 8, fallbackY);
+    } else {
+      let left = rawX, top = rawY;
+      if (left + w > rect.width - 8) left = Math.max(8, rect.width - w - 8);
+      if (top + h > rect.height - 8) top = Math.max(8, typeof fallbackY === "number" ? fallbackY : (rect.height - h - 8));
+      pos = { left: left, top: top };
+    }
+    boxEl.style.left = pos.left + "px";
+    boxEl.style.top = pos.top + "px";
+  }
+
   function showTooltip(ev, title, body, meta) {
     if (!tooltipEl || !canvasWrap) return;
     tooltipEl.textContent = "";
@@ -568,15 +580,7 @@
       tooltipEl.appendChild(m);
     }
     tooltipEl.classList.remove("hidden");
-    const rect = canvasWrap.getBoundingClientRect();
-    const tw = tooltipEl.offsetWidth || 240;
-    const th = tooltipEl.offsetHeight || 56;
-    let x = ev.clientX - rect.left + 12;
-    let y = ev.clientY - rect.top + 12;
-    if (x + tw > rect.width - 8) x = Math.max(8, rect.width - tw - 8);
-    if (y + th > rect.height - 8) y = Math.max(8, ev.clientY - rect.top - th - 10);
-    tooltipEl.style.left = x + "px";
-    tooltipEl.style.top = y + "px";
+    positionInCanvas(tooltipEl, ev, 12, 240, 56, true);
   }
 
   function showRefPicker(ev, node) {
@@ -610,15 +614,7 @@
       refPickerEl.appendChild(btn);
     });
     refPickerEl.classList.remove("hidden");
-    const rect = canvasWrap.getBoundingClientRect();
-    const pw = refPickerEl.offsetWidth || 240;
-    const ph = refPickerEl.offsetHeight || 120;
-    let x = ev.clientX - rect.left + 8;
-    let y = ev.clientY - rect.top + 8;
-    if (x + pw > rect.width - 8) x = Math.max(8, rect.width - pw - 8);
-    if (y + ph > rect.height - 8) y = Math.max(8, rect.height - ph - 8);
-    refPickerEl.style.left = x + "px";
-    refPickerEl.style.top = y + "px";
+    positionInCanvas(refPickerEl, ev, 8, 240, 120, false);
   }
 
   function jumpToAnchor(anchorId) {
@@ -660,34 +656,8 @@
   }
 
   function traceConnected(startNodeId) {
-    const keepNodes = Object.create(null);
-    const keepEdges = Object.create(null);
-    keepNodes[startNodeId] = true;
-    // Downstream BFS
-    let q = [startNodeId];
-    while (q.length > 0) {
-      const cur = q.shift();
-      for (let i = 0; i < state.visibleEdges.length; i++) {
-        const e = state.visibleEdges[i];
-        if (e.fromNode === cur && !keepEdges[e.id]) {
-          keepEdges[e.id] = true;
-          if (!keepNodes[e.toNode]) { keepNodes[e.toNode] = true; q.push(e.toNode); }
-        }
-      }
-    }
-    // Upstream BFS
-    q = [startNodeId];
-    while (q.length > 0) {
-      const cur = q.shift();
-      for (let i = 0; i < state.visibleEdges.length; i++) {
-        const e = state.visibleEdges[i];
-        if (e.toNode === cur && !keepEdges[e.id]) {
-          keepEdges[e.id] = true;
-          if (!keepNodes[e.fromNode]) { keepNodes[e.fromNode] = true; q.push(e.fromNode); }
-        }
-      }
-    }
-    applyHighlight(keepNodes, keepEdges);
+    const res = bfsConnected(state.visibleEdges, [startNodeId]);
+    applyHighlight(res.nodes, res.edges);
   }
 
   function applyHighlight(keepNodes, keepEdges) {
@@ -1184,34 +1154,18 @@
   scopeButtons.forEach(function(b) {
     b.addEventListener("click", function() { setScope(b.getAttribute("data-df-scope")); });
   });
-  if (btnCallouts) {
-    btnCallouts.addEventListener("click", function() {
-      state.showCallouts = !state.showCallouts;
-      btnCallouts.setAttribute("aria-pressed", String(state.showCallouts));
+  function bindToggle(btn, stateKey) {
+    if (!btn) return;
+    btn.addEventListener("click", function() {
+      state[stateKey] = !state[stateKey];
+      btn.setAttribute("aria-pressed", String(state[stateKey]));
       if (state.open) renderGraph(true);
     });
   }
-  if (btnSecrets) {
-    btnSecrets.addEventListener("click", function() {
-      state.showSecrets = !state.showSecrets;
-      btnSecrets.setAttribute("aria-pressed", String(state.showSecrets));
-      if (state.open) renderGraph(true);
-    });
-  }
-  if (btnOrphans) {
-    btnOrphans.addEventListener("click", function() {
-      state.showOrphans = !state.showOrphans;
-      btnOrphans.setAttribute("aria-pressed", String(state.showOrphans));
-      if (state.open) renderGraph(true);
-    });
-  }
-  if (btnCompact) {
-    btnCompact.addEventListener("click", function() {
-      state.compact = !state.compact;
-      btnCompact.setAttribute("aria-pressed", String(state.compact));
-      if (state.open) renderGraph(true);
-    });
-  }
+  bindToggle(btnCallouts, "showCallouts");
+  bindToggle(btnSecrets, "showSecrets");
+  bindToggle(btnOrphans, "showOrphans");
+  bindToggle(btnCompact, "compact");
   if (btnClearFocus) {
     btnClearFocus.addEventListener("click", function() {
       state.focusNodeId = "";

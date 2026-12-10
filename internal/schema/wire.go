@@ -2,10 +2,10 @@ package schema
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
-	"sort"
-	"strconv"
+	"slices"
 	"strings"
 
 	adminv3 "github.com/envoyproxy/go-control-plane/envoy/admin/v3"
@@ -62,6 +62,27 @@ func (f WireFormat) IsJSON() bool {
 	}
 }
 
+// AlternateEncoding returns the counterpart YAML/JSON WireFormat for f, or
+// false if f has no paired alternate encoding (e.g., FormatAuto, FormatConfigDump).
+func (f WireFormat) AlternateEncoding() (WireFormat, bool) {
+	switch f {
+	case FormatBootstrapYAML:
+		return FormatBootstrapJSON, true
+	case FormatBootstrapJSON:
+		return FormatBootstrapYAML, true
+	case FormatResourceYAML:
+		return FormatResourceJSON, true
+	case FormatResourceJSON:
+		return FormatResourceYAML, true
+	case FormatXDSSnapshotYAML:
+		return FormatXDSSnapshotJSON, true
+	case FormatXDSSnapshotJSON:
+		return FormatXDSSnapshotYAML, true
+	default:
+		return "", false
+	}
+}
+
 // ParseWireFormat parses a CLI/API format string into a validated WireFormat.
 func ParseWireFormat(s string) (WireFormat, error) {
 	f := WireFormat(strings.TrimSpace(s))
@@ -72,14 +93,7 @@ func ParseWireFormat(s string) (WireFormat, error) {
 		FormatConfigDump:
 		return f, nil
 	default:
-		return "", &SchemaError{
-			Diagnostic: diag.Diagnostic{
-				Code:     "E2012",
-				Severity: diag.SeverityError,
-				Message:  fmt.Sprintf("unrecognized wire format %q", s),
-				Hint:     "supported formats: auto, bootstrap-yaml, bootstrap-json, resource-yaml, resource-json, xds-snapshot-yaml, xds-snapshot-json, config-dump",
-			},
-		}
+		return "", newSchemaErr("E2012", "", "supported formats: auto, bootstrap-yaml, bootstrap-json, resource-yaml, resource-json, xds-snapshot-yaml, xds-snapshot-json, config-dump", nil, "unrecognized wire format %q", s)
 	}
 }
 
@@ -115,17 +129,30 @@ func DefaultDecodeOptions() DecodeOptions {
 }
 
 const (
-	emptyTypeURL           = "type.googleapis.com/google.protobuf.Empty"
-	maxAnyNestingDepth     = 32
-	bootstrapFullName      = "envoy.config.bootstrap.v3.Bootstrap"
-	listenerFullName       = "envoy.config.listener.v3.Listener"
-	routeConfigFullName    = "envoy.config.route.v3.RouteConfiguration"
-	clusterFullName        = "envoy.config.cluster.v3.Cluster"
-	endpointsFullName      = "envoy.config.endpoint.v3.ClusterLoadAssignment"
-	secretFullName         = "envoy.extensions.transport_sockets.tls.v3.Secret"
-	scopedRouteFullName    = "envoy.config.route.v3.ScopedRouteConfiguration"
-	configDumpFullName     = "envoy.admin.v3.ConfigDump"
+	emptyTypeURL        = "type.googleapis.com/google.protobuf.Empty"
+	maxAnyNestingDepth  = 32
+	bootstrapFullName   = BootstrapFullName
+	listenerFullName    = ListenerFullName
+	routeConfigFullName = RouteConfigFullName
+	clusterFullName     = ClusterFullName
+	endpointsFullName   = EndpointsFullName
+	secretFullName      = SecretFullName
+	scopedRouteFullName = ScopedRouteFullName
+	configDumpFullName  = ConfigDumpFullName
 )
+
+func newSchemaErr(code, protoPath, hint string, cause error, format string, args ...any) *SchemaError {
+	return &SchemaError{
+		Diagnostic: diag.Diagnostic{
+			Code:      code,
+			Severity:  diag.SeverityError,
+			Message:   fmt.Sprintf(format, args...),
+			ProtoPath: protoPath,
+			Hint:      hint,
+		},
+		Cause: cause,
+	}
+}
 
 var snapshotBuckets = []struct {
 	key      string
@@ -136,6 +163,24 @@ var snapshotBuckets = []struct {
 	{key: "clusters", fullName: clusterFullName},
 	{key: "endpoints", fullName: endpointsFullName},
 	{key: "secrets", fullName: secretFullName},
+}
+
+func isSnapshotBucketKey(key string) bool {
+	for _, b := range snapshotBuckets {
+		if b.key == key {
+			return true
+		}
+	}
+	return false
+}
+
+func snapshotBucketForType(fullName string) (string, bool) {
+	for _, b := range snapshotBuckets {
+		if b.fullName == fullName {
+			return b.key, true
+		}
+	}
+	return "", false
 }
 
 // DecodeWire decodes Envoy xDS v3 wire bytes (YAML, JSON, multi-doc resource
@@ -228,166 +273,163 @@ func DecodeWire(input []byte, format WireFormat, reg *SchemaRegistry, opts Decod
 	}
 
 	var result []*XDSMessage
+	var decodeDiags []diag.Diagnostic
 	switch detected {
 	case FormatBootstrapYAML, FormatBootstrapJSON:
-		if len(docs) != 1 || docs[0].kind != jKindObject {
-			diags = append(diags, diag.Errorf("E2012", diag.Span{}, "%s expects a single root object document", detected))
-			diag.Sort(diags)
-			return nil, detected, diags
-		}
-		mt, ok := reg.FindMessageByName(bootstrapFullName)
-		if !ok {
-			diags = append(diags, diag.Errorf("E2001", diag.Span{}, "bundled Bootstrap descriptor missing from registry"))
-			return nil, detected, diags
-		}
-		// Allow optional root "@type" if it matches Bootstrap.
-		if atType, has := docs[0].get("@type"); has && atType.kind == jKindString {
-			if extractFullName(atType.strVal) == bootstrapFullName {
-				docs[0].deleteKey("@type")
-			}
-		}
-		env, d := decodeSingleMessage(docs[0], mt, reg)
-		diags = append(diags, d...)
-		if !diag.HasErrors(diags) && env != nil {
-			result = []*XDSMessage{env}
-		}
-
+		result, decodeDiags = decodeBootstrapDocs(docs, detected, reg)
 	case FormatXDSSnapshotYAML, FormatXDSSnapshotJSON:
-		if len(docs) != 1 || docs[0].kind != jKindObject {
-			diags = append(diags, diag.Errorf("E2012", diag.Span{}, "%s expects a single root object document", detected))
-			diag.Sort(diags)
-			return nil, detected, diags
-		}
-		root := docs[0]
-		validBucket := map[string]string{
-			"listeners": listenerFullName,
-			"routes":    routeConfigFullName,
-			"clusters":  clusterFullName,
-			"endpoints": endpointsFullName,
-			"secrets":   secretFullName,
-		}
-		for _, kv := range root.entries {
-			if _, ok := validBucket[kv.key]; !ok {
-				diags = append(diags, diag.Errorf("E2014", diag.Span{}, "unknown xDS snapshot collection %q", kv.key))
-			}
-		}
-		if diag.HasErrors(diags) {
-			diag.Sort(diags)
-			return nil, detected, diags
-		}
-		for _, bucket := range snapshotBuckets {
-			val, ok := root.get(bucket.key)
-			if !ok || val.kind == jKindNull {
-				continue
-			}
-			if val.kind != jKindArray {
-				diags = append(diags, diag.Errorf("E2014", diag.Span{}, "xDS snapshot field %q must be an array", bucket.key))
-				continue
-			}
-			mt, ok := reg.FindMessageByName(protoreflect.FullName(bucket.fullName))
-			if !ok {
-				diags = append(diags, diag.Errorf("E2001", diag.Span{}, "missing descriptor %q", bucket.fullName))
-				continue
-			}
-			for _, elem := range val.elems {
-				if elem.kind != jKindObject {
-					diags = append(diags, diag.Errorf("E2014", diag.Span{}, "xDS snapshot %q element must be an object", bucket.key))
-					continue
-				}
-				if atType, has := elem.get("@type"); has && atType.kind == jKindString && extractFullName(atType.strVal) == bucket.fullName {
-					elem.deleteKey("@type")
-				}
-				env, d := decodeSingleMessage(elem, mt, reg)
-				diags = append(diags, d...)
-				if env != nil {
-					result = append(result, env)
-				}
-			}
-		}
-
+		result, decodeDiags = decodeSnapshotDocs(docs, detected, reg)
 	case FormatResourceYAML, FormatResourceJSON:
-		var resourceObjs []*jNode
-		for _, doc := range docs {
-			switch doc.kind {
-			case jKindObject:
-				resourceObjs = append(resourceObjs, doc)
-			case jKindArray:
-				for _, el := range doc.elems {
-					if el.kind != jKindObject {
-						diags = append(diags, diag.Errorf("E2014", diag.Span{}, "%s array element must be an object", detected))
-						continue
-					}
-					resourceObjs = append(resourceObjs, el)
-				}
-			default:
-				diags = append(diags, diag.Errorf("E2012", diag.Span{}, "%s document must be an object or array of objects", detected))
-			}
-		}
-		if diag.HasErrors(diags) {
-			diag.Sort(diags)
-			return nil, detected, diags
-		}
-		for _, obj := range resourceObjs {
-			mt, errDiag := resolveResourceMessageType(obj, reg)
-			if errDiag != nil {
-				diags = append(diags, *errDiag)
-				continue
-			}
-			env, d := decodeSingleMessage(obj, mt, reg)
-			diags = append(diags, d...)
-			if env != nil {
-				result = append(result, env)
-			}
-		}
-
+		result, decodeDiags = decodeResourceDocs(docs, detected, reg)
 	case FormatConfigDump:
-		if len(docs) != 1 || docs[0].kind != jKindObject {
-			diags = append(diags, diag.Errorf("E2017", diag.Span{}, "config-dump expects a single root JSON/YAML object"))
-			diag.Sort(diags)
-			return nil, detected, diags
-		}
-		root := docs[0]
-		if atType, has := root.get("@type"); has && atType.kind == jKindString {
-			if extractFullName(atType.strVal) != configDumpFullName {
-				diags = append(diags, diag.Errorf("E2017", diag.Span{}, "unexpected root @type %q for config-dump", atType.strVal))
-				diag.Sort(diags)
-				return nil, detected, diags
-			}
-			root.deleteKey("@type")
-		}
-		configsVal, hasConfigs := root.get("configs")
-		if !hasConfigs || (configsVal.kind != jKindArray && configsVal.kind != jKindNull) {
-			diags = append(diags, diag.Errorf("E2017", diag.Span{}, "malformed /config_dump envelope: missing or non-array 'configs' field"))
-			diag.Sort(diags)
-			return nil, detected, diags
-		}
-		mt, ok := reg.FindMessageByName(configDumpFullName)
-		if !ok {
-			diags = append(diags, diag.Errorf("E2001", diag.Span{}, "bundled ConfigDump descriptor missing from registry"))
-			return nil, detected, diags
-		}
-		cdEnv, d := decodeSingleMessage(root, mt, reg)
-		diags = append(diags, d...)
-		if diag.HasErrors(diags) || cdEnv == nil {
-			diag.Sort(diags)
-			return nil, detected, diags
-		}
-		cd, ok := cdEnv.Message.(*adminv3.ConfigDump)
-		if !ok {
-			diags = append(diags, diag.Errorf("E2017", diag.Span{}, "decoded config-dump message has unexpected Go type %T", cdEnv.Message))
-			diag.Sort(diags)
-			return nil, detected, diags
-		}
-		extracted, extDiags := ExtractConfigDumpEnvelopes(cd, cdEnv.UnregisteredAnys, reg, opts)
-		diags = append(diags, extDiags...)
-		result = extracted
+		result, decodeDiags = decodeConfigDumpDocs(docs, reg, opts)
 	}
+	diags = append(diags, decodeDiags...)
 
 	diag.Sort(diags)
 	if diag.HasErrors(diags) {
 		return nil, detected, diags
 	}
 	return result, detected, diags
+}
+
+func decodeBootstrapDocs(docs []*jNode, detected WireFormat, reg *SchemaRegistry) ([]*XDSMessage, []diag.Diagnostic) {
+	if len(docs) != 1 || docs[0].kind != jKindObject {
+		return nil, []diag.Diagnostic{diag.Errorf("E2012", diag.Span{}, "%s expects a single root object document", detected)}
+	}
+	mt, ok := reg.FindMessageByName(bootstrapFullName)
+	if !ok {
+		return nil, []diag.Diagnostic{diag.Errorf("E2001", diag.Span{}, "bundled Bootstrap descriptor missing from registry")}
+	}
+	// Allow optional root "@type" if it matches Bootstrap.
+	if atType, has := docs[0].get("@type"); has && atType.kind == jKindString {
+		if ExtractFullName(atType.strVal) == bootstrapFullName {
+			docs[0].deleteKey("@type")
+		}
+	}
+	env, diags := decodeSingleMessage(docs[0], mt, reg)
+	if !diag.HasErrors(diags) && env != nil {
+		return []*XDSMessage{env}, diags
+	}
+	return nil, diags
+}
+
+func decodeSnapshotDocs(docs []*jNode, detected WireFormat, reg *SchemaRegistry) ([]*XDSMessage, []diag.Diagnostic) {
+	if len(docs) != 1 || docs[0].kind != jKindObject {
+		return nil, []diag.Diagnostic{diag.Errorf("E2012", diag.Span{}, "%s expects a single root object document", detected)}
+	}
+	root := docs[0]
+	var diags []diag.Diagnostic
+	for _, kv := range root.entries {
+		if !isSnapshotBucketKey(kv.key) {
+			diags = append(diags, diag.Errorf("E2014", diag.Span{}, "unknown xDS snapshot collection %q", kv.key))
+		}
+	}
+	if diag.HasErrors(diags) {
+		return nil, diags
+	}
+	var result []*XDSMessage
+	for _, bucket := range snapshotBuckets {
+		val, ok := root.get(bucket.key)
+		if !ok || val.kind == jKindNull {
+			continue
+		}
+		if val.kind != jKindArray {
+			diags = append(diags, diag.Errorf("E2014", diag.Span{}, "xDS snapshot field %q must be an array", bucket.key))
+			continue
+		}
+		mt, ok := reg.FindMessageByName(protoreflect.FullName(bucket.fullName))
+		if !ok {
+			diags = append(diags, diag.Errorf("E2001", diag.Span{}, "missing descriptor %q", bucket.fullName))
+			continue
+		}
+		for _, elem := range val.elems {
+			if elem.kind != jKindObject {
+				diags = append(diags, diag.Errorf("E2014", diag.Span{}, "xDS snapshot %q element must be an object", bucket.key))
+				continue
+			}
+			if atType, has := elem.get("@type"); has && atType.kind == jKindString && ExtractFullName(atType.strVal) == bucket.fullName {
+				elem.deleteKey("@type")
+			}
+			env, d := decodeSingleMessage(elem, mt, reg)
+			diags = append(diags, d...)
+			if env != nil {
+				result = append(result, env)
+			}
+		}
+	}
+	return result, diags
+}
+
+func decodeResourceDocs(docs []*jNode, detected WireFormat, reg *SchemaRegistry) ([]*XDSMessage, []diag.Diagnostic) {
+	var resourceObjs []*jNode
+	var diags []diag.Diagnostic
+	for _, doc := range docs {
+		switch doc.kind {
+		case jKindObject:
+			resourceObjs = append(resourceObjs, doc)
+		case jKindArray:
+			for _, el := range doc.elems {
+				if el.kind != jKindObject {
+					diags = append(diags, diag.Errorf("E2014", diag.Span{}, "%s array element must be an object", detected))
+					continue
+				}
+				resourceObjs = append(resourceObjs, el)
+			}
+		default:
+			diags = append(diags, diag.Errorf("E2012", diag.Span{}, "%s document must be an object or array of objects", detected))
+		}
+	}
+	if diag.HasErrors(diags) {
+		return nil, diags
+	}
+	var result []*XDSMessage
+	for _, obj := range resourceObjs {
+		mt, errDiag := resolveResourceMessageType(obj, reg)
+		if errDiag != nil {
+			diags = append(diags, *errDiag)
+			continue
+		}
+		env, d := decodeSingleMessage(obj, mt, reg)
+		diags = append(diags, d...)
+		if env != nil {
+			result = append(result, env)
+		}
+	}
+	return result, diags
+}
+
+func decodeConfigDumpDocs(docs []*jNode, reg *SchemaRegistry, opts DecodeOptions) ([]*XDSMessage, []diag.Diagnostic) {
+	if len(docs) != 1 || docs[0].kind != jKindObject {
+		return nil, []diag.Diagnostic{diag.Errorf("E2017", diag.Span{}, "config-dump expects a single root JSON/YAML object")}
+	}
+	root := docs[0]
+	if atType, has := root.get("@type"); has && atType.kind == jKindString {
+		if ExtractFullName(atType.strVal) != configDumpFullName {
+			return nil, []diag.Diagnostic{diag.Errorf("E2017", diag.Span{}, "unexpected root @type %q for config-dump", atType.strVal)}
+		}
+		root.deleteKey("@type")
+	}
+	configsVal, hasConfigs := root.get("configs")
+	if !hasConfigs || (configsVal.kind != jKindArray && configsVal.kind != jKindNull) {
+		return nil, []diag.Diagnostic{diag.Errorf("E2017", diag.Span{}, "malformed /config_dump envelope: missing or non-array 'configs' field")}
+	}
+	mt, ok := reg.FindMessageByName(configDumpFullName)
+	if !ok {
+		return nil, []diag.Diagnostic{diag.Errorf("E2001", diag.Span{}, "bundled ConfigDump descriptor missing from registry")}
+	}
+	cdEnv, diags := decodeSingleMessage(root, mt, reg)
+	if diag.HasErrors(diags) || cdEnv == nil {
+		return nil, diags
+	}
+	cd, ok := cdEnv.Message.(*adminv3.ConfigDump)
+	if !ok {
+		diags = append(diags, diag.Errorf("E2017", diag.Span{}, "decoded config-dump message has unexpected Go type %T", cdEnv.Message))
+		return nil, diags
+	}
+	extracted, extDiags := ExtractConfigDumpEnvelopes(cd, cdEnv.UnregisteredAnys, reg, opts)
+	diags = append(diags, extDiags...)
+	return extracted, diags
 }
 
 func sniffWireFormat(docs []*jNode, isJSON bool) (WireFormat, bool) {
@@ -417,7 +459,7 @@ func sniffWireFormat(docs []*jNode, isJSON bool) (WireFormat, bool) {
 		for _, el := range cfgs.elems {
 			if el.kind == jKindObject {
 				if at, has := el.get("@type"); has && at.kind == jKindString {
-					fn := extractFullName(at.strVal)
+					fn := ExtractFullName(at.strVal)
 					if strings.HasPrefix(fn, "envoy.admin.v3.") && strings.HasSuffix(fn, "ConfigDump") {
 						return FormatConfigDump, true
 					}
@@ -428,7 +470,7 @@ func sniffWireFormat(docs []*jNode, isJSON bool) (WireFormat, bool) {
 
 	// Check root "@type".
 	if at, ok := root.get("@type"); ok && at.kind == jKindString {
-		if extractFullName(at.strVal) == configDumpFullName {
+		if ExtractFullName(at.strVal) == configDumpFullName {
 			return FormatConfigDump, true
 		}
 		if isJSON {
@@ -463,15 +505,8 @@ func sniffWireFormat(docs []*jNode, isJSON bool) (WireFormat, bool) {
 	if len(root.entries) > 0 {
 		allSnapshot := true
 		for _, kv := range root.entries {
-			switch kv.key {
-			case "listeners", "routes", "clusters", "endpoints", "secrets":
-				if kv.val.kind != jKindArray {
-					allSnapshot = false
-				}
-			default:
+			if !isSnapshotBucketKey(kv.key) || kv.val.kind != jKindArray {
 				allSnapshot = false
-			}
-			if !allSnapshot {
 				break
 			}
 		}
@@ -603,9 +638,7 @@ func decodeSingleMessage(obj *jNode, mt protoreflect.MessageType, reg *SchemaReg
 	}
 
 	if len(w.overlays) > 0 {
-		sort.Slice(w.overlays, func(i, j int) bool {
-			return w.overlays[i].ProtoPath < w.overlays[j].ProtoPath
-		})
+		sortOverlays(w.overlays)
 		if err := applyAnySwaps(msg, w.overlays, reg, func(_ *anypb.Any, ov UnregisteredAnyOverlay) (*anypb.Any, error) {
 			return &anypb.Any{TypeUrl: ov.TypeURL, Value: nil}, nil
 		}); err != nil {
@@ -630,34 +663,6 @@ type decodeWalker struct {
 	diags    []diag.Diagnostic
 }
 
-// isOpaqueWellKnownMessage returns true for well-known protobuf messages that
-// carry unstructured JSON data (Struct/Value/ListValue) or custom JSON syntax
-// (Duration/Timestamp/FieldMask/Wrappers/Empty) and MUST NOT be traversed for
-// nested google.protobuf.Any objects.
-func isOpaqueWellKnownMessage(fullName protoreflect.FullName) bool {
-	switch fullName {
-	case "google.protobuf.Struct",
-		"google.protobuf.Value",
-		"google.protobuf.ListValue",
-		"google.protobuf.Duration",
-		"google.protobuf.Timestamp",
-		"google.protobuf.FieldMask",
-		"google.protobuf.Empty",
-		"google.protobuf.BoolValue",
-		"google.protobuf.Int32Value",
-		"google.protobuf.Int64Value",
-		"google.protobuf.UInt32Value",
-		"google.protobuf.UInt64Value",
-		"google.protobuf.FloatValue",
-		"google.protobuf.DoubleValue",
-		"google.protobuf.StringValue",
-		"google.protobuf.BytesValue":
-		return true
-	default:
-		return false
-	}
-}
-
 func (w *decodeWalker) walkMessage(node *jNode, md protoreflect.MessageDescriptor, pathPrefix string, skipAtType bool, anyDepth int) {
 	if node == nil || node.kind != jKindObject || md == nil {
 		return
@@ -673,7 +678,7 @@ func (w *decodeWalker) walkMessage(node *jNode, md protoreflect.MessageDescripto
 	}
 
 	fullName := md.FullName()
-	if isOpaqueWellKnownMessage(fullName) {
+	if IsOpaqueWellKnownType(fullName) {
 		// STOP recursion immediately! Never inspect user keys inside
 		// google.protobuf.Struct / TypedStruct.value / google.protobuf.Value.
 		return
@@ -697,7 +702,7 @@ func (w *decodeWalker) walkMessage(node *jNode, md protoreflect.MessageDescripto
 			continue
 		}
 		canonName := string(fd.Name())
-		childPath := joinProtoPath(pathPrefix, canonName)
+		childPath := JoinProtoField(pathPrefix, canonName)
 		if entry.key != canonName {
 			w.diags = append(w.diags, diag.Diagnostic{
 				Code:      "W2001",
@@ -716,7 +721,7 @@ func (w *decodeWalker) walkMessage(node *jNode, md protoreflect.MessageDescripto
 			valMD := valFD.Message()
 			keyKind := fd.MapKey().Kind()
 			for _, mkv := range entry.val.entries {
-				elemPath := childPath + formatMapKeySuffix(keyKind, mkv.key)
+				elemPath := childPath + FormatMapKeySuffix(keyKind, mkv.key)
 				w.walkMessage(mkv.val, valMD, elemPath, false, anyDepth)
 			}
 
@@ -800,27 +805,16 @@ func (w *decodeWalker) handleAnyNode(node *jNode, path string, anyDepth int) {
 // EncodeWire never mutates the caller's XDSMessage structs.
 func EncodeWire(msgs []*XDSMessage, format WireFormat, reg *SchemaRegistry) ([]byte, error) {
 	if !format.IsOutputCapable() {
-		return nil, &SchemaError{
-			Diagnostic: diag.Diagnostic{
-				Code:     "E2012",
-				Severity: diag.SeverityError,
-				Message:  fmt.Sprintf("wire format %q is not valid for output encoding", format),
-				Hint:     "use bootstrap-yaml, bootstrap-json, resource-yaml, resource-json, xds-snapshot-yaml, or xds-snapshot-json",
-			},
-		}
+		return nil, newSchemaErr("E2012", "", "use bootstrap-yaml, bootstrap-json, resource-yaml, resource-json, xds-snapshot-yaml, or xds-snapshot-json", nil, "wire format %q is not valid for output encoding", format)
 	}
 	if reg == nil {
-		return nil, &SchemaError{
-			Diagnostic: diag.Errorf("E2001", diag.Span{}, "nil SchemaRegistry passed to EncodeWire"),
-		}
+		return nil, newSchemaErr("E2001", "", "", nil, "nil SchemaRegistry passed to EncodeWire")
 	}
 
 	encodedNodes := make([]*jNode, 0, len(msgs))
 	for i, env := range msgs {
 		if env == nil || env.Message == nil {
-			return nil, &SchemaError{
-				Diagnostic: diag.Errorf("E2012", diag.Span{}, "nil XDSMessage at index %d", i),
-			}
+			return nil, newSchemaErr("E2012", "", "", nil, "nil XDSMessage at index %d", i)
 		}
 		jn, err := encodeSingleMessage(env, format, reg)
 		if err != nil {
@@ -832,14 +826,10 @@ func EncodeWire(msgs []*XDSMessage, format WireFormat, reg *SchemaRegistry) ([]b
 	switch format {
 	case FormatBootstrapYAML, FormatBootstrapJSON:
 		if len(msgs) != 1 {
-			return nil, &SchemaError{
-				Diagnostic: diag.Errorf("E2012", diag.Span{}, "%s requires exactly 1 Bootstrap message, got %d", format, len(msgs)),
-			}
+			return nil, newSchemaErr("E2012", "", "", nil, "%s requires exactly 1 Bootstrap message, got %d", format, len(msgs))
 		}
 		if fn := string(msgs[0].Message.ProtoReflect().Descriptor().FullName()); fn != bootstrapFullName {
-			return nil, &SchemaError{
-				Diagnostic: diag.Errorf("E2012", diag.Span{}, "%s requires %s, got %s", format, bootstrapFullName, fn),
-			}
+			return nil, newSchemaErr("E2012", "", "", nil, "%s requires %s, got %s", format, bootstrapFullName, fn)
 		}
 		if format.IsJSON() {
 			return encodedNodes[0].marshalJSON(true)
@@ -857,27 +847,12 @@ func EncodeWire(msgs []*XDSMessage, format WireFormat, reg *SchemaRegistry) ([]b
 		return encodeYAMLDocs(encodedNodes)
 
 	case FormatXDSSnapshotYAML, FormatXDSSnapshotJSON:
-		buckets := map[string][]*jNode{
-			"listeners": nil,
-			"routes":    nil,
-			"clusters":  nil,
-			"endpoints": nil,
-			"secrets":   nil,
-		}
-		typeToBucket := map[string]string{
-			listenerFullName:    "listeners",
-			routeConfigFullName: "routes",
-			clusterFullName:     "clusters",
-			endpointsFullName:   "endpoints",
-			secretFullName:      "secrets",
-		}
+		buckets := make(map[string][]*jNode, len(snapshotBuckets))
 		for i, env := range msgs {
 			fn := string(env.Message.ProtoReflect().Descriptor().FullName())
-			bName, ok := typeToBucket[fn]
+			bName, ok := snapshotBucketForType(fn)
 			if !ok {
-				return nil, &SchemaError{
-					Diagnostic: diag.Errorf("E2012", diag.Span{}, "resource type %q is not supported in %s", fn, format),
-				}
+				return nil, newSchemaErr("E2012", "", "", nil, "resource type %q is not supported in %s", fn, format)
 			}
 			buckets[bName] = append(buckets[bName], encodedNodes[i])
 		}
@@ -896,9 +871,7 @@ func EncodeWire(msgs []*XDSMessage, format WireFormat, reg *SchemaRegistry) ([]b
 		return encodeYAMLDocs([]*jNode{root})
 
 	default:
-		return nil, &SchemaError{
-			Diagnostic: diag.Errorf("E2012", diag.Span{}, "unsupported output wire format %q", format),
-		}
+		return nil, newSchemaErr("E2012", "", "", nil, "unsupported output wire format %q", format)
 	}
 }
 
@@ -909,24 +882,10 @@ func encodeSingleMessage(env *XDSMessage, format WireFormat, reg *SchemaRegistry
 		msgToMarshal = proto.Clone(env.Message)
 		if err := applyAnySwaps(msgToMarshal, env.UnregisteredAnys, reg, func(cur *anypb.Any, ov UnregisteredAnyOverlay) (*anypb.Any, error) {
 			if reg.NormalizeTypeURL(cur.GetTypeUrl()) != reg.NormalizeTypeURL(ov.TypeURL) {
-				return nil, &SchemaError{
-					Diagnostic: diag.Diagnostic{
-						Code:      "E2016",
-						Severity:  diag.SeverityError,
-						Message:   fmt.Sprintf("UnregisteredAnyOverlay mismatch at %q: placeholder type_url %q != overlay %q", ov.ProtoPath, cur.GetTypeUrl(), ov.TypeURL),
-						ProtoPath: ov.ProtoPath,
-					},
-				}
+				return nil, newSchemaErr("E2016", ov.ProtoPath, "", nil, "UnregisteredAnyOverlay mismatch at %q: placeholder type_url %q != overlay %q", ov.ProtoPath, cur.GetTypeUrl(), ov.TypeURL)
 			}
 			if len(cur.GetValue()) != 0 {
-				return nil, &SchemaError{
-					Diagnostic: diag.Diagnostic{
-						Code:      "E2016",
-						Severity:  diag.SeverityError,
-						Message:   fmt.Sprintf("UnregisteredAnyOverlay mismatch at %q: placeholder Any must have empty Value bytes, got %d bytes", ov.ProtoPath, len(cur.GetValue())),
-						ProtoPath: ov.ProtoPath,
-					},
-				}
+				return nil, newSchemaErr("E2016", ov.ProtoPath, "", nil, "UnregisteredAnyOverlay mismatch at %q: placeholder Any must have empty Value bytes, got %d bytes", ov.ProtoPath, len(cur.GetValue()))
 			}
 			return &anypb.Any{TypeUrl: emptyTypeURL, Value: nil}, nil
 		}); err != nil {
@@ -947,72 +906,40 @@ func encodeSingleMessage(env *XDSMessage, format WireFormat, reg *SchemaRegistry
 	}
 	jsonBytes, err := marshalOpts.Marshal(msgToMarshal)
 	if err != nil {
-		return nil, &SchemaError{
-			Diagnostic: diag.Errorf("E2014", diag.Span{}, "failed to marshal %s to JSON: %v", msgToMarshal.ProtoReflect().Descriptor().FullName(), err),
-			Cause:      err,
-		}
+		return nil, newSchemaErr("E2014", "", "", err, "failed to marshal %s to JSON: %v", msgToMarshal.ProtoReflect().Descriptor().FullName(), err)
 	}
 
 	rootNode, err := parseJSONSingle(jsonBytes)
 	if err != nil {
-		return nil, &SchemaError{
-			Diagnostic: diag.Errorf("E2014", diag.Span{}, "failed to parse marshaled JSON AST: %v", err),
-			Cause:      err,
-		}
+		return nil, newSchemaErr("E2014", "", "", err, "failed to parse marshaled JSON AST: %v", err)
 	}
 
 	// Splice overlays back shallowest-to-deepest.
 	if len(env.UnregisteredAnys) > 0 {
 		type parsedOv struct {
 			ov    UnregisteredAnyOverlay
-			steps []pathStep
+			steps []ProtoPathStep
 		}
 		parsed := make([]parsedOv, 0, len(env.UnregisteredAnys))
 		for _, ov := range env.UnregisteredAnys {
-			steps, err := parseProtoPath(ov.ProtoPath)
+			steps, err := ParseProtoPath(ov.ProtoPath)
 			if err != nil {
-				return nil, &SchemaError{
-					Diagnostic: diag.Diagnostic{
-						Code:      "E2016",
-						Severity:  diag.SeverityError,
-						Message:   fmt.Sprintf("invalid overlay ProtoPath %q: %v", ov.ProtoPath, err),
-						ProtoPath: ov.ProtoPath,
-					},
-					Cause: err,
-				}
+				return nil, newSchemaErr("E2016", ov.ProtoPath, "", err, "invalid overlay ProtoPath %q: %v", ov.ProtoPath, err)
 			}
 			parsed = append(parsed, parsedOv{ov: ov, steps: steps})
 		}
-		sort.Slice(parsed, func(i, j int) bool {
-			if len(parsed[i].steps) != len(parsed[j].steps) {
-				return len(parsed[i].steps) < len(parsed[j].steps)
-			}
-			return parsed[i].ov.ProtoPath < parsed[j].ov.ProtoPath
+		slices.SortFunc(parsed, func(a, b parsedOv) int {
+			return cmp.Or(cmp.Compare(len(a.steps), len(b.steps)), cmp.Compare(a.ov.ProtoPath, b.ov.ProtoPath))
 		})
 
 		for _, item := range parsed {
 			target, err := locateJNode(rootNode, item.steps)
 			if err != nil || target == nil || target.kind != jKindObject {
-				return nil, &SchemaError{
-					Diagnostic: diag.Diagnostic{
-						Code:      "E2016",
-						Severity:  diag.SeverityError,
-						Message:   fmt.Sprintf("UnregisteredAnyOverlay path %q not found in marshaled JSON", item.ov.ProtoPath),
-						ProtoPath: item.ov.ProtoPath,
-					},
-					Cause: err,
-				}
+				return nil, newSchemaErr("E2016", item.ov.ProtoPath, "", err, "UnregisteredAnyOverlay path %q not found in marshaled JSON", item.ov.ProtoPath)
 			}
 			atVal, hasAt := target.get("@type")
 			if !hasAt || atVal.kind != jKindString || atVal.strVal != emptyTypeURL {
-				return nil, &SchemaError{
-					Diagnostic: diag.Diagnostic{
-						Code:      "E2016",
-						Severity:  diag.SeverityError,
-						Message:   fmt.Sprintf("UnregisteredAnyOverlay path %q did not match Empty placeholder in marshaled JSON", item.ov.ProtoPath),
-						ProtoPath: item.ov.ProtoPath,
-					},
-				}
+				return nil, newSchemaErr("E2016", item.ov.ProtoPath, "", nil, "UnregisteredAnyOverlay path %q did not match Empty placeholder in marshaled JSON", item.ov.ProtoPath)
 			}
 
 			var payloadObj *jNode
@@ -1022,15 +949,7 @@ func encodeSingleMessage(env *XDSMessage, format WireFormat, reg *SchemaRegistry
 			} else {
 				payloadObj, err = parseJSONSingle(rawTrimmed)
 				if err != nil || payloadObj.kind != jKindObject {
-					return nil, &SchemaError{
-						Diagnostic: diag.Diagnostic{
-							Code:      "E2016",
-							Severity:  diag.SeverityError,
-							Message:   fmt.Sprintf("UnregisteredAnyOverlay RawJSON at %q must be a valid JSON object", item.ov.ProtoPath),
-							ProtoPath: item.ov.ProtoPath,
-						},
-						Cause: err,
-					}
+					return nil, newSchemaErr("E2016", item.ov.ProtoPath, "", err, "UnregisteredAnyOverlay RawJSON at %q must be a valid JSON object", item.ov.ProtoPath)
 				}
 			}
 			payloadObj.sortKeysRecursive()
@@ -1071,48 +990,32 @@ func checkUnregisteredAnyRaw(msg protoreflect.Message, pathPrefix string, reg *S
 		return nil
 	}
 	md := msg.Descriptor()
-	if isOpaqueWellKnownMessage(md.FullName()) {
+	if IsOpaqueWellKnownType(md.FullName()) {
 		return nil
 	}
 	if md.FullName() == "google.protobuf.Any" {
-		typeURL, valBytes := readAnyReflect(msg)
+		typeURL, valBytes := ReadAnyFields(msg)
 		if typeURL == "" {
 			return nil
 		}
 		normURL := reg.NormalizeTypeURL(typeURL)
 		mt, ok := reg.FindMessageByURL(normURL)
 		if !ok {
-			return &SchemaError{
-				Diagnostic: diag.Diagnostic{
-					Code:      "E2015",
-					Severity:  diag.SeverityError,
-					Message:   fmt.Sprintf("cannot JSON/YAML-encode unregistered google.protobuf.Any %q without a loaded descriptor", normURL),
-					ProtoPath: pathPrefix,
-					Hint:      "supply --descriptor-set for this extension type or emit binary protobuf",
-				},
-			}
+			return newSchemaErr("E2015", pathPrefix, "supply --descriptor-set for this extension type or emit binary protobuf", nil, "cannot JSON/YAML-encode unregistered google.protobuf.Any %q without a loaded descriptor", normURL)
 		}
-		if len(valBytes) == 0 || isOpaqueWellKnownMessage(mt.Descriptor().FullName()) {
+		if len(valBytes) == 0 || IsOpaqueWellKnownType(mt.Descriptor().FullName()) {
 			return nil
 		}
 		child := mt.New().Interface()
 		if err := proto.Unmarshal(valBytes, child); err != nil {
-			return &SchemaError{
-				Diagnostic: diag.Diagnostic{
-					Code:      "E2014",
-					Severity:  diag.SeverityError,
-					Message:   fmt.Sprintf("failed to unpack registered Any %q: %v", normURL, err),
-					ProtoPath: pathPrefix,
-				},
-				Cause: err,
-			}
+			return newSchemaErr("E2014", pathPrefix, "", err, "failed to unpack registered Any %q: %v", normURL, err)
 		}
 		return checkUnregisteredAnyRaw(child.ProtoReflect(), pathPrefix, reg, anyDepth+1)
 	}
 
 	var firstErr error
 	msg.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
-		childPath := joinProtoPath(pathPrefix, string(fd.Name()))
+		childPath := JoinProtoField(pathPrefix, string(fd.Name()))
 		switch {
 		case fd.IsMap():
 			if fd.MapValue().Kind() != protoreflect.MessageKind {
@@ -1120,7 +1023,7 @@ func checkUnregisteredAnyRaw(msg protoreflect.Message, pathPrefix string, reg *S
 			}
 			keyKind := fd.MapKey().Kind()
 			v.Map().Range(func(mk protoreflect.MapKey, mv protoreflect.Value) bool {
-				elemPath := childPath + formatMapKeySuffix(keyKind, mk.String())
+				elemPath := childPath + FormatMapKeySuffix(keyKind, mk.String())
 				if err := checkUnregisteredAnyRaw(mv.Message(), elemPath, reg, anyDepth); err != nil {
 					firstErr = err
 					return false
@@ -1157,191 +1060,45 @@ func checkUnregisteredAnyRaw(msg protoreflect.Message, pathPrefix string, reg *S
 
 // --- Canonical ProtoPath parsing, construction, and grouped Any swapping ---
 
-type pathStepKind uint8
-
-const (
-	stepField pathStepKind = iota
-	stepListIndex
-	stepMapKey
-)
-
-type pathStep struct {
-	kind      pathStepKind
-	field     string
-	listIndex int
-	mapKeyRaw string
-	mapKeyStr bool
-}
-
-func joinProtoPath(prefix, field string) string {
-	if prefix == "" {
-		return field
-	}
-	return prefix + "." + field
-}
-
-func formatMapKeySuffix(keyKind protoreflect.Kind, rawKey string) string {
-	switch keyKind {
-	case protoreflect.StringKind:
-		var buf bytes.Buffer
-		buf.WriteByte('[')
-		writeJSONString(&buf, rawKey)
-		buf.WriteByte(']')
-		return buf.String()
-	default:
-		return "[" + rawKey + "]"
-	}
-}
-
-// parseProtoPath parses a canonical ProtoPath according to §2.4.2 EBNF,
-// properly handling JSON-escaped string map keys containing '.', '[', ']'.
-func parseProtoPath(path string) ([]pathStep, error) {
-	if path == "" {
-		return nil, nil
-	}
-	var steps []pathStep
-	i := 0
-	n := len(path)
-	for i < n {
-		if len(steps) > 0 {
-			if path[i] != '.' {
-				return nil, fmt.Errorf("expected '.' at offset %d in %q", i, path)
-			}
-			i++
-			if i >= n {
-				return nil, fmt.Errorf("trailing '.' in %q", path)
-			}
-		}
-
-		// Parse field_name up to '.' or '['.
-		start := i
-		for i < n && path[i] != '.' && path[i] != '[' {
-			i++
-		}
-		if i == start {
-			return nil, fmt.Errorf("empty field segment at offset %d in %q", start, path)
-		}
-		steps = append(steps, pathStep{
-			kind:  stepField,
-			field: path[start:i],
-		})
-
-		// Parse zero or more index_suffix brackets.
-		for i < n && path[i] == '[' {
-			i++ // consume '['
-			if i >= n {
-				return nil, fmt.Errorf("unterminated '[' in %q", path)
-			}
-			if path[i] == '"' {
-				// JSON quoted string map key.
-				strStart := i
-				i++
-				escaped := false
-				closed := false
-				for i < n {
-					c := path[i]
-					if escaped {
-						escaped = false
-						i++
-						continue
-					}
-					if c == '\\' {
-						escaped = true
-						i++
-						continue
-					}
-					if c == '"' {
-						i++
-						closed = true
-						break
-					}
-					i++
-				}
-				if !closed || i >= n || path[i] != ']' {
-					return nil, fmt.Errorf("unterminated quoted map key in %q", path)
-				}
-				var decoded string
-				if err := json.Unmarshal([]byte(path[strStart:i]), &decoded); err != nil {
-					return nil, fmt.Errorf("invalid JSON map key in %q: %w", path, err)
-				}
-				i++ // consume ']'
-				steps = append(steps, pathStep{
-					kind:      stepMapKey,
-					mapKeyRaw: decoded,
-					mapKeyStr: true,
-				})
-			} else {
-				litStart := i
-				for i < n && path[i] != ']' {
-					i++
-				}
-				if i >= n || path[i] != ']' {
-					return nil, fmt.Errorf("unterminated '[' in %q", path)
-				}
-				lit := path[litStart:i]
-				i++ // consume ']'
-				if lit == "" {
-					return nil, fmt.Errorf("empty bracket suffix in %q", path)
-				}
-				if idx, err := strconv.Atoi(lit); err == nil && idx >= 0 && lit[0] != '+' && lit[0] != '-' {
-					// Could be list index OR non-negative integer map key;
-					// applySwapsAtMessage disambiguates via fd.IsList() vs fd.IsMap().
-					steps = append(steps, pathStep{
-						kind:      stepListIndex,
-						listIndex: idx,
-						mapKeyRaw: lit,
-					})
-				} else {
-					steps = append(steps, pathStep{
-						kind:      stepMapKey,
-						mapKeyRaw: lit,
-					})
-				}
-			}
-		}
-	}
-	return steps, nil
-}
-
-func locateJNode(root *jNode, steps []pathStep) (*jNode, error) {
+func locateJNode(root *jNode, steps []ProtoPathStep) (*jNode, error) {
 	curr := root
 	for _, st := range steps {
 		if curr == nil {
 			return nil, fmt.Errorf("nil node encountered")
 		}
-		switch st.kind {
-		case stepField:
+		switch st.Kind {
+		case StepField:
 			if curr.kind != jKindObject {
-				return nil, fmt.Errorf("expected object for field %q", st.field)
+				return nil, fmt.Errorf("expected object for field %q", st.Field)
 			}
-			next, ok := curr.get(st.field)
+			next, ok := curr.get(st.Field)
 			if !ok {
-				return nil, fmt.Errorf("field %q not found", st.field)
+				return nil, fmt.Errorf("field %q not found", st.Field)
 			}
 			curr = next
-		case stepListIndex:
+		case StepListIndex:
 			if curr.kind == jKindArray {
-				if st.listIndex < 0 || st.listIndex >= len(curr.elems) {
-					return nil, fmt.Errorf("index %d out of range", st.listIndex)
+				if st.ListIndex < 0 || st.ListIndex >= len(curr.elems) {
+					return nil, fmt.Errorf("index %d out of range", st.ListIndex)
 				}
-				curr = curr.elems[st.listIndex]
+				curr = curr.elems[st.ListIndex]
 			} else if curr.kind == jKindObject {
 				// Integer map key rendered as JSON string key.
-				next, ok := curr.get(st.mapKeyRaw)
+				next, ok := curr.get(st.MapKeyRaw)
 				if !ok {
-					return nil, fmt.Errorf("map key %q not found", st.mapKeyRaw)
+					return nil, fmt.Errorf("map key %q not found", st.MapKeyRaw)
 				}
 				curr = next
 			} else {
-				return nil, fmt.Errorf("expected array or object for [%s]", st.mapKeyRaw)
+				return nil, fmt.Errorf("expected array or object for [%s]", st.MapKeyRaw)
 			}
-		case stepMapKey:
+		case StepMapKey:
 			if curr.kind != jKindObject {
-				return nil, fmt.Errorf("expected object for map key %q", st.mapKeyRaw)
+				return nil, fmt.Errorf("expected object for map key %q", st.MapKeyRaw)
 			}
-			next, ok := curr.get(st.mapKeyRaw)
+			next, ok := curr.get(st.MapKeyRaw)
 			if !ok {
-				return nil, fmt.Errorf("map key %q not found", st.mapKeyRaw)
+				return nil, fmt.Errorf("map key %q not found", st.MapKeyRaw)
 			}
 			curr = next
 		}
@@ -1353,7 +1110,7 @@ type leafSwapFn func(cur *anypb.Any, ov UnregisteredAnyOverlay) (*anypb.Any, err
 
 type pendingSwap struct {
 	ov    UnregisteredAnyOverlay
-	steps []pathStep
+	steps []ProtoPathStep
 }
 
 // applyAnySwaps walks root along all overlay ProtoPaths, grouping overlays
@@ -1363,17 +1120,9 @@ type pendingSwap struct {
 func applyAnySwaps(root proto.Message, overlays []UnregisteredAnyOverlay, reg *SchemaRegistry, swapLeaf leafSwapFn) error {
 	items := make([]pendingSwap, 0, len(overlays))
 	for _, ov := range overlays {
-		steps, err := parseProtoPath(ov.ProtoPath)
+		steps, err := ParseProtoPath(ov.ProtoPath)
 		if err != nil {
-			return &SchemaError{
-				Diagnostic: diag.Diagnostic{
-					Code:      "E2016",
-					Severity:  diag.SeverityError,
-					Message:   fmt.Sprintf("invalid ProtoPath %q: %v", ov.ProtoPath, err),
-					ProtoPath: ov.ProtoPath,
-				},
-				Cause: err,
-			}
+			return newSchemaErr("E2016", ov.ProtoPath, "", err, "invalid ProtoPath %q: %v", ov.ProtoPath, err)
 		}
 		items = append(items, pendingSwap{ov: ov, steps: steps})
 	}
@@ -1385,14 +1134,7 @@ func applySwapsAtMessage(msg protoreflect.Message, items []pendingSwap, reg *Sch
 		return nil
 	}
 	if anyDepth > maxAnyNestingDepth {
-		return &SchemaError{
-			Diagnostic: diag.Diagnostic{
-				Code:      "E2016",
-				Severity:  diag.SeverityError,
-				Message:   fmt.Sprintf("Any nesting depth exceeded limit (%d)", maxAnyNestingDepth),
-				ProtoPath: items[0].ov.ProtoPath,
-			},
-		}
+		return newSchemaErr("E2016", items[0].ov.ProtoPath, "", nil, "Any nesting depth exceeded limit (%d)", maxAnyNestingDepth)
 	}
 
 	md := msg.Descriptor()
@@ -1407,76 +1149,39 @@ func applySwapsAtMessage(msg protoreflect.Message, items []pendingSwap, reg *Sch
 			}
 		}
 		if len(leafItems) > 0 && len(nestedItems) > 0 {
-			return &SchemaError{
-				Diagnostic: diag.Diagnostic{
-					Code:      "E2016",
-					Severity:  diag.SeverityError,
-					Message:   fmt.Sprintf("conflicting leaf and nested overlays at %q", leafItems[0].ov.ProtoPath),
-					ProtoPath: leafItems[0].ov.ProtoPath,
-				},
-			}
+			return newSchemaErr("E2016", leafItems[0].ov.ProtoPath, "", nil, "conflicting leaf and nested overlays at %q", leafItems[0].ov.ProtoPath)
 		}
 		if len(leafItems) > 0 {
 			if len(leafItems) > 1 {
-				return &SchemaError{
-					Diagnostic: diag.Diagnostic{
-						Code:      "E2016",
-						Severity:  diag.SeverityError,
-						Message:   fmt.Sprintf("duplicate overlay at %q", leafItems[0].ov.ProtoPath),
-						ProtoPath: leafItems[0].ov.ProtoPath,
-					},
-				}
+				return newSchemaErr("E2016", leafItems[0].ov.ProtoPath, "", nil, "duplicate overlay at %q", leafItems[0].ov.ProtoPath)
 			}
-			typeURL, valBytes := readAnyReflect(msg)
+			typeURL, valBytes := ReadAnyFields(msg)
 			swapped, err := swapLeaf(&anypb.Any{TypeUrl: typeURL, Value: valBytes}, leafItems[0].ov)
 			if err != nil {
 				return err
 			}
-			writeAnyReflect(msg, swapped.GetTypeUrl(), swapped.GetValue())
+			WriteAnyFields(msg, swapped.GetTypeUrl(), swapped.GetValue())
 			return nil
 		}
 
 		// Intermediate registered Any: unpack once, apply all nested swaps, re-pack once deterministically.
-		typeURL, valBytes := readAnyReflect(msg)
+		typeURL, valBytes := ReadAnyFields(msg)
 		mt, ok := reg.FindMessageByURL(typeURL)
 		if !ok {
-			return &SchemaError{
-				Diagnostic: diag.Diagnostic{
-					Code:      "E2016",
-					Severity:  diag.SeverityError,
-					Message:   fmt.Sprintf("intermediate Any %q is not registered while traversing %q", typeURL, nestedItems[0].ov.ProtoPath),
-					ProtoPath: nestedItems[0].ov.ProtoPath,
-				},
-			}
+			return newSchemaErr("E2016", nestedItems[0].ov.ProtoPath, "", nil, "intermediate Any %q is not registered while traversing %q", typeURL, nestedItems[0].ov.ProtoPath)
 		}
 		child := mt.New().Interface()
 		if err := proto.Unmarshal(valBytes, child); err != nil {
-			return &SchemaError{
-				Diagnostic: diag.Diagnostic{
-					Code:      "E2016",
-					Severity:  diag.SeverityError,
-					Message:   fmt.Sprintf("failed to unpack intermediate Any %q: %v", typeURL, err),
-					ProtoPath: nestedItems[0].ov.ProtoPath,
-				},
-				Cause: err,
-			}
+			return newSchemaErr("E2016", nestedItems[0].ov.ProtoPath, "", err, "failed to unpack intermediate Any %q: %v", typeURL, err)
 		}
 		if err := applySwapsAtMessage(child.ProtoReflect(), nestedItems, reg, swapLeaf, anyDepth+1); err != nil {
 			return err
 		}
 		repacked, err := proto.MarshalOptions{Deterministic: true}.Marshal(child)
 		if err != nil {
-			return &SchemaError{
-				Diagnostic: diag.Diagnostic{
-					Code:      "E2016",
-					Severity:  diag.SeverityError,
-					Message:   fmt.Sprintf("failed to re-pack intermediate Any %q: %v", typeURL, err),
-					ProtoPath: nestedItems[0].ov.ProtoPath,
-				},
-				Cause: err,
-			}
+			return newSchemaErr("E2016", nestedItems[0].ov.ProtoPath, "", err, "failed to re-pack intermediate Any %q: %v", typeURL, err)
 		}
-		writeAnyReflect(msg, typeURL, repacked)
+		WriteAnyFields(msg, typeURL, repacked)
 		return nil
 	}
 
@@ -1484,17 +1189,10 @@ func applySwapsAtMessage(msg protoreflect.Message, items []pendingSwap, reg *Sch
 	var fieldOrder []string
 	byField := make(map[string][]pendingSwap)
 	for _, it := range items {
-		if len(it.steps) == 0 || it.steps[0].kind != stepField {
-			return &SchemaError{
-				Diagnostic: diag.Diagnostic{
-					Code:      "E2016",
-					Severity:  diag.SeverityError,
-					Message:   fmt.Sprintf("overlay path %q does not terminate at a google.protobuf.Any field", it.ov.ProtoPath),
-					ProtoPath: it.ov.ProtoPath,
-				},
-			}
+		if len(it.steps) == 0 || it.steps[0].Kind != StepField {
+			return newSchemaErr("E2016", it.ov.ProtoPath, "", nil, "overlay path %q does not terminate at a google.protobuf.Any field", it.ov.ProtoPath)
 		}
-		fn := it.steps[0].field
+		fn := it.steps[0].Field
 		if _, seen := byField[fn]; !seen {
 			fieldOrder = append(fieldOrder, fn)
 		}
@@ -1505,14 +1203,7 @@ func applySwapsAtMessage(msg protoreflect.Message, items []pendingSwap, reg *Sch
 		group := byField[fn]
 		fd := md.Fields().ByName(protoreflect.Name(fn))
 		if fd == nil {
-			return &SchemaError{
-				Diagnostic: diag.Diagnostic{
-					Code:      "E2016",
-					Severity:  diag.SeverityError,
-					Message:   fmt.Sprintf("field %q not found on %s while traversing %q", fn, md.FullName(), group[0].ov.ProtoPath),
-					ProtoPath: group[0].ov.ProtoPath,
-				},
-			}
+			return newSchemaErr("E2016", group[0].ov.ProtoPath, "", nil, "field %q not found on %s while traversing %q", fn, md.FullName(), group[0].ov.ProtoPath)
 		}
 
 		switch {
@@ -1520,17 +1211,10 @@ func applySwapsAtMessage(msg protoreflect.Message, items []pendingSwap, reg *Sch
 			var idxOrder []int
 			byIdx := make(map[int][]pendingSwap)
 			for _, it := range group {
-				if len(it.steps) < 2 || it.steps[1].kind != stepListIndex {
-					return &SchemaError{
-						Diagnostic: diag.Diagnostic{
-							Code:      "E2016",
-							Severity:  diag.SeverityError,
-							Message:   fmt.Sprintf("expected list index for repeated field %q in %q", fn, it.ov.ProtoPath),
-							ProtoPath: it.ov.ProtoPath,
-						},
-					}
+				if len(it.steps) < 2 || it.steps[1].Kind != StepListIndex {
+					return newSchemaErr("E2016", it.ov.ProtoPath, "", nil, "expected list index for repeated field %q in %q", fn, it.ov.ProtoPath)
 				}
-				idx := it.steps[1].listIndex
+				idx := it.steps[1].ListIndex
 				if _, seen := byIdx[idx]; !seen {
 					idxOrder = append(idxOrder, idx)
 				}
@@ -1539,14 +1223,7 @@ func applySwapsAtMessage(msg protoreflect.Message, items []pendingSwap, reg *Sch
 			list := msg.Mutable(fd).List()
 			for _, idx := range idxOrder {
 				if idx < 0 || idx >= list.Len() {
-					return &SchemaError{
-						Diagnostic: diag.Diagnostic{
-							Code:      "E2016",
-							Severity:  diag.SeverityError,
-							Message:   fmt.Sprintf("list index %d out of range for %q (len=%d)", idx, fn, list.Len()),
-							ProtoPath: byIdx[idx][0].ov.ProtoPath,
-						},
-					}
+					return newSchemaErr("E2016", byIdx[idx][0].ov.ProtoPath, "", nil, "list index %d out of range for %q (len=%d)", idx, fn, list.Len())
 				}
 				if err := applySwapsAtMessage(list.Get(idx).Message(), byIdx[idx], reg, swapLeaf, anyDepth); err != nil {
 					return err
@@ -1557,17 +1234,10 @@ func applySwapsAtMessage(msg protoreflect.Message, items []pendingSwap, reg *Sch
 			var keyOrder []string
 			byKey := make(map[string][]pendingSwap)
 			for _, it := range group {
-				if len(it.steps) < 2 || (it.steps[1].kind != stepMapKey && it.steps[1].kind != stepListIndex) {
-					return &SchemaError{
-						Diagnostic: diag.Diagnostic{
-							Code:      "E2016",
-							Severity:  diag.SeverityError,
-							Message:   fmt.Sprintf("expected map key for map field %q in %q", fn, it.ov.ProtoPath),
-							ProtoPath: it.ov.ProtoPath,
-						},
-					}
+				if len(it.steps) < 2 || (it.steps[1].Kind != StepMapKey && it.steps[1].Kind != StepListIndex) {
+					return newSchemaErr("E2016", it.ov.ProtoPath, "", nil, "expected map key for map field %q in %q", fn, it.ov.ProtoPath)
 				}
-				rawKey := it.steps[1].mapKeyRaw
+				rawKey := it.steps[1].MapKeyRaw
 				if _, seen := byKey[rawKey]; !seen {
 					keyOrder = append(keyOrder, rawKey)
 				}
@@ -1575,17 +1245,9 @@ func applySwapsAtMessage(msg protoreflect.Message, items []pendingSwap, reg *Sch
 			}
 			m := msg.Mutable(fd).Map()
 			for _, rawKey := range keyOrder {
-				mk, err := parseProtoMapKey(fd.MapKey().Kind(), rawKey)
+				mk, err := ParseProtoMapKey(fd.MapKey().Kind(), rawKey)
 				if err != nil || !m.Has(mk) {
-					return &SchemaError{
-						Diagnostic: diag.Diagnostic{
-							Code:      "E2016",
-							Severity:  diag.SeverityError,
-							Message:   fmt.Sprintf("map key %q not found on field %q", rawKey, fn),
-							ProtoPath: byKey[rawKey][0].ov.ProtoPath,
-						},
-						Cause: err,
-					}
+					return newSchemaErr("E2016", byKey[rawKey][0].ov.ProtoPath, "", err, "map key %q not found on field %q", rawKey, fn)
 				}
 				if err := applySwapsAtMessage(m.Get(mk).Message(), byKey[rawKey], reg, swapLeaf, anyDepth); err != nil {
 					return err
@@ -1594,14 +1256,7 @@ func applySwapsAtMessage(msg protoreflect.Message, items []pendingSwap, reg *Sch
 
 		case fd.Kind() == protoreflect.MessageKind:
 			if !msg.Has(fd) {
-				return &SchemaError{
-					Diagnostic: diag.Diagnostic{
-						Code:      "E2016",
-						Severity:  diag.SeverityError,
-						Message:   fmt.Sprintf("message field %q is unset while traversing %q", fn, group[0].ov.ProtoPath),
-						ProtoPath: group[0].ov.ProtoPath,
-					},
-				}
+				return newSchemaErr("E2016", group[0].ov.ProtoPath, "", nil, "message field %q is unset while traversing %q", fn, group[0].ov.ProtoPath)
 			}
 			sub := make([]pendingSwap, len(group))
 			for i, it := range group {
@@ -1612,93 +1267,8 @@ func applySwapsAtMessage(msg protoreflect.Message, items []pendingSwap, reg *Sch
 			}
 
 		default:
-			return &SchemaError{
-				Diagnostic: diag.Diagnostic{
-					Code:      "E2016",
-					Severity:  diag.SeverityError,
-					Message:   fmt.Sprintf("non-message field %q cannot contain Any in %q", fn, group[0].ov.ProtoPath),
-					ProtoPath: group[0].ov.ProtoPath,
-				},
-			}
+			return newSchemaErr("E2016", group[0].ov.ProtoPath, "", nil, "non-message field %q cannot contain Any in %q", fn, group[0].ov.ProtoPath)
 		}
 	}
 	return nil
-}
-
-func parseProtoMapKey(kind protoreflect.Kind, raw string) (protoreflect.MapKey, error) {
-	switch kind {
-	case protoreflect.StringKind:
-		return protoreflect.ValueOfString(raw).MapKey(), nil
-	case protoreflect.BoolKind:
-		b, err := strconv.ParseBool(raw)
-		if err != nil {
-			return protoreflect.MapKey{}, err
-		}
-		return protoreflect.ValueOfBool(b).MapKey(), nil
-	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
-		v, err := strconv.ParseInt(raw, 10, 32)
-		if err != nil {
-			return protoreflect.MapKey{}, err
-		}
-		return protoreflect.ValueOfInt32(int32(v)).MapKey(), nil
-	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
-		v, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
-			return protoreflect.MapKey{}, err
-		}
-		return protoreflect.ValueOfInt64(v).MapKey(), nil
-	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
-		v, err := strconv.ParseUint(raw, 10, 32)
-		if err != nil {
-			return protoreflect.MapKey{}, err
-		}
-		return protoreflect.ValueOfUint32(uint32(v)).MapKey(), nil
-	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
-		v, err := strconv.ParseUint(raw, 10, 64)
-		if err != nil {
-			return protoreflect.MapKey{}, err
-		}
-		return protoreflect.ValueOfUint64(v).MapKey(), nil
-	default:
-		return protoreflect.MapKey{}, fmt.Errorf("unsupported map key kind %v", kind)
-	}
-}
-
-func readAnyReflect(msg protoreflect.Message) (string, []byte) {
-	if a, ok := msg.Interface().(*anypb.Any); ok {
-		return a.GetTypeUrl(), a.GetValue()
-	}
-	fields := msg.Descriptor().Fields()
-	var typeURL string
-	var val []byte
-	if fd := fields.ByName("type_url"); fd != nil && msg.Has(fd) {
-		typeURL = msg.Get(fd).String()
-	}
-	if fd := fields.ByName("value"); fd != nil && msg.Has(fd) {
-		val = msg.Get(fd).Bytes()
-	}
-	return typeURL, val
-}
-
-func writeAnyReflect(msg protoreflect.Message, typeURL string, val []byte) {
-	if a, ok := msg.Interface().(*anypb.Any); ok {
-		a.TypeUrl = typeURL
-		a.Value = val
-		return
-	}
-	fields := msg.Descriptor().Fields()
-	if fd := fields.ByName("type_url"); fd != nil {
-		if typeURL == "" {
-			msg.Clear(fd)
-		} else {
-			msg.Set(fd, protoreflect.ValueOfString(typeURL))
-		}
-	}
-	if fd := fields.ByName("value"); fd != nil {
-		if len(val) == 0 {
-			msg.Clear(fd)
-		} else {
-			msg.Set(fd, protoreflect.ValueOfBytes(val))
-		}
-	}
 }

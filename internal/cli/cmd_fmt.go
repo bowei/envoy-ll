@@ -37,25 +37,14 @@ func runFmt(_ context.Context, args []string, ioCfg IO, gopts globalOpts) int {
 	)
 	fs.BoolVar(&writeInPlace, "w", false, "write result to source file instead of stdout")
 	fs.BoolVar(&checkOnly, "check", false, "check if files are already formatted")
-	diagFmtStr, colorStr := registerCommonDiagFlags(fs, gopts)
-
-	positionals, help, err := parseFlagsInterspersed(fs, args)
-	if help {
-		printFmtUsage(ioCfg.Stdout)
-		return ExitOK
-	}
-	if err != nil {
-		return finishOutcome(usageErrorOutcome(err.Error(), "run 'ell fmt --help' for usage"), ioCfg, gopts)
-	}
-
-	gopts, diagErr := resolveCommonDiagFlags(*diagFmtStr, *colorStr, gopts)
-	if diagErr != nil {
-		return finishOutcome(runOutcome{diags: []diag.Diagnostic{*diagErr}, usageErr: true}, ioCfg, gopts)
+	positionals, gopts, exitCode, done := parseSubcommand(fs, args, printFmtUsage, ioCfg, gopts)
+	if done {
+		return exitCode
 	}
 
 	if writeInPlace && checkOnly {
 		d := diag.Diagnostic{
-			Code:     CodeMutuallyExclusive,
+			Code:     codeMutuallyExclusive,
 			Severity: diag.SeverityError,
 			Message:  "-w and --check are mutually exclusive",
 			Hint:     "use -w to rewrite files in-place or --check to verify formatting without writing",
@@ -66,7 +55,7 @@ func runFmt(_ context.Context, args []string, ioCfg IO, gopts globalOpts) int {
 	if writeInPlace {
 		if len(positionals) == 0 {
 			d := diag.Diagnostic{
-				Code:     CodeFmtWriteStdin,
+				Code:     codeFmtWriteStdin,
 				Severity: diag.SeverityError,
 				Message:  "ell fmt -w requires one or more file paths (cannot write in-place to stdin)",
 				Hint:     "pass file paths to 'ell fmt -w <file.ell>...' or omit -w to format stdin to stdout",
@@ -76,7 +65,7 @@ func runFmt(_ context.Context, args []string, ioCfg IO, gopts globalOpts) int {
 		for _, p := range positionals {
 			if p == "-" {
 				d := diag.Diagnostic{
-					Code:     CodeFmtWriteStdin,
+					Code:     codeFmtWriteStdin,
 					Severity: diag.SeverityError,
 					Message:  "ell fmt -w cannot be used with stdin ('-')",
 					Hint:     "remove '-' or omit -w to format stdin to stdout",
@@ -121,7 +110,7 @@ func runFmt(_ context.Context, args []string, ioCfg IO, gopts globalOpts) int {
 			for _, r := range results {
 				if !bytes.Equal(r.in.data, r.formatted) {
 					mismatch = true
-					if gopts.diagFormat == DiagFormatText {
+					if gopts.diagFormat == diagFormatText {
 						fmt.Fprintf(ioCfg.Stderr, "%s\n", r.in.name)
 					}
 				}
@@ -157,7 +146,7 @@ func runFmt(_ context.Context, args []string, ioCfg IO, gopts globalOpts) int {
 		for _, r := range results {
 			if _, err := ioCfg.Stdout.Write(r.formatted); err != nil {
 				allDiags = append(allDiags, diag.Diagnostic{
-					Code:     CodeLocalIO,
+					Code:     codeLocalIO,
 					Severity: diag.SeverityError,
 					Message:  fmt.Sprintf("failed to write formatted output to stdout: %v", err),
 				})

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/envoy-little-lang/ell/internal/diag"
 )
@@ -61,14 +62,110 @@ func (*Attribute) itemNode() {}
 // NodeSpan returns the source span of the attribute.
 func (a *Attribute) NodeSpan() diag.Span { return a.Span }
 
-// KeyName returns the decoded attribute key string (bare ident or unquoted string).
-func (a *Attribute) KeyName() string {
-	if a.Key.Kind == TokenString || a.Key.Kind == TokenRawString {
-		if s, err := UnquoteString(a.Key); err == nil {
+// DecodeToken returns the decoded string value of a string/raw-string token or
+// the raw text of any other token.
+func DecodeToken(tok Token) string {
+	if tok.Kind == TokenString || tok.Kind == TokenRawString {
+		if s, err := UnquoteString(tok); err == nil {
 			return s
 		}
 	}
-	return a.Key.Raw
+	return tok.Raw
+}
+
+// DecodeTokens decodes a slice of tokens via DecodeToken.
+func DecodeTokens(tokens []Token) []string {
+	if len(tokens) == 0 {
+		return nil
+	}
+	out := make([]string, len(tokens))
+	for i, tok := range tokens {
+		out[i] = DecodeToken(tok)
+	}
+	return out
+}
+
+// IsTypeKeywordBlock reports whether a block keyword carries protobuf type labels.
+func IsTypeKeywordBlock(raw string) bool {
+	return raw == "typed" || raw == "any" || raw == "any_raw" || raw == "protocol_option"
+}
+
+// ExprStringValue extracts the decoded string value from a *LiteralExpr
+// (LiteralString) or *ConcatStringExpr.
+func ExprStringValue(expr Expr) (string, bool) {
+	switch e := expr.(type) {
+	case *LiteralExpr:
+		if e.Kind == LiteralString {
+			return e.StrVal, true
+		}
+	case *ConcatStringExpr:
+		return e.Value, true
+	}
+	return "", false
+}
+
+// CanonicalProtoTypeName strips any type URL prefix (up to and including the
+// last '/') and any leading '.'.
+func CanonicalProtoTypeName(s string) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.LastIndexByte(s, '/'); idx >= 0 {
+		s = s[idx+1:]
+	}
+	return strings.TrimPrefix(s, ".")
+}
+
+// ExtractTypeAliases extracts alias -> canonical proto package entries from
+// top-level %type_alias blocks in f (read-only CST helper; compiler performs
+// strict validation separately).
+func ExtractTypeAliases(f *File) map[string]string {
+	aliases := make(map[string]string)
+	if f == nil {
+		return aliases
+	}
+	for _, item := range f.Items {
+		blk, ok := item.(*Block)
+		if !ok || blk.Type.Raw != "%type_alias" {
+			continue
+		}
+		for _, child := range blk.Items {
+			attr, ok := child.(*Attribute)
+			if !ok {
+				continue
+			}
+			key := attr.KeyName()
+			if key == "" {
+				continue
+			}
+			val, ok := ExprStringValue(attr.Value)
+			if !ok {
+				continue
+			}
+			pkg := strings.TrimSuffix(CanonicalProtoTypeName(val), ".")
+			if pkg != "" {
+				aliases[key] = pkg
+			}
+		}
+	}
+	return aliases
+}
+
+// ResolveTypeLabel expands an alias-qualified or string type label token into
+// its canonical protobuf full type name.
+func ResolveTypeLabel(tok Token, aliases map[string]string) string {
+	if tok.Kind == TokenQualifiedIdent {
+		if alias, rest, ok := ParseQualifiedLabel(tok); ok {
+			if pkg, found := aliases[alias]; found && pkg != "" {
+				return CanonicalProtoTypeName(pkg + "." + rest)
+			}
+			return CanonicalProtoTypeName(alias + "." + rest)
+		}
+	}
+	return CanonicalProtoTypeName(DecodeToken(tok))
+}
+
+// KeyName returns the decoded attribute key string (bare ident or unquoted string).
+func (a *Attribute) KeyName() string {
+	return DecodeToken(a.Key)
 }
 
 // Block represents a <type> <label>* [<folded_type> <folded_label>*] ({ <items...> } | $<name>) statement.
@@ -91,18 +188,12 @@ func (b *Block) NodeSpan() diag.Span { return b.Span }
 
 // LabelValues returns the decoded string value of each block label.
 func (b *Block) LabelValues() []string {
-	if len(b.Labels) == 0 {
-		return nil
-	}
-	out := make([]string, len(b.Labels))
-	for i, lbl := range b.Labels {
-		if s, err := UnquoteString(lbl); err == nil {
-			out[i] = s
-		} else {
-			out[i] = lbl.Raw
-		}
-	}
-	return out
+	return DecodeTokens(b.Labels)
+}
+
+// FoldedLabelValues returns the decoded string value of each folded block label.
+func (b *Block) FoldedLabelValues() []string {
+	return DecodeTokens(b.FoldedLabels)
 }
 
 // BadItem preserves skipped tokens during panic-mode error recovery.
@@ -258,6 +349,15 @@ func (*DurationExpr) exprNode() {}
 // NodeSpan returns the source span of the duration expression.
 func (e *DurationExpr) NodeSpan() diag.Span { return e.Span }
 
+// Resolved returns exact (Seconds, Nanos), falling back to parsing e.Token.Raw
+// when e was constructed without pre-populated components.
+func (e *DurationExpr) Resolved() (int64, int32, error) {
+	if e.Seconds != 0 || e.Nanos != 0 || e.Token.Raw == "" || e.Token.Raw == "0s" {
+		return e.Seconds, e.Nanos, nil
+	}
+	return ParseDuration(e.Token.Raw)
+}
+
 // ByteSizeExpr represents a non-negative integer byte-size literal.
 type ByteSizeExpr struct {
 	Token Token    // TokenByteSize (e.g., 64KiB, 1MiB)
@@ -270,6 +370,16 @@ func (*ByteSizeExpr) exprNode() {}
 
 // NodeSpan returns the source span of the byte-size expression.
 func (e *ByteSizeExpr) NodeSpan() diag.Span { return e.Span }
+
+// Resolved returns the exact byte count, falling back to parsing e.Token.Raw
+// when e was constructed without pre-populated Bytes.
+func (e *ByteSizeExpr) Resolved() (uint64, error) {
+	if e.Bytes != 0 || e.Unit != "" || e.Token.Raw == "" {
+		return e.Bytes, nil
+	}
+	b, _, err := ParseByteSize(e.Token.Raw)
+	return b, err
+}
 
 // ListExpr represents a [...] list literal.
 type ListExpr struct {
@@ -299,12 +409,7 @@ func (e *ObjectEntry) NodeSpan() diag.Span { return e.Span }
 
 // KeyName returns the decoded object entry key string.
 func (e *ObjectEntry) KeyName() string {
-	if e.Key.Kind == TokenString || e.Key.Kind == TokenRawString {
-		if s, err := UnquoteString(e.Key); err == nil {
-			return s
-		}
-	}
-	return e.Key.Raw
+	return DecodeToken(e.Key)
 }
 
 // ObjectExpr represents a { key = value, ... } object/map literal.
@@ -356,18 +461,7 @@ func (e *InlineBlockExpr) NodeSpan() diag.Span { return e.Span }
 
 // LabelValues returns the decoded string value of each inline block label.
 func (e *InlineBlockExpr) LabelValues() []string {
-	if len(e.Labels) == 0 {
-		return nil
-	}
-	out := make([]string, len(e.Labels))
-	for i, lbl := range e.Labels {
-		if s, err := UnquoteString(lbl); err == nil {
-			out[i] = s
-		} else {
-			out[i] = lbl.Raw
-		}
-	}
-	return out
+	return DecodeTokens(e.Labels)
 }
 
 // BadExpr is an error-recovery placeholder; never present when Parse has no SeverityError.
@@ -437,9 +531,19 @@ func (f *File) Tokens() []Token {
 		return nil
 	}
 	var toks []Token
-	appendTok := func(t Token) {
+	f.walkTokens(func(tok Token) {
+		toks = append(toks, tok)
+	})
+	return toks
+}
+
+func (f *File) walkTokens(visit func(Token)) {
+	if f == nil {
+		return
+	}
+	emit := func(t Token) {
 		if !t.IsZero() {
-			toks = append(toks, t)
+			visit(t)
 		}
 	}
 	var walkItem func(Item)
@@ -448,32 +552,32 @@ func (f *File) Tokens() []Token {
 	walkItem = func(item Item) {
 		switch it := item.(type) {
 		case *Attribute:
-			appendTok(it.Key)
-			appendTok(it.Equals)
+			emit(it.Key)
+			emit(it.Equals)
 			walkExpr(it.Value)
 		case *LetDecl:
-			appendTok(it.Directive)
-			appendTok(it.Name)
-			appendTok(it.Equals)
+			emit(it.Directive)
+			emit(it.Name)
+			emit(it.Equals)
 			walkExpr(it.Value)
 		case *Block:
-			appendTok(it.Type)
+			emit(it.Type)
 			for _, lbl := range it.Labels {
-				appendTok(lbl)
+				emit(lbl)
 			}
-			appendTok(it.FoldedType)
+			emit(it.FoldedType)
 			for _, lbl := range it.FoldedLabels {
-				appendTok(lbl)
+				emit(lbl)
 			}
-			appendTok(it.BodyRef)
-			appendTok(it.LBrace)
+			emit(it.BodyRef)
+			emit(it.LBrace)
 			for _, child := range it.Items {
 				walkItem(child)
 			}
-			appendTok(it.RBrace)
+			emit(it.RBrace)
 		case *BadItem:
 			for _, tok := range it.Tokens {
-				appendTok(tok)
+				emit(tok)
 			}
 		}
 	}
@@ -481,82 +585,82 @@ func (f *File) Tokens() []Token {
 	walkExpr = func(expr Expr) {
 		switch e := expr.(type) {
 		case *LiteralExpr:
-			appendTok(e.Token)
+			emit(e.Token)
 		case *ConcatStringExpr:
-			appendTok(e.LParen)
+			emit(e.LParen)
 			for _, part := range e.Parts {
-				appendTok(part)
+				emit(part)
 			}
-			appendTok(e.RParen)
+			emit(e.RParen)
 		case *IdentExpr:
-			appendTok(e.Token)
+			emit(e.Token)
 		case *VarRefExpr:
-			appendTok(e.Token)
+			emit(e.Token)
 		case *BlockBodyExpr:
-			appendTok(e.LBrace)
+			emit(e.LBrace)
 			for i, child := range e.Items {
 				walkItem(child)
 				if i < len(e.Commas) {
-					appendTok(e.Commas[i])
+					emit(e.Commas[i])
 				}
 			}
 			for i := len(e.Items); i < len(e.Commas); i++ {
-				appendTok(e.Commas[i])
+				emit(e.Commas[i])
 			}
-			appendTok(e.RBrace)
+			emit(e.RBrace)
 		case *DurationExpr:
-			appendTok(e.Token)
+			emit(e.Token)
 		case *ByteSizeExpr:
-			appendTok(e.Token)
+			emit(e.Token)
 		case *ListExpr:
-			appendTok(e.LBracket)
+			emit(e.LBracket)
 			for i, elem := range e.Elements {
 				walkExpr(elem)
 				if i < len(e.Commas) {
-					appendTok(e.Commas[i])
+					emit(e.Commas[i])
 				}
 			}
 			for i := len(e.Elements); i < len(e.Commas); i++ {
-				appendTok(e.Commas[i])
+				emit(e.Commas[i])
 			}
-			appendTok(e.RBracket)
+			emit(e.RBracket)
 		case *ObjectExpr:
-			appendTok(e.LBrace)
+			emit(e.LBrace)
 			for i := range e.Entries {
 				ent := &e.Entries[i]
-				appendTok(ent.Key)
-				appendTok(ent.Equals)
+				emit(ent.Key)
+				emit(ent.Equals)
 				walkExpr(ent.Value)
-				appendTok(ent.Comma)
+				emit(ent.Comma)
 			}
-			appendTok(e.RBrace)
+			emit(e.RBrace)
 		case *CallExpr:
-			appendTok(e.Callee)
-			appendTok(e.LParen)
+			emit(e.Callee)
+			emit(e.LParen)
 			for i, arg := range e.Args {
 				walkExpr(arg)
 				if i < len(e.Commas) {
-					appendTok(e.Commas[i])
+					emit(e.Commas[i])
 				}
 			}
 			for i := len(e.Args); i < len(e.Commas); i++ {
-				appendTok(e.Commas[i])
+				emit(e.Commas[i])
 			}
-			appendTok(e.RParen)
+			emit(e.RParen)
 		case *InlineBlockExpr:
-			appendTok(e.Type)
+			emit(e.Type)
 			for _, lbl := range e.Labels {
-				appendTok(lbl)
+				emit(lbl)
 			}
-			appendTok(e.BodyRef)
-			appendTok(e.LBrace)
+			emit(e.BodyRef)
+			emit(e.LBrace)
 			for _, child := range e.Items {
 				walkItem(child)
 			}
-			appendTok(e.RBrace)
+			emit(e.RBrace)
 		case *BadExpr:
 			for _, tok := range e.Tokens {
-				appendTok(tok)
+				emit(tok)
 			}
 		}
 	}
@@ -564,7 +668,6 @@ func (f *File) Tokens() []Token {
 	for _, item := range f.Items {
 		walkItem(item)
 	}
-	return toks
 }
 
 // ReconstructBytes reproduces the exact source bytes stored in a parsed CST by
@@ -574,7 +677,7 @@ func (f *File) ReconstructBytes() []byte {
 		return nil
 	}
 	var buf bytes.Buffer
-	for _, tok := range f.Tokens() {
+	f.walkTokens(func(tok Token) {
 		for _, tr := range tok.Leading {
 			buf.WriteString(tr.Text)
 		}
@@ -582,7 +685,7 @@ func (f *File) ReconstructBytes() []byte {
 		for _, tr := range tok.Trailing {
 			buf.WriteString(tr.Text)
 		}
-	}
+	})
 	for _, tr := range f.EOFTrivia {
 		buf.WriteString(tr.Text)
 	}

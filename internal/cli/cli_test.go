@@ -59,7 +59,7 @@ func TestGatewayEndToEndCompileDecompileDiff(t *testing.T) {
 
 	// 1. `ell diff gateway.ell gateway.yaml` must exit 0.
 	code, stdout, stderr := runCLI([]string{"diff", gwELL, gwYAML}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("ell diff gateway.ell gateway.yaml: got exit %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
 	if stdout != "" {
@@ -68,7 +68,7 @@ func TestGatewayEndToEndCompileDecompileDiff(t *testing.T) {
 
 	// 2. `ell diff --json gateway.ell gateway.yaml`
 	code, stdout, stderr = runCLI([]string{"diff", "--json", gwELL, gwYAML}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("ell diff --json: got exit %d, want 0\nstderr:\n%s", code, stderr)
 	}
 	var diffRep struct {
@@ -93,7 +93,7 @@ func TestGatewayEndToEndCompileDecompileDiff(t *testing.T) {
 	tmpDir := t.TempDir()
 	compiledPath := filepath.Join(tmpDir, "compiled.yaml")
 	code, stdout, stderr = runCLI([]string{"compile", gwELL, "-o", compiledPath}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("ell compile gateway.ell: got exit %d, want 0\nstderr:\n%s", code, stderr)
 	}
 	if stdout != "" {
@@ -102,7 +102,7 @@ func TestGatewayEndToEndCompileDecompileDiff(t *testing.T) {
 
 	// 4. `ell diff compiled.yaml gateway.yaml` (wire vs wire)
 	code, stdout, stderr = runCLI([]string{"diff", compiledPath, gwYAML}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("ell diff compiled.yaml gateway.yaml: got exit %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
 
@@ -114,7 +114,7 @@ func TestGatewayEndToEndCompileDecompileDiff(t *testing.T) {
 		"--merge-comments", gwELL,
 		"-o", roundtripPath,
 	}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("ell decompile: got exit %d, want 0\nstderr:\n%s", code, stderr)
 	}
 	if !strings.Contains(stderr, "format: bootstrap-yaml") || !strings.Contains(stderr, "tier1:") {
@@ -133,11 +133,11 @@ func TestGatewayEndToEndCompileDecompileDiff(t *testing.T) {
 
 	// 6. `ell diff roundtrip.ell gateway.ell` (ELL vs ELL)
 	code, stdout, stderr = runCLI([]string{"diff", roundtripPath, gwELL}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("ell diff roundtrip.ell gateway.ell: got exit %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
 
-	// 7. Mutated gateway.ell vs gateway.yaml -> exit 3 (ExitMismatch)
+	// 7. Mutated gateway.ell vs gateway.yaml -> exit 3 (exitMismatch)
 	origBytes, err := os.ReadFile(gwELL)
 	if err != nil {
 		t.Fatal(err)
@@ -152,16 +152,16 @@ func TestGatewayEndToEndCompileDecompileDiff(t *testing.T) {
 	}
 
 	code, stdout, stderr = runCLI([]string{"diff", mutatedPath, gwYAML}, "", nil)
-	if code != ExitMismatch {
-		t.Fatalf("ell diff mutated vs gateway.yaml: got exit %d, want %d\nstdout:\n%s\nstderr:\n%s", code, ExitMismatch, stdout, stderr)
+	if code != exitMismatch {
+		t.Fatalf("ell diff mutated vs gateway.yaml: got exit %d, want %d\nstdout:\n%s\nstderr:\n%s", code, exitMismatch, stdout, stderr)
 	}
 	if !strings.Contains(stdout, "max_connections") || !strings.Contains(stdout, "~ ") {
 		t.Errorf("expected structural diff on stdout, got:\n%s", stdout)
 	}
 
 	code, stdout, _ = runCLI([]string{"diff", "--json", mutatedPath, gwYAML}, "", nil)
-	if code != ExitMismatch {
-		t.Fatalf("ell diff --json mutated: got exit %d, want %d", code, ExitMismatch)
+	if code != exitMismatch {
+		t.Fatalf("ell diff --json mutated: got exit %d, want %d", code, exitMismatch)
 	}
 	if err := json.Unmarshal([]byte(stdout), &diffRep); err != nil {
 		t.Fatalf("invalid mutated diff --json: %v", err)
@@ -202,7 +202,7 @@ cluster "api" {
 func TestCompileSubcommandVariants(t *testing.T) {
 	// Stdin -> stdout bootstrap-json
 	code, stdout, stderr := runCLI([]string{"compile", "--format", "bootstrap-json", "-"}, minimalClusterELL, nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("compile stdin: got exit %d, want 0\nstderr:\n%s", code, stderr)
 	}
 	if !strings.Contains(stdout, `"static_resources"`) || !strings.Contains(stdout, `"api"`) {
@@ -212,14 +212,14 @@ func TestCompileSubcommandVariants(t *testing.T) {
 	// Reject decode-only formats (auto, config-dump) with E5001 / exit 2
 	for _, badFmt := range []string{"auto", "config-dump", "bogus"} {
 		code, _, stderr = runCLI([]string{"compile", "--format", badFmt}, minimalClusterELL, nil)
-		if code != ExitUsage || !strings.Contains(stderr, CodeUsage) {
+		if code != exitUsage || !strings.Contains(stderr, codeUsage) {
 			t.Errorf("compile --format %s: got exit %d stderr=%q, want exit 2 with E5001", badFmt, code, stderr)
 		}
 	}
 
 	// Duplicate '-' stdin rejected with E5002 / exit 2
 	code, _, stderr = runCLI([]string{"compile", "-", "-"}, minimalClusterELL, nil)
-	if code != ExitUsage || !strings.Contains(stderr, CodeDuplicateStdin) {
+	if code != exitUsage || !strings.Contains(stderr, codeDuplicateStdin) {
 		t.Errorf("compile - -: got exit %d stderr=%q, want exit 2 with E5002", code, stderr)
 	}
 
@@ -234,7 +234,7 @@ func TestCompileSubcommandVariants(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, stdout, stderr = runCLI([]string{"compile", f1, f2}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("multi-file compile: got exit %d, want 0\nstderr:\n%s", code, stderr)
 	}
 	if !strings.Contains(stdout, "multi") || !strings.Contains(stdout, "c1") {
@@ -243,7 +243,7 @@ func TestCompileSubcommandVariants(t *testing.T) {
 
 	// Syntax error -> exit 1
 	code, _, stderr = runCLI([]string{"compile"}, "cluster \"bad\" { connect_timeout = ", nil)
-	if code != ExitError || !strings.Contains(stderr, "E1") {
+	if code != exitError || !strings.Contains(stderr, "E1") {
 		t.Errorf("syntax error: got exit %d stderr=%q, want exit 1 with E1xxx", code, stderr)
 	}
 
@@ -257,7 +257,7 @@ func TestCompileSubcommandVariants(t *testing.T) {
 }
 `
 	code, _, stderr = runCLI([]string{"compile"}, colliding, nil)
-	if code != ExitError || !strings.Contains(stderr, "E3008") {
+	if code != exitError || !strings.Contains(stderr, "E3008") {
 		t.Errorf("raw collision: got exit %d stderr=%q, want exit 1 with E3008", code, stderr)
 	}
 }
@@ -291,7 +291,7 @@ func TestCheckAnyRawSkipEncodeAndStrict(t *testing.T) {
 }
 `
 	code, stdout, stderr := runCLI([]string{"check"}, anyRawELL, nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("ell check on any_raw: got exit %d, want 0\nstderr:\n%s", code, stderr)
 	}
 	if stdout != "" {
@@ -300,17 +300,17 @@ func TestCheckAnyRawSkipEncodeAndStrict(t *testing.T) {
 
 	// Verify `ell compile` DOES emit E3012 on the same input.
 	code, _, stderr = runCLI([]string{"compile"}, anyRawELL, nil)
-	if code != ExitError || !strings.Contains(stderr, "E3012") {
+	if code != exitError || !strings.Contains(stderr, "E3012") {
 		t.Errorf("ell compile on any_raw: got exit %d stderr=%q, want exit 1 with E3012", code, stderr)
 	}
 
 	// --strict promotes W3005 (bootstrap block with xds-snapshot-yaml) to exit 1.
 	code, _, stderr = runCLI([]string{"check", "--format", "xds-snapshot-yaml"}, minimalClusterELL, nil)
-	if code != ExitOK || !strings.Contains(stderr, "W3005") {
+	if code != exitOK || !strings.Contains(stderr, "W3005") {
 		t.Errorf("non-strict check xds-snapshot with bootstrap: got exit %d stderr=%q, want exit 0 with W3005", code, stderr)
 	}
 	code, _, stderr = runCLI([]string{"check", "--strict", "--format", "xds-snapshot-yaml"}, minimalClusterELL, nil)
-	if code != ExitError || !strings.Contains(stderr, "W3005") {
+	if code != exitError || !strings.Contains(stderr, "W3005") {
 		t.Errorf("strict check xds-snapshot with bootstrap: got exit %d stderr=%q, want exit 1 with W3005", code, stderr)
 	}
 }
@@ -319,9 +319,9 @@ func TestCheckValidateEnvoyMock(t *testing.T) {
 	// Format guard: non-bootstrap format with --validate-envoy -> E5201, exit 2 (validator not called).
 	mv := &mockValidator{}
 	code, _, stderr := runCLI([]string{"check", "--format", "xds-snapshot-yaml", "--validate-envoy"}, minimalClusterELL, func(io *IO) {
-		io.NewValidator = func(envoyio.ValidatorOptions) envoyio.ConfigValidator { return mv }
+		io.newValidator = func(envoyio.ValidatorOptions) configValidator { return mv }
 	})
-	if code != ExitUsage || !strings.Contains(stderr, envoyio.CodeValidatorFormatError) {
+	if code != exitUsage || !strings.Contains(stderr, envoyio.CodeValidatorFormatError) {
 		t.Fatalf("--validate-envoy non-bootstrap: got exit %d stderr=%q, want exit 2 with E5201", code, stderr)
 	}
 	if mv.called {
@@ -337,9 +337,9 @@ func TestCheckValidateEnvoyMock(t *testing.T) {
 		}},
 	}
 	code, stdout, stderr := runCLI([]string{"check", "--validate-envoy"}, minimalClusterELL, func(io *IO) {
-		io.NewValidator = func(envoyio.ValidatorOptions) envoyio.ConfigValidator { return mv }
+		io.newValidator = func(envoyio.ValidatorOptions) configValidator { return mv }
 	})
-	if code != ExitOK || !mv.called || mv.gotFmt != schema.FormatBootstrapYAML {
+	if code != exitOK || !mv.called || mv.gotFmt != schema.FormatBootstrapYAML {
 		t.Fatalf("validator OK: got exit %d called=%v fmt=%s stderr=%q", code, mv.called, mv.gotFmt, stderr)
 	}
 	if stdout != "" || stderr != "" {
@@ -348,9 +348,9 @@ func TestCheckValidateEnvoyMock(t *testing.T) {
 
 	// JSON diag-format surfaces I5201 cleanly.
 	code, _, stderr = runCLI([]string{"check", "--validate-envoy", "--diag-format", "json"}, minimalClusterELL, func(io *IO) {
-		io.NewValidator = func(envoyio.ValidatorOptions) envoyio.ConfigValidator { return mv }
+		io.newValidator = func(envoyio.ValidatorOptions) configValidator { return mv }
 	})
-	if code != ExitOK || !strings.Contains(stderr, envoyio.CodeInfoValidateOK) {
+	if code != exitOK || !strings.Contains(stderr, envoyio.CodeInfoValidateOK) {
 		t.Errorf("validator OK json: got exit %d stderr=%q, want exit 0 with I5201", code, stderr)
 	}
 
@@ -364,9 +364,9 @@ func TestCheckValidateEnvoyMock(t *testing.T) {
 		}},
 	}
 	code, _, stderr = runCLI([]string{"check", "--validate-envoy"}, minimalClusterELL, func(io *IO) {
-		io.NewValidator = func(envoyio.ValidatorOptions) envoyio.ConfigValidator { return mv }
+		io.newValidator = func(envoyio.ValidatorOptions) configValidator { return mv }
 	})
-	if code != ExitError || !strings.Contains(stderr, envoyio.CodeValidatorRejected) {
+	if code != exitError || !strings.Contains(stderr, envoyio.CodeValidatorRejected) {
 		t.Errorf("validator rejected: got exit %d stderr=%q, want exit 1 with E5203", code, stderr)
 	}
 
@@ -380,9 +380,9 @@ func TestCheckValidateEnvoyMock(t *testing.T) {
 			}},
 		}
 		code, _, stderr = runCLI([]string{"check", "--validate-envoy"}, minimalClusterELL, func(io *IO) {
-			io.NewValidator = func(envoyio.ValidatorOptions) envoyio.ConfigValidator { return mv }
+			io.newValidator = func(envoyio.ValidatorOptions) configValidator { return mv }
 		})
-		if code != ExitEnvoyFailure || !strings.Contains(stderr, errCode) {
+		if code != exitEnvoyFailure || !strings.Contains(stderr, errCode) {
 			t.Errorf("validator %s: got exit %d stderr=%q, want exit 4", errCode, code, stderr)
 		}
 	}
@@ -395,7 +395,7 @@ func TestCheckValidateEnvoyMock(t *testing.T) {
 func TestDecompileMergeCommentsAndNoSugar(t *testing.T) {
 	// First compile minimalClusterELL to YAML.
 	code, compiledYAML, stderr := runCLI([]string{"compile"}, minimalClusterELL, nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("compile failed: %s", stderr)
 	}
 
@@ -425,7 +425,7 @@ cluster "removed_cluster" {
 	}
 
 	code, stdout, stderr := runCLI([]string{"decompile", yamlPath, "--merge-comments", existingPath}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("decompile --merge-comments: got exit %d, want 0\nstderr:\n%s", code, stderr)
 	}
 	if !strings.Contains(stdout, "# Kept cluster comment") {
@@ -434,13 +434,13 @@ cluster "removed_cluster" {
 	if !strings.Contains(stdout, "# ell:unmatched-comments") || !strings.Contains(stdout, "# Orphan comment 1") || !strings.Contains(stdout, "# Orphan comment 2") {
 		t.Errorf("expected unmatched comments preserved at EOF:\n%s", stdout)
 	}
-	if !strings.Contains(stderr, CodeWarnUnmatchedComments) || !strings.Contains(stderr, "2 comment(s)") {
+	if !strings.Contains(stderr, codeWarnUnmatchedComments) || !strings.Contains(stderr, "2 comment(s)") {
 		t.Errorf("expected W5002 warning reporting 2 unmatched comments on stderr, got:\n%s", stderr)
 	}
 
 	// Missing --merge-comments file -> E5011, exit 2.
 	code, _, stderr = runCLI([]string{"decompile", yamlPath, "--merge-comments", filepath.Join(tmpDir, "missing.ell")}, "", nil)
-	if code != ExitUsage || !strings.Contains(stderr, CodeMergeCommentsRead) {
+	if code != exitUsage || !strings.Contains(stderr, codeMergeCommentsRead) {
 		t.Errorf("missing merge-comments: got exit %d stderr=%q, want exit 2 with E5011", code, stderr)
 	}
 
@@ -450,13 +450,13 @@ cluster "removed_cluster" {
 		t.Fatal(err)
 	}
 	code, _, stderr = runCLI([]string{"decompile", yamlPath, "--merge-comments", brokenPath}, "", nil)
-	if code != ExitError || !strings.Contains(stderr, CodeMergeCommentsParse) {
+	if code != exitError || !strings.Contains(stderr, codeMergeCommentsParse) {
 		t.Errorf("invalid merge-comments: got exit %d stderr=%q, want exit 1 with E5012", code, stderr)
 	}
 
 	// --no-sugar emits Tier-2 typed blocks.
 	code, stdout, stderr = runCLI([]string{"decompile", "--no-sugar", yamlPath}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("decompile --no-sugar: got exit %d stderr=%q", code, stderr)
 	}
 	if !strings.Contains(stdout, `typed "envoy.config.bootstrap.v3.Bootstrap"`) {
@@ -473,7 +473,7 @@ func TestFmtSubcommandAndAtomicSafety(t *testing.T) {
 
 	// Stdin -> stdout formatting
 	code, stdout, stderr := runCLI([]string{"fmt"}, unformatted, nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("fmt stdin: got exit %d stderr=%q", code, stderr)
 	}
 	expectedFormatted := "cluster \"api\" {\n  type            = STRICT_DNS\n  connect_timeout = 2s\n}\n"
@@ -483,17 +483,17 @@ func TestFmtSubcommandAndAtomicSafety(t *testing.T) {
 
 	// Mutually exclusive -w --check -> E5007, exit 2
 	code, _, stderr = runCLI([]string{"fmt", "-w", "--check", "a.ell"}, "", nil)
-	if code != ExitUsage || !strings.Contains(stderr, CodeMutuallyExclusive) {
+	if code != exitUsage || !strings.Contains(stderr, codeMutuallyExclusive) {
 		t.Errorf("fmt -w --check: got exit %d stderr=%q, want exit 2 with E5007", code, stderr)
 	}
 
 	// -w with stdin -> E5006, exit 2
 	code, _, stderr = runCLI([]string{"fmt", "-w"}, unformatted, nil)
-	if code != ExitUsage || !strings.Contains(stderr, CodeFmtWriteStdin) {
+	if code != exitUsage || !strings.Contains(stderr, codeFmtWriteStdin) {
 		t.Errorf("fmt -w stdin: got exit %d stderr=%q, want exit 2 with E5006", code, stderr)
 	}
 	code, _, stderr = runCLI([]string{"fmt", "-w", "-"}, unformatted, nil)
-	if code != ExitUsage || !strings.Contains(stderr, CodeFmtWriteStdin) {
+	if code != exitUsage || !strings.Contains(stderr, codeFmtWriteStdin) {
 		t.Errorf("fmt -w -: got exit %d stderr=%q, want exit 2 with E5006", code, stderr)
 	}
 
@@ -505,13 +505,13 @@ func TestFmtSubcommandAndAtomicSafety(t *testing.T) {
 
 	// --check detects unformatted file -> exit 3
 	code, _, stderr = runCLI([]string{"fmt", "--check", filePath}, "", nil)
-	if code != ExitMismatch || !strings.Contains(stderr, filePath) {
+	if code != exitMismatch || !strings.Contains(stderr, filePath) {
 		t.Fatalf("fmt --check unformatted: got exit %d stderr=%q, want exit 3 listing file", code, stderr)
 	}
 
 	// -w formats atomically and preserves 0600 permissions
 	code, _, stderr = runCLI([]string{"fmt", "-w", filePath}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("fmt -w: got exit %d stderr=%q", code, stderr)
 	}
 	fi, err := os.Stat(filePath)
@@ -524,7 +524,7 @@ func TestFmtSubcommandAndAtomicSafety(t *testing.T) {
 
 	// --check on formatted file -> exit 0
 	code, _, _ = runCLI([]string{"fmt", "--check", filePath}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("fmt --check formatted: got exit %d, want 0", code)
 	}
 
@@ -534,7 +534,7 @@ func TestFmtSubcommandAndAtomicSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, _, stderr = runCLI([]string{"fmt", "-w", filePath}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("fmt -w no-op: got exit %d stderr=%q", code, stderr)
 	}
 	fiAfter, err := os.Stat(filePath)
@@ -552,7 +552,7 @@ func TestFmtSubcommandAndAtomicSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, _, stderr = runCLI([]string{"fmt", "-w", brokenPath}, "", nil)
-	if code != ExitError {
+	if code != exitError {
 		t.Fatalf("fmt -w broken: got exit %d, want 1\nstderr:\n%s", code, stderr)
 	}
 	afterBroken, err := os.ReadFile(brokenPath)
@@ -599,19 +599,19 @@ func (m *mockADSFetcher) FetchSnapshot(context.Context) (*envoyio.ADSSnapshot, [
 func TestInspectSubcommand(t *testing.T) {
 	// Missing source -> E5003, exit 2
 	code, _, stderr := runCLI([]string{"inspect"}, "", nil)
-	if code != ExitUsage || !strings.Contains(stderr, CodeInvalidAdminURL) {
+	if code != exitUsage || !strings.Contains(stderr, envoyio.CodeInvalidAdminURL) {
 		t.Errorf("inspect no source: got exit %d stderr=%q, want exit 2 with E5003", code, stderr)
 	}
 
 	// Both --admin-url and --xds-server -> E5003, exit 2
 	code, _, stderr = runCLI([]string{"inspect", "--admin-url", "http://127.0.0.1:9901", "--xds-server", "127.0.0.1:18000", "--node-id", "n1"}, "", nil)
-	if code != ExitUsage || !strings.Contains(stderr, CodeInvalidAdminURL) {
+	if code != exitUsage || !strings.Contains(stderr, envoyio.CodeInvalidAdminURL) {
 		t.Errorf("inspect both sources: got exit %d stderr=%q, want exit 2 with E5003", code, stderr)
 	}
 
 	// --xds-server without --node-id -> E5005, exit 2
 	code, _, stderr = runCLI([]string{"inspect", "--xds-server", "127.0.0.1:18000"}, "", nil)
-	if code != ExitUsage || !strings.Contains(stderr, CodeMissingNodeID) {
+	if code != exitUsage || !strings.Contains(stderr, envoyio.CodeMissingNodeID) {
 		t.Errorf("inspect xds missing node-id: got exit %d stderr=%q, want exit 2 with E5005", code, stderr)
 	}
 
@@ -637,12 +637,12 @@ func TestInspectSubcommand(t *testing.T) {
 }`
 	var gotAdminOpts envoyio.AdminOptions
 	code, stdout, stderr := runCLI([]string{"inspect", "--admin-url", "http://127.0.0.1:9901", "--include-eds"}, "", func(io *IO) {
-		io.NewAdminClient = func(opts envoyio.AdminOptions) (envoyio.AdminFetcher, error) {
+		io.newAdminClient = func(opts envoyio.AdminOptions) (adminFetcher, error) {
 			gotAdminOpts = opts
 			return &mockAdminFetcher{body: []byte(configDumpJSON)}, nil
 		}
 	})
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("inspect admin success: got exit %d, want 0\nstderr:\n%s", code, stderr)
 	}
 	if !gotAdminOpts.IncludeEDS || gotAdminOpts.BaseURL != "http://127.0.0.1:9901" {
@@ -654,7 +654,7 @@ func TestInspectSubcommand(t *testing.T) {
 
 	// Mock AdminFetcher failure (E5101) -> exit 4
 	code, _, stderr = runCLI([]string{"inspect", "--admin-url", "http://127.0.0.1:9901"}, "", func(io *IO) {
-		io.NewAdminClient = func(envoyio.AdminOptions) (envoyio.AdminFetcher, error) {
+		io.newAdminClient = func(envoyio.AdminOptions) (adminFetcher, error) {
 			return &mockAdminFetcher{
 				diags: []diag.Diagnostic{{
 					Code:     envoyio.CodeAdminConnError,
@@ -664,7 +664,7 @@ func TestInspectSubcommand(t *testing.T) {
 			}, nil
 		}
 	})
-	if code != ExitEnvoyFailure || !strings.Contains(stderr, envoyio.CodeAdminConnError) {
+	if code != exitEnvoyFailure || !strings.Contains(stderr, envoyio.CodeAdminConnError) {
 		t.Errorf("inspect admin conn fail: got exit %d stderr=%q, want exit 4", code, stderr)
 	}
 
@@ -672,7 +672,7 @@ func TestInspectSubcommand(t *testing.T) {
 	secretPayload := "SUPER_SECRET_PRIVATE_KEY_MATERIAL"
 	var gotADSOpts envoyio.ADSOptions
 	code, stdout, stderr = runCLI([]string{"inspect", "--xds-server", "127.0.0.1:18000", "--node-id", "ads-node", "--node-cluster", "ads-cluster"}, "", func(io *IO) {
-		io.NewADSClient = func(opts envoyio.ADSOptions) (envoyio.ADSFetcher, error) {
+		io.newADSClient = func(opts envoyio.ADSOptions) (adsFetcher, error) {
 			gotADSOpts = opts
 			return &mockADSFetcher{
 				snap: &envoyio.ADSSnapshot{
@@ -703,7 +703,7 @@ func TestInspectSubcommand(t *testing.T) {
 			}, nil
 		}
 	})
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("inspect ads success: got exit %d, want 0\nstderr:\n%s", code, stderr)
 	}
 	if !gotADSOpts.IncludeEDS || gotADSOpts.NodeID != "ads-node" || gotADSOpts.NodeCluster != "ads-cluster" {
@@ -721,7 +721,7 @@ func TestInspectSubcommand(t *testing.T) {
 
 	// Mock ADSFetcher timeout (E5106) -> exit 4
 	code, _, stderr = runCLI([]string{"inspect", "--xds-server", "127.0.0.1:18000", "--node-id", "ads-node"}, "", func(io *IO) {
-		io.NewADSClient = func(envoyio.ADSOptions) (envoyio.ADSFetcher, error) {
+		io.newADSClient = func(envoyio.ADSOptions) (adsFetcher, error) {
 			return &mockADSFetcher{
 				diags: []diag.Diagnostic{{
 					Code:     envoyio.CodeADSTimeout,
@@ -731,7 +731,7 @@ func TestInspectSubcommand(t *testing.T) {
 			}, nil
 		}
 	})
-	if code != ExitEnvoyFailure || !strings.Contains(stderr, envoyio.CodeADSTimeout) {
+	if code != exitEnvoyFailure || !strings.Contains(stderr, envoyio.CodeADSTimeout) {
 		t.Errorf("inspect ads timeout: got exit %d stderr=%q, want exit 4", code, stderr)
 	}
 }
@@ -743,7 +743,7 @@ func TestInspectSubcommand(t *testing.T) {
 func TestSchemaAndVersionSubcommands(t *testing.T) {
 	// `ell schema list envoy.extensions.filters.http.buffer`
 	code, stdout, stderr := runCLI([]string{"schema", "list", "envoy.extensions.filters.http.buffer"}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("schema list: got exit %d stderr=%q", code, stderr)
 	}
 	if !strings.Contains(stdout, "FULL NAME") || !strings.Contains(stdout, "envoy.extensions.filters.http.buffer.v3.Buffer") {
@@ -752,7 +752,7 @@ func TestSchemaAndVersionSubcommands(t *testing.T) {
 
 	// `ell schema list --json`
 	code, stdout, stderr = runCLI([]string{"schema", "list", "--json", "envoy.extensions.filters.http.buffer"}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("schema list --json: got exit %d stderr=%q", code, stderr)
 	}
 	var listJSON []schemaListJSONEntry
@@ -765,7 +765,7 @@ func TestSchemaAndVersionSubcommands(t *testing.T) {
 
 	// `ell schema describe envoy.extensions.filters.http.buffer.v3.Buffer`
 	code, stdout, stderr = runCLI([]string{"schema", "describe", "envoy.extensions.filters.http.buffer.v3.Buffer"}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("schema describe Buffer: got exit %d stderr=%q", code, stderr)
 	}
 	for _, want := range []string{
@@ -784,13 +784,13 @@ func TestSchemaAndVersionSubcommands(t *testing.T) {
 
 	// `ell schema describe router` (short name lookup)
 	code, stdout, stderr = runCLI([]string{"schema", "describe", "router"}, "", nil)
-	if code != ExitOK || !strings.Contains(stdout, "envoy.extensions.filters.http.router.v3.Router") {
+	if code != exitOK || !strings.Contains(stdout, "envoy.extensions.filters.http.router.v3.Router") {
 		t.Errorf("schema describe router: got exit %d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 
 	// `ell schema describe --json`
 	code, stdout, stderr = runCLI([]string{"schema", "describe", "--json", "type.googleapis.com/envoy.config.cluster.v3.Cluster"}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("schema describe Cluster --json: got exit %d stderr=%q", code, stderr)
 	}
 	var descJSON schemaDescribeJSON
@@ -803,21 +803,21 @@ func TestSchemaAndVersionSubcommands(t *testing.T) {
 
 	// Unknown type -> E5013, exit 1
 	code, _, stderr = runCLI([]string{"schema", "describe", "acme.does.not.Exist"}, "", nil)
-	if code != ExitError || !strings.Contains(stderr, CodeSchemaNotFound) {
+	if code != exitError || !strings.Contains(stderr, codeSchemaNotFound) {
 		t.Errorf("schema describe unknown: got exit %d stderr=%q, want exit 1 with E5013", code, stderr)
 	}
 
 	// `ell version` & `ell --version` & `ell version --json`
 	code, stdout, stderr = runCLI([]string{"version"}, "", nil)
-	if code != ExitOK || !strings.Contains(stdout, "0.1.0-test") || !strings.Contains(stdout, "abc1234") {
+	if code != exitOK || !strings.Contains(stdout, "0.1.0-test") || !strings.Contains(stdout, "abc1234") {
 		t.Errorf("ell version: got exit %d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	code, stdout, _ = runCLI([]string{"--version"}, "", nil)
-	if code != ExitOK || !strings.Contains(stdout, "0.1.0-test") {
+	if code != exitOK || !strings.Contains(stdout, "0.1.0-test") {
 		t.Errorf("ell --version: got exit %d stdout=%q", code, stdout)
 	}
 	code, stdout, _ = runCLI([]string{"version", "--json"}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("ell version --json: got exit %d", code)
 	}
 	var bi BuildInfo
@@ -854,7 +854,7 @@ func TestDiagnosticRenderersTextJSONSARIF(t *testing.T) {
 	}
 
 	// Text renderer (no color)
-	tr, err := NewDiagnosticRenderer(DiagFormatText, ColorAuto, false, nil, DefaultBuildInfo())
+	tr, err := newDiagnosticRenderer(diagFormatText, colorAuto, false, nil, defaultBuildInfo())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -881,18 +881,18 @@ func TestDiagnosticRenderersTextJSONSARIF(t *testing.T) {
 	}
 
 	// Color auto-detection: TTY=true + NO_COLOR unset -> ANSI enabled; NO_COLOR=1 -> ANSI disabled.
-	trColor, _ := NewDiagnosticRenderer(DiagFormatText, ColorAuto, true, func(string) string { return "" }, DefaultBuildInfo())
+	trColor, _ := newDiagnosticRenderer(diagFormatText, colorAuto, true, func(string) string { return "" }, defaultBuildInfo())
 	var colorBuf bytes.Buffer
 	_ = trColor.Render(&colorBuf, diags[:1], sources)
 	if !strings.Contains(colorBuf.String(), "\x1b[") {
 		t.Error("expected ANSI escapes when TTY=true and NO_COLOR is unset")
 	}
-	trNoColor, _ := NewDiagnosticRenderer(DiagFormatText, ColorAuto, true, func(k string) string {
+	trNoColor, _ := newDiagnosticRenderer(diagFormatText, colorAuto, true, func(k string) string {
 		if k == "NO_COLOR" {
 			return "1"
 		}
 		return ""
-	}, DefaultBuildInfo())
+	}, defaultBuildInfo())
 	var noColorBuf bytes.Buffer
 	_ = trNoColor.Render(&noColorBuf, diags[:1], sources)
 	if strings.Contains(noColorBuf.String(), "\x1b[") {
@@ -900,7 +900,7 @@ func TestDiagnosticRenderersTextJSONSARIF(t *testing.T) {
 	}
 
 	// JSON renderer
-	jr, err := NewDiagnosticRenderer(DiagFormatJSON, ColorNever, false, nil, DefaultBuildInfo())
+	jr, err := newDiagnosticRenderer(diagFormatJSON, colorNever, false, nil, defaultBuildInfo())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -917,7 +917,7 @@ func TestDiagnosticRenderersTextJSONSARIF(t *testing.T) {
 	}
 
 	// SARIF v2.1.0 renderer
-	sr, err := NewDiagnosticRenderer(DiagFormatSARIF, ColorNever, false, nil, BuildInfo{Version: "0.1.0"})
+	sr, err := newDiagnosticRenderer(diagFormatSARIF, colorNever, false, nil, BuildInfo{Version: "0.1.0"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -976,13 +976,13 @@ func TestExitCodePrecedenceAndDescriptorErrors(t *testing.T) {
 			name: "usage beats envoy failure, error, and mismatch",
 			out: runOutcome{
 				diags: []diag.Diagnostic{
-					{Code: CodeUsage, Severity: diag.SeverityError},
+					{Code: codeUsage, Severity: diag.SeverityError},
 					{Code: envoyio.CodeAdminConnError, Severity: diag.SeverityError},
 					{Code: "E3008", Severity: diag.SeverityError},
 				},
 				mismatch: true,
 			},
-			want: ExitUsage,
+			want: exitUsage,
 		},
 		{
 			name: "envoy failure beats language error and mismatch",
@@ -993,7 +993,7 @@ func TestExitCodePrecedenceAndDescriptorErrors(t *testing.T) {
 				},
 				mismatch: true,
 			},
-			want: ExitEnvoyFailure,
+			want: exitEnvoyFailure,
 		},
 		{
 			name: "language error beats mismatch",
@@ -1003,19 +1003,19 @@ func TestExitCodePrecedenceAndDescriptorErrors(t *testing.T) {
 				},
 				mismatch: true,
 			},
-			want: ExitError,
+			want: exitError,
 		},
 		{
 			name: "mismatch beats ok",
 			out:  runOutcome{mismatch: true},
-			want: ExitMismatch,
+			want: exitMismatch,
 		},
 		{
 			name: "warnings alone exit 0 unless strict",
 			out: runOutcome{
 				diags: []diag.Diagnostic{{Code: "W5002", Severity: diag.SeverityWarning}},
 			},
-			want: ExitOK,
+			want: exitOK,
 		},
 		{
 			name: "warning under strict exits 1",
@@ -1023,7 +1023,7 @@ func TestExitCodePrecedenceAndDescriptorErrors(t *testing.T) {
 				diags:  []diag.Diagnostic{{Code: "W5002", Severity: diag.SeverityWarning}},
 				strict: true,
 			},
-			want: ExitError,
+			want: exitError,
 		},
 	}
 
@@ -1038,7 +1038,7 @@ func TestExitCodePrecedenceAndDescriptorErrors(t *testing.T) {
 	// Missing --descriptor-set -> E5008, exit 2.
 	tmpDir := t.TempDir()
 	code, _, stderr := runCLI([]string{"compile", "--descriptor-set", filepath.Join(tmpDir, "missing.pb")}, minimalClusterELL, nil)
-	if code != ExitUsage || !strings.Contains(stderr, CodeDescriptorRead) {
+	if code != exitUsage || !strings.Contains(stderr, codeDescriptorRead) {
 		t.Errorf("missing descriptor-set: got exit %d stderr=%q, want exit 2 with E5008", code, stderr)
 	}
 
@@ -1048,7 +1048,7 @@ func TestExitCodePrecedenceAndDescriptorErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, _, stderr = runCLI([]string{"compile", "--descriptor-set", corruptPB}, minimalClusterELL, nil)
-	if code != ExitError || !strings.Contains(stderr, CodeDescriptorParse) {
+	if code != exitError || !strings.Contains(stderr, codeDescriptorParse) {
 		t.Errorf("corrupt descriptor-set: got exit %d stderr=%q, want exit 1 with E5009", code, stderr)
 	}
 }
@@ -1071,21 +1071,21 @@ func TestHelpAndDiffEdgeCases(t *testing.T) {
 	}
 	for _, args := range helpInvocations {
 		code, stdout, stderr := runCLI(args, "", nil)
-		if code != ExitOK || stdout == "" {
+		if code != exitOK || stdout == "" {
 			t.Errorf("help %v: got exit %d stdout_len=%d stderr=%q", args, code, len(stdout), stderr)
 		}
 	}
 
 	// Empty args and unknown subcommand -> exit 2.
-	if code, _, _ := runCLI(nil, "", nil); code != ExitUsage {
+	if code, _, _ := runCLI(nil, "", nil); code != exitUsage {
 		t.Errorf("empty args: got exit %d, want 2", code)
 	}
-	if code, _, stderr := runCLI([]string{"bogus"}, "", nil); code != ExitUsage || !strings.Contains(stderr, CodeUsage) {
+	if code, _, stderr := runCLI([]string{"bogus"}, "", nil); code != exitUsage || !strings.Contains(stderr, codeUsage) {
 		t.Errorf("unknown subcommand: got exit %d stderr=%q, want 2 with E5001", code, stderr)
 	}
 
 	// `ell diff - -` -> E5002, exit 2.
-	if code, _, stderr := runCLI([]string{"diff", "-", "-"}, "", nil); code != ExitUsage || !strings.Contains(stderr, CodeDuplicateStdin) {
+	if code, _, stderr := runCLI([]string{"diff", "-", "-"}, "", nil); code != exitUsage || !strings.Contains(stderr, codeDuplicateStdin) {
 		t.Errorf("diff - -: got exit %d stderr=%q, want 2 with E5002", code, stderr)
 	}
 
@@ -1110,7 +1110,7 @@ func TestHelpAndDiffEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, _, stderr := runCLI([]string{"diff", rc1, rc2}, "", nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("diff standalone route_config ELL vs ELL: got exit %d, want 0\nstderr:\n%s", code, stderr)
 	}
 
@@ -1122,7 +1122,7 @@ func TestHelpAndDiffEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, _, stderr = runCLI([]string{"diff", "-", gwYAML}, string(gwELLBytes), nil)
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("diff stdin ELL vs gateway.yaml: got exit %d, want 0\nstderr:\n%s", code, stderr)
 	}
 }

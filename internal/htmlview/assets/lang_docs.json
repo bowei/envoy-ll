@@ -1,0 +1,93 @@
+{
+  "%let": {
+    "name": "%let",
+    "category": "directive",
+    "syntax": "%let $<name> = <value_or_block_body>",
+    "doc": "Declares a file-local named constant, expression, or reusable block body that can be referenced anywhere in the same file as `$<name>`.\n\n* **Value reference:** assign `$<name>` to any attribute or list/object entry (e.g., `dns_cache_config = $dns_cache_config`).\n* **Block-body reference:** pass `$<name>` in place of a `{ ... }` block body (e.g., `circuit_breakers $circuit_breakers`).\n* Strictly file-local, top-level only, and non-recursive (cycles are rejected; max expansion depth is 32).\n* Expanded deterministically before lowering, so `%let` has zero runtime or wire-format footprint in the compiled Envoy xDS config.\n\n```ell\n%let $cb = {\n  default {\n    max_connections = 65536\n  }\n}\n\ncluster \"backend\" {\n  circuit_breakers $cb\n}\n```",
+    "sugar": "lang.let"
+  },
+  "%type_alias": {
+    "name": "%type_alias",
+    "category": "directive",
+    "syntax": "%type_alias {\n  <alias> = \"<protobuf.package.prefix>\"\n}",
+    "doc": "Declares file-local shorthand aliases for Envoy protobuf package prefixes so [typed](lang:typed) blocks can reference messages concisely as `<alias>.<Message>` instead of full protobuf names or type URLs.\n\n* Must appear at the top level of the file with no block labels.\n* Aliases are scoped strictly to the current `.ell` file and cannot use `%let` variable references.\n* Unused aliases emit a compiler warning; duplicate alias names in the same file are an error.\n\n```ell\n%type_alias {\n  core     = \"envoy.config.core.v3\"\n  ext_proc = \"envoy.extensions.filters.http.ext_proc.v3\"\n}\n\nfilter \"envoy.filters.http.ext_proc\" typed ext_proc.ExternalProcessor {\n  grpc_service.envoy_grpc.cluster_name = \"ext_proc_server\"\n}\n```",
+    "sugar": "lang.type_alias"
+  },
+  "any": {
+    "name": "any",
+    "category": "keyword",
+    "syntax": "any \"<type_url>\" { ... }",
+    "doc": "Tier-3 lossless escape hatch for a structured JSON/YAML [google.protobuf.Any](proto:google.protobuf.Any) payload whose protobuf type is not registered in the built-in Envoy v3 schema or any `--descriptor-set`.\n\nPreserves the exact `@type` URL and structured fields across decompile/compile round-trips without silently dropping unknown extension configs. Pass `--descriptor-set <file.pb>` to promote an unregistered type to a schema-checked [typed](lang:typed) block."
+  },
+  "any_raw": {
+    "name": "any_raw",
+    "category": "keyword",
+    "syntax": "any_raw \"<type_url>\" {\n  value_base64 = \"<base64_wire_bytes>\"\n}",
+    "doc": "Tier-3 lossless binary escape hatch for an unregistered [google.protobuf.Any](proto:google.protobuf.Any) payload received in binary wire format (e.g., from gRPC ADS).\n\nStores the raw serialized protobuf bytes in `value_base64` so binary round-trips remain lossless even without a matching `--descriptor-set`."
+  },
+  "enum": {
+    "name": "enum",
+    "category": "builtin",
+    "syntax": "enum(<int32>)",
+    "doc": "Explicit numeric enum literal used as an open-enum fallback when an Envoy protobuf enum carries an integer value not defined in the compiled proto schema."
+  },
+  "env": {
+    "name": "env",
+    "category": "builtin",
+    "syntax": "env(\"<VAR_NAME>\")",
+    "doc": "Constructs an Envoy [DataSource](proto:envoy.config.core.v3.DataSource) reading content from an environment variable (`environment_variable`).",
+    "sugar": "lang.env"
+  },
+  "envoy_api": {
+    "name": "envoy_api",
+    "category": "attribute",
+    "syntax": "envoy_api = \"v3\"",
+    "doc": "Optional top-level header attribute declaring the target Envoy xDS API version for the file.\n\nCurrently ELL targets Envoy xDS `\"v3\"` exclusively (defaults to `\"v3\"` when omitted)."
+  },
+  "file": {
+    "name": "file",
+    "category": "builtin",
+    "syntax": "file(\"<path>\")",
+    "doc": "Constructs an Envoy [DataSource](proto:envoy.config.core.v3.DataSource) reading content from a local filesystem path (`filename`).",
+    "sugar": "lang.file"
+  },
+  "inline": {
+    "name": "inline",
+    "category": "builtin",
+    "syntax": "inline(\"<text>\")",
+    "doc": "Constructs an Envoy [DataSource](proto:envoy.config.core.v3.DataSource) with UTF-8 string content (`inline_string`).",
+    "sugar": "lang.inline"
+  },
+  "inline_bytes": {
+    "name": "inline_bytes",
+    "category": "builtin",
+    "syntax": "inline_bytes(\"<base64>\")",
+    "doc": "Constructs an Envoy [DataSource](proto:envoy.config.core.v3.DataSource) with base64-encoded binary content (`inline_bytes`).",
+    "sugar": "lang.inline_bytes"
+  },
+  "raw": {
+    "name": "raw",
+    "category": "keyword",
+    "syntax": "raw {\n  <proto_snake_case_field> = <value>\n}",
+    "doc": "Tier-3 pass-through escape hatch usable inside any Tier-1 or Tier-2 block to set canonical Envoy protobuf `snake_case` fields directly without colliding with ELL Tier-1 sugared fields.\n\n* Merges non-overlapping fields recursively onto the enclosing protobuf message.\n* Colliding with a field or active `oneof` already populated by the enclosing Tier-1 block is a compile error (never a silent overwrite)."
+  },
+  "sds": {
+    "name": "sds",
+    "category": "builtin",
+    "syntax": "sds(\"<secret_name>\"[, typed core.ConfigSource { ... }])",
+    "doc": "Constructs an Envoy Secret Discovery Service reference ([SdsSecretConfig](proto:envoy.extensions.transport_sockets.tls.v3.SdsSecretConfig)).\n\n* **1 argument:** `sds(\"cert_name\")` references a secret by name using Envoy's default ADS/inline SDS config.\n* **2 arguments:** passes an explicit [ConfigSource](proto:envoy.config.core.v3.ConfigSource) via a [typed](lang:typed) block (e.g., `path_config_source` or `api_config_source`).",
+    "sugar": "lang.sds"
+  },
+  "typed": {
+    "name": "typed",
+    "category": "keyword",
+    "syntax": "typed <alias.Message | \"full.proto.Name\"> { ... }",
+    "doc": "Tier-2 schema-driven protobuf message block. Compiles and decompiles any Envoy v3 protobuf type registered in `go-control-plane` (or supplied via `--descriptor-set`) using runtime `protoreflect` validation.\n\n* Packs automatically into [google.protobuf.Any](proto:google.protobuf.Any) when used in `typed_config`, `typed_per_filter_config`, or folded filter headers (`filter \"...\" typed ...`).\n* Accepts either a qualified identifier using an alias from [%type_alias](lang:%type_alias) (e.g., `typed core.ConfigSource { ... }`) or a quoted full proto name / type URL.\n* Supports ELL duration (`5s`), byte-size (`1MiB`), bare enum identifiers, dotted keys, and [%let](lang:%let) body references."
+  },
+  "unknown_fields": {
+    "name": "unknown_fields",
+    "category": "keyword",
+    "syntax": "unknown_fields {\n  field { number = <int> wire_type = <int> data_base64 = \"<b64>\" }\n}",
+    "doc": "Tier-3 wire-level escape hatch preserving unrecognized binary protobuf fields (including repeated occurrences and wire order) on any Tier-1 or Tier-2 block across round-trips."
+  }
+}

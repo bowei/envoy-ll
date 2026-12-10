@@ -17,7 +17,7 @@ func TestDecompileNoAliasesFlag(t *testing.T) {
 		Stdout: &outDefault,
 		Stderr: &errDefault,
 	})
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("ell decompile failed with exit %d: %s", code, errDefault.String())
 	}
 	if !strings.Contains(outDefault.String(), "%type_alias {") {
@@ -33,7 +33,7 @@ func TestDecompileNoAliasesFlag(t *testing.T) {
 		Stdout: &outNoLet,
 		Stderr: &errNoLet,
 	})
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("ell decompile --no-let failed with exit %d: %s", code, errNoLet.String())
 	}
 	if strings.Contains(outNoLet.String(), "%let ") {
@@ -46,7 +46,7 @@ func TestDecompileNoAliasesFlag(t *testing.T) {
 		Stdout: &outNoAliases,
 		Stderr: &errNoAliases,
 	})
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("ell decompile --no-aliases failed with exit %d: %s", code, errNoAliases.String())
 	}
 	if strings.Contains(outNoAliases.String(), "%type_alias") {
@@ -64,7 +64,7 @@ func TestDecompileNoAliasesFlag(t *testing.T) {
 		Stdout: &outNoSplit,
 		Stderr: &errNoSplit,
 	})
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("ell decompile --no-string-split failed with exit %d: %s", code, errNoSplit.String())
 	}
 	if strings.Contains(outNoSplit.String(), "inline_string = (\n") {
@@ -85,7 +85,7 @@ func TestDecompileNoAliasesFlag(t *testing.T) {
 		Stdout: &outNoComments,
 		Stderr: &errNoComments,
 	})
-	if code != ExitOK {
+	if code != exitOK {
 		t.Fatalf("ell decompile --no-comments failed with exit %d: %s", code, errNoComments.String())
 	}
 	for _, line := range strings.Split(outNoComments.String(), "\n") {
@@ -101,7 +101,7 @@ func TestDecompileNoAliasesFlag(t *testing.T) {
 	// and --no-comments for decompile.
 	for _, cmd := range []string{"decompile", "inspect"} {
 		var hOut, hErr bytes.Buffer
-		if c := Run(context.Background(), []string{cmd, "--help"}, IO{Stdout: &hOut, Stderr: &hErr}); c != ExitOK {
+		if c := Run(context.Background(), []string{cmd, "--help"}, IO{Stdout: &hOut, Stderr: &hErr}); c != exitOK {
 			t.Fatalf("ell %s --help exit %d: %s", cmd, c, hErr.String())
 		}
 		if !strings.Contains(hOut.String(), "--no-aliases") {

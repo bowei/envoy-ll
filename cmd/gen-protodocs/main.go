@@ -6,8 +6,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/envoy-little-lang/ell/internal/decompiler"
+	"github.com/envoy-little-lang/ell/internal/envoyver/pinning"
 	"github.com/envoy-little-lang/ell/internal/protodocs"
+	"github.com/envoy-little-lang/ell/internal/protodocs/schemadiff"
 	"github.com/envoy-little-lang/ell/internal/schema"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
@@ -23,6 +24,7 @@ func (s *stringList) Set(v string) error {
 func main() {
 	var (
 		listRegistryFiles   bool
+		manifestPath        string
 		descriptorSets      stringList
 		sourcesFlags        stringList
 		envoyVersion        string
@@ -36,6 +38,7 @@ func main() {
 		diffTo              string
 	)
 	flag.BoolVar(&listRegistryFiles, "list-registry-files", false, "print all unique .proto file paths registered in SchemaRegistry, one per line")
+	flag.StringVar(&manifestPath, "manifest", "", "optional path to build/envoy-version.env to populate version and source metadata")
 	flag.Var(&descriptorSets, "descriptor-set", "input binary FileDescriptorSet .pb built with --include_source_info (repeatable)")
 	flag.Var(&sourcesFlags, "source", "source metadata entry in key=value form (repeatable)")
 	flag.StringVar(&envoyVersion, "envoy-version", "", "go-control-plane/envoy module version label (e.g., v1.40.0)")
@@ -79,6 +82,29 @@ func main() {
 	}
 
 	sources := make(map[string]string)
+	if manifestPath != "" {
+		m, err := pinning.ParseEnvFile(manifestPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		if envoyVersion == "" {
+			envoyVersion = m.GoControlPlaneEnvoyVersion
+		}
+		if envoyReleaseVersion == "" {
+			envoyReleaseVersion = m.EnvoyReleaseVersion
+		}
+		if envoyDocsVersion == "" {
+			envoyDocsVersion = m.EnvoyDocsVersion
+		}
+		sources["envoy"] = m.EnvoyProtoCommit
+		sources["xds"] = m.CNCFXDSCommit
+		sources["googleapis"] = m.GoogleapisProtoCommit
+		sources["grpc"] = m.GRPCProtoCommit
+		sources["pgv"] = m.PGVVersion
+		sources["cel"] = m.CELExprVersion
+		sources["protoc"] = m.ProtocVersion
+	}
 	for _, entry := range sourcesFlags {
 		k, v, ok := strings.Cut(entry, "=")
 		if !ok || strings.TrimSpace(k) == "" {
@@ -101,14 +127,7 @@ func main() {
 		}
 	}
 
-	merged := protodocs.NewDocIndex()
-	merged.EnvoyVersion = envoyVersion
-	merged.EnvoyReleaseVersion = envoyReleaseVersion
-	merged.EnvoyDocsVersion = envoyDocsVersion
-	for k, v := range sources {
-		merged.Sources[k] = v
-	}
-
+	var merged *protodocs.DocIndex
 	for _, dsPath := range descriptorSets {
 		part, err := protodocs.ExtractFromDescriptorSetFile(dsPath, protodocs.ExtractOptions{
 			EnvoyVersion:        envoyVersion,
@@ -121,7 +140,11 @@ func main() {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
-		merged = merged.Merge(part)
+		if merged == nil {
+			merged = part
+		} else {
+			merged = merged.Merge(part)
+		}
 	}
 
 	if verifyRegistryMatch {
@@ -130,7 +153,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "error loading SchemaRegistry descriptors: %v\n", err)
 			os.Exit(1)
 		}
-		mismatches := protodocs.VerifyDescriptorParity(merged, mds, protodocs.DefaultParityOptions())
+		mismatches := protodocs.VerifyDescriptorParity(merged, mds)
 		if len(mismatches) > 0 {
 			fmt.Fprintf(os.Stderr, "error: protodocs/SchemaRegistry parity check failed with %d mismatch(es) (check ENVOY_PROTO_COMMIT and transitive commits in build/envoy-version.env):\n", len(mismatches))
 			limit := len(mismatches)
@@ -224,16 +247,16 @@ func runSchemaDiff(fromPath, toPath string) error {
 	for _, name := range schema.Tier1FullNames() {
 		tier1[name] = true
 	}
-	diff := protodocs.DiffDocIndex(oldIdx, newIdx, protodocs.DiffOptions{
+	diff := schemadiff.DiffDocIndex(oldIdx, newIdx, schemadiff.DiffOptions{
 		Tier1Messages:     tier1,
-		ReservedTier1Keys: decompiler.ReservedTier1Keys(),
+		ReservedTier1Keys: schema.ReservedTier1Keys(),
 	})
 	fmt.Print(diff.FormatMarkdown())
 	return nil
 }
 
 func registryProtoFiles() ([]string, error) {
-	reg, err := schema.NewRegistry(schema.RegistryOptions{})
+	reg, err := schema.DefaultRegistry()
 	if err != nil {
 		return nil, err
 	}
@@ -241,7 +264,7 @@ func registryProtoFiles() ([]string, error) {
 }
 
 func registryMessageDescriptors() ([]protoreflect.MessageDescriptor, error) {
-	reg, err := schema.NewRegistry(schema.RegistryOptions{})
+	reg, err := schema.DefaultRegistry()
 	if err != nil {
 		return nil, err
 	}

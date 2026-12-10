@@ -1,28 +1,25 @@
 package compiler
 
 import (
-	"encoding/json"
-	"fmt"
-	"strings"
-
 	"github.com/envoy-little-lang/ell/internal/diag"
+	"github.com/envoy-little-lang/ell/internal/schema"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// ProvenanceTable maps canonical snake_case Envoy xDS proto paths
+// provenanceTable maps canonical snake_case Envoy xDS proto paths
 // (e.g., "static_resources.clusters[0].connect_timeout") to originating ELL spans.
-type ProvenanceTable struct {
+type provenanceTable struct {
 	entries map[string]diag.Span
 }
 
-func newProvenanceTable() *ProvenanceTable {
-	return &ProvenanceTable{
+func newprovenanceTable() *provenanceTable {
+	return &provenanceTable{
 		entries: make(map[string]diag.Span, 64),
 	}
 }
 
 // Record stores a non-zero source span for protoPath.
-func (pt *ProvenanceTable) Record(protoPath string, span diag.Span) {
+func (pt *provenanceTable) Record(protoPath string, span diag.Span) {
 	if pt == nil || span.IsZero() {
 		return
 	}
@@ -32,7 +29,7 @@ func (pt *ProvenanceTable) Record(protoPath string, span diag.Span) {
 // Lookup finds the exact diag.Span for protoPath, or falls back to the longest
 // ancestor prefix (stripping trailing ".field" or "[...]" segments) until an
 // enclosing ELL block span is found.
-func (pt *ProvenanceTable) Lookup(protoPath string) diag.Span {
+func (pt *provenanceTable) Lookup(protoPath string) diag.Span {
 	if pt == nil {
 		return diag.Span{}
 	}
@@ -114,46 +111,21 @@ func stripLastProtoSegment(path string) string {
 }
 
 func joinProtoPath(prefix, field string) string {
-	if prefix == "" {
-		return field
-	}
-	if field == "" {
-		return prefix
-	}
-	return prefix + "." + field
+	return schema.JoinProtoField(prefix, field)
 }
 
 func joinProtoIndex(prefix string, idx int) string {
-	return fmt.Sprintf("%s[%d]", prefix, idx)
+	return schema.JoinProtoIndex(prefix, idx)
 }
 
 func joinProtoMapKey(prefix string, keyKind protoreflect.Kind, rawKey string) string {
-	if keyKind == protoreflect.StringKind {
-		b, _ := json.Marshal(rawKey)
-		return fmt.Sprintf("%s[%s]", prefix, string(b))
-	}
-	return fmt.Sprintf("%s[%s]", prefix, rawKey)
+	return schema.JoinProtoMapKey(prefix, keyKind, rawKey)
 }
 
-// normalizeTypeURLPreservingDomain normalizes a type name or URL:
-//   - If raw already contains "/" (e.g., "type.googleprod.com/acme.v1.Audit" or
-//     "type.googleapis.com/envoy..."), the domain prefix is preserved verbatim.
-//   - Otherwise prepends "type.googleapis.com/".
 func normalizeTypeURLPreservingDomain(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if strings.Contains(s, "/") {
-		return s
-	}
-	return "type.googleapis.com/" + strings.TrimPrefix(s, ".")
+	return schema.NormalizeTypeURLPreservingDomain(raw)
 }
 
 func extractProtoFullName(nameOrURL string) string {
-	s := strings.TrimSpace(nameOrURL)
-	if idx := strings.LastIndexByte(s, '/'); idx >= 0 {
-		s = s[idx+1:]
-	}
-	return strings.TrimPrefix(s, ".")
+	return schema.ExtractFullName(nameOrURL)
 }

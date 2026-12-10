@@ -6,12 +6,165 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/envoy-little-lang/ell/internal/htmlview"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/descriptorpb"
 )
+
+type cliBackrefGroup struct {
+	Label string `json:"label"`
+	Diff  string `json:"diff"`
+	Refs  []struct {
+		RefID   string `json:"refId"`
+		Diff    string `json:"diff"`
+		Context string `json:"context"`
+		Snippet string `json:"snippet"`
+	} `json:"refs"`
+}
+
+type cliHTMLStats struct {
+	ids          map[string]int
+	backrefsJSON map[string]cliBackrefGroup
+}
+
+var (
+	cliHTMLTagRe  = regexp.MustCompile(`(?s)<(/?)([a-zA-Z][a-zA-Z0-9-]*)(\s[^>]*)?(/?)>`)
+	cliHTMLAttrRe = regexp.MustCompile(`([a-zA-Z0-9_-]+)="([^"]*)"`)
+	cliVoidTags   = map[string]bool{
+		"area": true, "base": true, "br": true, "col": true, "embed": true,
+		"hr": true, "img": true, "input": true, "link": true, "meta": true,
+		"param": true, "source": true, "track": true, "wbr": true,
+	}
+)
+
+func validateDiffHTMLDocument(t *testing.T, htmlDoc string) cliHTMLStats {
+	t.Helper()
+	if !strings.HasPrefix(htmlDoc, "<!DOCTYPE html>") {
+		t.Fatalf("HTML does not start with <!DOCTYPE html>")
+	}
+	if !strings.HasSuffix(strings.TrimSpace(htmlDoc), "</html>") {
+		t.Fatalf("HTML does not end with </html>")
+	}
+	stats := cliHTMLStats{ids: make(map[string]int)}
+	var cleaned strings.Builder
+	cleaned.Grow(len(htmlDoc))
+	pos := 0
+	for pos < len(htmlDoc) {
+		lowerRest := strings.ToLower(htmlDoc[pos:])
+		nextStyle := strings.Index(lowerRest, "<style")
+		nextScript := strings.Index(lowerRest, "<script")
+		nextRaw, rawTag := -1, ""
+		if nextStyle >= 0 && (nextScript < 0 || nextStyle < nextScript) {
+			nextRaw, rawTag = nextStyle, "style"
+		} else if nextScript >= 0 {
+			nextRaw, rawTag = nextScript, "script"
+		}
+		if nextRaw < 0 {
+			cleaned.WriteString(htmlDoc[pos:])
+			break
+		}
+		cleaned.WriteString(htmlDoc[pos : pos+nextRaw])
+		tagStart := pos + nextRaw
+		openEnd := strings.IndexByte(htmlDoc[tagStart:], '>')
+		if openEnd < 0 {
+			t.Fatalf("unterminated <%s> open tag", rawTag)
+		}
+		openTag := htmlDoc[tagStart : tagStart+openEnd+1]
+		bodyStart := tagStart + openEnd + 1
+		closeNeedle := "</" + rawTag + ">"
+		closeRel := strings.Index(strings.ToLower(htmlDoc[bodyStart:]), closeNeedle)
+		if closeRel < 0 {
+			t.Fatalf("missing closing %s tag", closeNeedle)
+		}
+		body := htmlDoc[bodyStart : bodyStart+closeRel]
+		if rawTag == "script" {
+			if strings.Contains(openTag, `id="ell-backrefs"`) {
+				if err := json.Unmarshal([]byte(body), &stats.backrefsJSON); err != nil {
+					t.Fatalf("invalid #ell-backrefs JSON: %v", err)
+				}
+			} else if strings.Contains(openTag, `id="ell-protodocs"`) {
+				if _, err := htmlview.UnmarshalDocsPayload([]byte(body)); err != nil {
+					t.Fatalf("invalid #ell-protodocs JSON: %v", err)
+				}
+			} else if strings.Contains(openTag, `id="ell-dataflow"`) {
+				var raw map[string]any
+				if err := json.Unmarshal([]byte(body), &raw); err != nil {
+					t.Fatalf("invalid #ell-dataflow JSON: %v", err)
+				}
+			}
+		}
+		cleaned.WriteString(openTag)
+		cleaned.WriteString(htmlDoc[bodyStart+closeRel : bodyStart+closeRel+len(closeNeedle)])
+		pos = bodyStart + closeRel + len(closeNeedle)
+	}
+
+	var stack []string
+	var hrefAnchors, dataTargets, dataFroms, backrefsFor, toggleRefs []string
+	for _, m := range cliHTMLTagRe.FindAllStringSubmatch(cleaned.String(), -1) {
+		isClose, tag, attrs, selfClose := m[1] == "/", strings.ToLower(m[2]), m[3], m[4] == "/"
+		if isClose {
+			if len(stack) == 0 || stack[len(stack)-1] != tag {
+				t.Fatalf("mismatched closing tag </%s> (stack=%v)", tag, stack)
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		if !cliVoidTags[tag] && !selfClose {
+			stack = append(stack, tag)
+		}
+		for _, am := range cliHTMLAttrRe.FindAllStringSubmatch(attrs, -1) {
+			switch am[1] {
+			case "id":
+				stats.ids[am[2]]++
+			case "href":
+				if strings.HasPrefix(am[2], "#") {
+					hrefAnchors = append(hrefAnchors, am[2][1:])
+				}
+			case "data-target":
+				dataTargets = append(dataTargets, am[2])
+			case "data-from":
+				dataFroms = append(dataFroms, am[2])
+			case "data-backrefs-for":
+				backrefsFor = append(backrefsFor, am[2])
+			case "data-toggle-refs":
+				toggleRefs = append(toggleRefs, am[2])
+			}
+		}
+	}
+	if len(stack) != 0 {
+		t.Fatalf("unclosed HTML tags at EOF: %v", stack)
+	}
+	for id, count := range stats.ids {
+		if count != 1 {
+			t.Errorf("duplicate HTML id %q (count=%d)", id, count)
+		}
+	}
+	for _, id := range append(append(append(hrefAnchors, dataTargets...), dataFroms...), backrefsFor...) {
+		if stats.ids[id] == 0 {
+			t.Errorf("broken HTML anchor reference %q", id)
+		}
+	}
+	for _, defID := range toggleRefs {
+		if stats.ids[defID] == 0 || stats.ids["refs-list-"+defID] == 0 {
+			t.Errorf("broken data-toggle-refs=%q", defID)
+		}
+	}
+	for defID, grp := range stats.backrefsJSON {
+		if stats.ids[defID] == 0 {
+			t.Errorf("#ell-backrefs key %q has no matching id", defID)
+		}
+		for _, br := range grp.Refs {
+			if stats.ids[br.RefID] == 0 {
+				t.Errorf("#ell-backrefs[%q] refId %q has no matching id", defID, br.RefID)
+			}
+		}
+	}
+	return stats
+}
 
 // =============================================================================
 // 1. CLI Help, Flag Parsing, Theme Resolution & Mutual Exclusion
@@ -24,7 +177,7 @@ func TestDiffCLIHelpAndFlags(t *testing.T) {
 		{"help", "diff"},
 	} {
 		code, stdout, stderr := runCLI(args, "", nil)
-		if code != ExitOK {
+		if code != exitOK {
 			t.Fatalf("%v: got exit %d, want 0; stderr=%s", args, code, stderr)
 		}
 		for _, want := range []string{"--html", "-o <path>", "--theme <name>", "--json"} {
@@ -44,15 +197,15 @@ func TestDiffCLIHelpAndFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// `--html` and `--json` are mutually exclusive -> E5007, ExitUsage (2).
+	// `--html` and `--json` are mutually exclusive -> E5007, exitUsage (2).
 	t.Run("mutually_exclusive_html_json", func(t *testing.T) {
 		outPath := filepath.Join(tmpDir, "should_not_exist.html")
 		code, stdout, stderr := runCLI([]string{"diff", "--html", "--json", "-o", outPath, leftPath, rightPath}, "", nil)
-		if code != ExitUsage {
-			t.Fatalf("got exit %d, want %d; stderr=%s", code, ExitUsage, stderr)
+		if code != exitUsage {
+			t.Fatalf("got exit %d, want %d; stderr=%s", code, exitUsage, stderr)
 		}
-		if !strings.Contains(stderr, CodeMutuallyExclusive) {
-			t.Errorf("expected %s in stderr, got:\n%s", CodeMutuallyExclusive, stderr)
+		if !strings.Contains(stderr, codeMutuallyExclusive) {
+			t.Errorf("expected %s in stderr, got:\n%s", codeMutuallyExclusive, stderr)
 		}
 		if stdout != "" {
 			t.Errorf("expected empty stdout, got %q", stdout)
@@ -66,7 +219,7 @@ func TestDiffCLIHelpAndFlags(t *testing.T) {
 	for _, themeName := range viewThemeOrder {
 		t.Run("theme_flag_"+themeName, func(t *testing.T) {
 			code, stdout, stderr := runCLI([]string{"diff", leftPath, "--html", rightPath, "--theme", themeName}, "", nil)
-			if code != ExitOK {
+			if code != exitOK {
 				t.Fatalf("theme %s: got exit %d, want 0; stderr=%s", themeName, code, stderr)
 			}
 			validateDiffHTMLDocument(t, stdout)
@@ -89,7 +242,7 @@ func TestDiffCLIHelpAndFlags(t *testing.T) {
 				return ""
 			}
 		})
-		if code != ExitOK {
+		if code != exitOK {
 			t.Fatalf("ELL_THEME fallback: got exit %d, want 0; stderr=%s", code, stderr)
 		}
 		if !strings.Contains(stdout, `data-theme="nord"`) {
@@ -105,7 +258,7 @@ func TestDiffCLIHelpAndFlags(t *testing.T) {
 				return ""
 			}
 		})
-		if code != ExitOK {
+		if code != exitOK {
 			t.Fatalf("theme override: got exit %d, want 0; stderr=%s", code, stderr)
 		}
 		if !strings.Contains(stdout, `data-theme="monokai"`) {
@@ -113,7 +266,7 @@ func TestDiffCLIHelpAndFlags(t *testing.T) {
 		}
 	})
 
-	// Unknown theme fails with ExitUsage (2) both with and without --html, listing viewThemeOrder.
+	// Unknown theme fails with exitUsage (2) both with and without --html, listing viewThemeOrder.
 	t.Run("invalid_theme", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
@@ -148,14 +301,14 @@ func TestDiffCLIHelpAndFlags(t *testing.T) {
 					}
 				}
 				code, stdout, stderr := runCLI(tc.args, "", custom)
-				if code != ExitUsage {
-					t.Fatalf("%s: got exit %d, want %d; stderr=%s", tc.name, code, ExitUsage, stderr)
+				if code != exitUsage {
+					t.Fatalf("%s: got exit %d, want %d; stderr=%s", tc.name, code, exitUsage, stderr)
 				}
 				if stdout != "" {
 					t.Errorf("%s: expected empty stdout, got %q", tc.name, stdout)
 				}
-				if !strings.Contains(stderr, CodeUsage) {
-					t.Errorf("%s: expected %s in stderr, got:\n%s", tc.name, CodeUsage, stderr)
+				if !strings.Contains(stderr, codeUsage) {
+					t.Errorf("%s: expected %s in stderr, got:\n%s", tc.name, codeUsage, stderr)
 				}
 				for _, th := range viewThemeOrder {
 					if !strings.Contains(stderr, th) {
@@ -174,7 +327,7 @@ func TestDiffCLIHelpAndFlags(t *testing.T) {
 				return ""
 			}
 		})
-		if code != ExitOK || stdout != "" || stderr != "" {
+		if code != exitOK || stdout != "" || stderr != "" {
 			t.Fatalf("non-HTML diff with invalid ELL_THEME: got code=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
 	})
@@ -209,7 +362,7 @@ func TestDiffCLIOutputAndExitCodes(t *testing.T) {
 	t.Run("html_equiv_exit0_atomic_out", func(t *testing.T) {
 		outHTML := filepath.Join(tmpDir, "equiv.html")
 		code, stdout, stderr := runCLI([]string{"diff", "--html", "-o", outHTML, leftPath, rightSamePath}, "", nil)
-		if code != ExitOK {
+		if code != exitOK {
 			t.Fatalf("got exit %d, want 0; stderr=%s", code, stderr)
 		}
 		if stdout != "" {
@@ -233,8 +386,8 @@ func TestDiffCLIOutputAndExitCodes(t *testing.T) {
 	t.Run("html_mismatch_exit3_atomic_out", func(t *testing.T) {
 		outHTML := filepath.Join(tmpDir, "diff.html")
 		code, stdout, stderr := runCLI([]string{"diff", "--html", "-o", outHTML, leftPath, rightDiffPath}, "", nil)
-		if code != ExitMismatch {
-			t.Fatalf("got exit %d, want %d; stderr=%s", code, ExitMismatch, stderr)
+		if code != exitMismatch {
+			t.Fatalf("got exit %d, want %d; stderr=%s", code, exitMismatch, stderr)
 		}
 		if stdout != "" {
 			t.Errorf("expected empty stdout when -o is set, got %d bytes", len(stdout))
@@ -257,8 +410,8 @@ func TestDiffCLIOutputAndExitCodes(t *testing.T) {
 	t.Run("parse_error_exit1_no_output_file", func(t *testing.T) {
 		outHTML := filepath.Join(tmpDir, "err.html")
 		code, stdout, stderr := runCLI([]string{"diff", "--html", "-o", outHTML, leftPath, brokenPath}, "", nil)
-		if code != ExitError {
-			t.Fatalf("got exit %d, want %d; stderr=%s", code, ExitError, stderr)
+		if code != exitError {
+			t.Fatalf("got exit %d, want %d; stderr=%s", code, exitError, stderr)
 		}
 		if stdout != "" {
 			t.Errorf("expected empty stdout on parse error")
@@ -268,11 +421,11 @@ func TestDiffCLIOutputAndExitCodes(t *testing.T) {
 		}
 	})
 
-	// Writing -o to a directory -> exit 2 (CodeLocalIO).
+	// Writing -o to a directory -> exit 2 (codeLocalIO).
 	t.Run("output_write_error_exit2", func(t *testing.T) {
 		code, _, stderr := runCLI([]string{"diff", "--html", "-o", tmpDir, leftPath, rightDiffPath}, "", nil)
-		if code != ExitUsage || !strings.Contains(stderr, CodeLocalIO) {
-			t.Fatalf("got exit %d stderr=%q, want exit %d with %s", code, stderr, ExitUsage, CodeLocalIO)
+		if code != exitUsage || !strings.Contains(stderr, codeLocalIO) {
+			t.Fatalf("got exit %d stderr=%q, want exit %d with %s", code, stderr, exitUsage, codeLocalIO)
 		}
 	})
 
@@ -280,14 +433,14 @@ func TestDiffCLIOutputAndExitCodes(t *testing.T) {
 	t.Run("text_mode_preserved_and_out_file", func(t *testing.T) {
 		// Equivalent without -o -> empty stdout, exit 0.
 		code, stdout, stderr := runCLI([]string{"diff", leftPath, rightSamePath}, "", nil)
-		if code != ExitOK || stdout != "" || stderr != "" {
+		if code != exitOK || stdout != "" || stderr != "" {
 			t.Fatalf("equiv text stdout: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
 
 		// Equivalent with -o -> 0-byte file, empty stdout, exit 0.
 		outEquivTxt := filepath.Join(tmpDir, "equiv.txt")
 		code, stdout, stderr = runCLI([]string{"diff", "-o", outEquivTxt, leftPath, rightSamePath}, "", nil)
-		if code != ExitOK || stdout != "" || stderr != "" {
+		if code != exitOK || stdout != "" || stderr != "" {
 			t.Fatalf("equiv text -o: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
 		raw, err := os.ReadFile(outEquivTxt)
@@ -300,12 +453,12 @@ func TestDiffCLIOutputAndExitCodes(t *testing.T) {
 
 		// Mismatch without -o vs with -o -> identical bytes, exit 3.
 		code1, stdout1, stderr1 := runCLI([]string{"diff", leftPath, rightDiffPath}, "", nil)
-		if code1 != ExitMismatch || stderr1 != "" || !strings.Contains(stdout1, "connect_timeout") {
+		if code1 != exitMismatch || stderr1 != "" || !strings.Contains(stdout1, "connect_timeout") {
 			t.Fatalf("mismatch text stdout: code=%d stdout=%q stderr=%q", code1, stdout1, stderr1)
 		}
 		outDiffTxt := filepath.Join(tmpDir, "diff.txt")
 		code2, stdout2, stderr2 := runCLI([]string{"diff", "-o", outDiffTxt, leftPath, rightDiffPath}, "", nil)
-		if code2 != ExitMismatch || stdout2 != "" || stderr2 != "" {
+		if code2 != exitMismatch || stdout2 != "" || stderr2 != "" {
 			t.Fatalf("mismatch text -o: code=%d stdout=%q stderr=%q", code2, stdout2, stderr2)
 		}
 		rawDiff, err := os.ReadFile(outDiffTxt)
@@ -320,7 +473,7 @@ func TestDiffCLIOutputAndExitCodes(t *testing.T) {
 	// JSON mode: preserve stdout byte-for-byte; support -o.
 	t.Run("json_mode_preserved_and_out_file", func(t *testing.T) {
 		code1, stdout1, stderr1 := runCLI([]string{"diff", "--json", leftPath, rightDiffPath}, "", nil)
-		if code1 != ExitMismatch || stderr1 != "" {
+		if code1 != exitMismatch || stderr1 != "" {
 			t.Fatalf("json stdout: code=%d stderr=%q", code1, stderr1)
 		}
 		var parsed map[string]any
@@ -330,7 +483,7 @@ func TestDiffCLIOutputAndExitCodes(t *testing.T) {
 
 		outDiffJSON := filepath.Join(tmpDir, "diff.json")
 		code2, stdout2, stderr2 := runCLI([]string{"diff", "--json", "-o", outDiffJSON, leftPath, rightDiffPath}, "", nil)
-		if code2 != ExitMismatch || stdout2 != "" || stderr2 != "" {
+		if code2 != exitMismatch || stdout2 != "" || stderr2 != "" {
 			t.Fatalf("json -o: code=%d stdout=%q stderr=%q", code2, stdout2, stderr2)
 		}
 		rawJSON, err := os.ReadFile(outDiffJSON)
@@ -400,7 +553,7 @@ bootstrap {
 		}
 
 		code, stdout, stderr := runCLI([]string{"diff", "--html", lPath, rPath}, "", nil)
-		if code != ExitOK {
+		if code != exitOK {
 			t.Fatalf("got exit %d, want 0; stderr=%s", code, stderr)
 		}
 		validateDiffHTMLDocument(t, stdout)
@@ -428,8 +581,8 @@ bootstrap {
 			t.Fatal(err)
 		}
 		code, stdout, stderr := runCLI([]string{"diff", "--html", lPath, rPath}, "", nil)
-		if code != ExitMismatch {
-			t.Fatalf("reordered clusters: got exit %d, want %d; stderr=%s", code, ExitMismatch, stderr)
+		if code != exitMismatch {
+			t.Fatalf("reordered clusters: got exit %d, want %d; stderr=%s", code, exitMismatch, stderr)
 		}
 		validateDiffHTMLDocument(t, stdout)
 		if !strings.Contains(stdout, `0 structural changes · xDS differs`) {
@@ -454,7 +607,7 @@ bootstrap {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				code, stdout, stderr := runCLI([]string{"diff", "--html", tc.l, tc.r}, "", nil)
-				if code != ExitOK {
+				if code != exitOK {
 					t.Fatalf("%s: got exit %d, want 0; stderr=%s", tc.name, code, stderr)
 				}
 				validateDiffHTMLDocument(t, stdout)
@@ -491,8 +644,8 @@ bootstrap {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				code, stdout, stderr := runCLI([]string{"diff", "--html", tc.l, tc.r}, "", nil)
-				if code != ExitMismatch {
-					t.Fatalf("%s: got exit %d, want %d; stderr=%s", tc.name, code, ExitMismatch, stderr)
+				if code != exitMismatch {
+					t.Fatalf("%s: got exit %d, want %d; stderr=%s", tc.name, code, exitMismatch, stderr)
 				}
 				validateDiffHTMLDocument(t, stdout)
 				if !strings.Contains(stdout, `data-has-changes="true"`) {
@@ -512,7 +665,7 @@ bootstrap {
 	t.Run("wire_vs_wire_and_empty_guard", func(t *testing.T) {
 		// Identical wire vs wire.
 		code, stdout, stderr := runCLI([]string{"diff", "--html", gwYAML, gwYAML}, "", nil)
-		if code != ExitOK {
+		if code != exitOK {
 			t.Fatalf("wire vs wire identical: got exit %d, want 0; stderr=%s", code, stderr)
 		}
 		validateDiffHTMLDocument(t, stdout)
@@ -533,8 +686,8 @@ bootstrap {
 			"--right-format", "resource-json",
 			emptyArr, resArr,
 		}, "", nil)
-		if code != ExitMismatch {
-			t.Fatalf("empty vs nonempty wire: got exit %d, want %d; stderr=%s", code, ExitMismatch, stderr)
+		if code != exitMismatch {
+			t.Fatalf("empty vs nonempty wire: got exit %d, want %d; stderr=%s", code, exitMismatch, stderr)
 		}
 		if strings.Contains(stderr, "E4001") {
 			t.Fatalf("unexpected E4001 on empty wire input: %s", stderr)
@@ -551,8 +704,8 @@ bootstrap {
 			"--right-format", "resource-json",
 			resArr, emptyArr,
 		}, "", nil)
-		if code != ExitMismatch {
-			t.Fatalf("nonempty vs empty wire: got exit %d, want %d; stderr=%s", code, ExitMismatch, stderr)
+		if code != exitMismatch {
+			t.Fatalf("nonempty vs empty wire: got exit %d, want %d; stderr=%s", code, exitMismatch, stderr)
 		}
 		validateDiffHTMLDocument(t, stdout)
 		if !strings.Contains(stdout, "diff-line-removed") {
@@ -573,7 +726,7 @@ func TestDiffCLICorpusProductionConfigs(t *testing.T) {
 		egressYAML := corpusPath(t, filepath.Join("tier_c_control_plane", "egress_bootstrap.yaml"))
 		origELL := filepath.Join(tmpDir, "egress_orig.ell")
 		code, _, stderr := runCLI([]string{"decompile", egressYAML, "-o", origELL}, "", nil)
-		if code != ExitOK {
+		if code != exitOK {
 			t.Fatalf("decompile egress_bootstrap.yaml failed (exit %d): %s", code, stderr)
 		}
 		origBytes, err := os.ReadFile(origELL)
@@ -601,8 +754,8 @@ cluster "added_canary_backend" {
 
 		// ELL vs ELL on full production egress config.
 		code, stdout, stderr := runCLI([]string{"diff", "--html", origELL, mutELL}, "", nil)
-		if code != ExitMismatch {
-			t.Fatalf("egress diff: got exit %d, want %d; stderr=%s", code, ExitMismatch, stderr)
+		if code != exitMismatch {
+			t.Fatalf("egress diff: got exit %d, want %d; stderr=%s", code, exitMismatch, stderr)
 		}
 		stats := validateDiffHTMLDocument(t, stdout)
 		if len(stats.backrefsJSON) == 0 {
@@ -618,7 +771,7 @@ cluster "added_canary_backend" {
 	t.Run("ingress_bootstrap_wire", func(t *testing.T) {
 		ingressYAML := corpusPath(t, filepath.Join("tier_c_control_plane", "ingress_bootstrap.yaml"))
 		code, stdout, stderr := runCLI([]string{"diff", "--html", ingressYAML, ingressYAML}, "", nil)
-		if code != ExitOK {
+		if code != exitOK {
 			t.Fatalf("ingress identical: got exit %d, want 0; stderr=%s", code, stderr)
 		}
 		validateDiffHTMLDocument(t, stdout)
@@ -645,7 +798,7 @@ cluster "added_canary_backend" {
 			t.Fatal(err)
 		}
 		code, stdout, stderr = runCLI([]string{"diff", "--html", ingressYAML, mutYAML}, "", nil)
-		if code != ExitOK && code != ExitMismatch {
+		if code != exitOK && code != exitMismatch {
 			t.Fatalf("ingress mutated: unexpected exit %d; stderr=%s", code, stderr)
 		}
 		validateDiffHTMLDocument(t, stdout)
@@ -663,7 +816,7 @@ cluster "added_canary_backend" {
 		}
 
 		code, stdout, stderr := runCLI([]string{"diff", "--html", e1, e2}, "", nil)
-		if code != ExitMismatch && code != ExitOK {
+		if code != exitMismatch && code != exitOK {
 			t.Fatalf("egress-1 vs egress-2: got exit %d; stderr=%s", code, stderr)
 		}
 		stats := validateDiffHTMLDocument(t, stdout)
@@ -1111,8 +1264,8 @@ func TestDiffCLIRichRefsXSSAndHTMLIntegrity(t *testing.T) {
 	}
 
 	code, htmlOut, stderr := runCLI([]string{"diff", "--html", lPath, rPath}, "", nil)
-	if code != ExitMismatch {
-		t.Fatalf("rich diff: got exit %d, want %d; stderr=%s", code, ExitMismatch, stderr)
+	if code != exitMismatch {
+		t.Fatalf("rich diff: got exit %d, want %d; stderr=%s", code, exitMismatch, stderr)
 	}
 
 	stats := validateDiffHTMLDocument(t, htmlOut)
@@ -1219,522 +1372,9 @@ func TestDiffCLIRichRefsXSSAndHTMLIntegrity(t *testing.T) {
 // 6. Automated Node.js Interactive DOM/JS Verification Against Actual <script>
 // =============================================================================
 
-// nodeDOMVerifierJS parses an actual HTML document generated by `ell diff --html`
-// into a lightweight DOM tree, runs the embedded `<script>` via node:vm, and
-// exercises every interactive UI behavior end-to-end.
-const nodeDOMVerifierJS = `
-const fs = require("node:fs");
-const vm = require("node:vm");
-
-const mode = process.argv[2]; // "rich" or "equiv"
-const htmlPath = process.argv[3];
-const html = fs.readFileSync(htmlPath, "utf8");
-
-function assert(cond, msg) {
-  if (!cond) {
-    throw new Error("ASSERTION FAILED: " + msg);
-  }
-}
-
-function decodeEntities(s) {
-  return s
-    .replace(/&quot;/g, '"')
-    .replace(/&#34;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&amp;/g, "&");
-}
-
-const VOID_TAGS = new Set([
-  "area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"
-]);
-
-class ClassList {
-  constructor(el) { this.el = el; }
-  _set() {
-    const raw = this.el.attrs.get("class") || "";
-    const out = new Set();
-    for (const p of raw.trim().split(/\s+/)) {
-      if (p) out.add(p);
-    }
-    return out;
-  }
-  _save(set) {
-    this.el.attrs.set("class", Array.from(set).join(" "));
-  }
-  contains(c) { return this._set().has(c); }
-  add(...cs) {
-    const s = this._set();
-    for (const c of cs) if (c) s.add(c);
-    this._save(s);
-  }
-  remove(...cs) {
-    const s = this._set();
-    for (const c of cs) s.delete(c);
-    this._save(s);
-  }
-  toggle(c, force) {
-    const s = this._set();
-    const has = s.has(c);
-    const want = (force === undefined) ? !has : !!force;
-    if (want) s.add(c); else s.delete(c);
-    this._save(s);
-    return want;
-  }
-}
-
-function parseSimpleSelector(part) {
-  // Parses tag, #id, .cls1.cls2, [attr], [attr="val"]
-  let rest = part.trim();
-  const cond = { tag: null, id: null, classes: [], attrs: [] };
-  while (rest.length > 0) {
-    if (rest[0] === "#") {
-      const m = rest.match(/^#([a-zA-Z0-9_-]+)/);
-      if (!m) throw new Error("Unsupported selector part: " + part);
-      cond.id = m[1];
-      rest = rest.slice(m[0].length);
-    } else if (rest[0] === ".") {
-      const m = rest.match(/^\.([a-zA-Z0-9_-]+)/);
-      if (!m) throw new Error("Unsupported selector part: " + part);
-      cond.classes.push(m[1]);
-      rest = rest.slice(m[0].length);
-    } else if (rest[0] === "[") {
-      const m = rest.match(/^\[([a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/);
-      if (!m) throw new Error("Unsupported attr selector: " + part);
-      const val = m[2] !== undefined ? m[2] : (m[3] !== undefined ? m[3] : (m[4] !== undefined ? m[4] : null));
-      cond.attrs.push({ name: m[1], val });
-      rest = rest.slice(m[0].length);
-    } else {
-      const m = rest.match(/^([a-zA-Z][a-zA-Z0-9-]*)/);
-      if (!m) throw new Error("Unsupported selector token: " + rest + " in " + part);
-      cond.tag = m[1].toLowerCase();
-      rest = rest.slice(m[0].length);
-    }
-  }
-  return cond;
-}
-
-function matchesSimple(el, cond) {
-  if (!el || el.nodeType !== 1) return false;
-  if (cond.tag && el.tagName !== cond.tag) return false;
-  if (cond.id && el.id !== cond.id) return false;
-  for (const c of cond.classes) {
-    if (!el.classList.contains(c)) return false;
-  }
-  for (const a of cond.attrs) {
-    if (!el.attrs.has(a.name)) return false;
-    if (a.val !== null && el.attrs.get(a.name) !== a.val) return false;
-  }
-  return true;
-}
-
-function tokenizeSelector(sel) {
-  // Split into sequence of { combinator: null | " " | ">", simple }
-  // Supports optional leading ":scope"
-  const tokens = [];
-  let i = 0;
-  let pendingComb = null;
-  let scoped = false;
-  const s = sel.trim();
-  while (i < s.length) {
-    while (i < s.length && /\s/.test(s[i])) i++;
-    if (i >= s.length) break;
-    if (s[i] === ">") {
-      pendingComb = ">";
-      i++;
-      continue;
-    }
-    let start = i;
-    let inBracket = false;
-    let inQuote = null;
-    while (i < s.length) {
-      const ch = s[i];
-      if (inQuote) {
-        if (ch === inQuote) inQuote = null;
-        i++;
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        inQuote = ch;
-        i++;
-        continue;
-      }
-      if (ch === "[") inBracket = true;
-      else if (ch === "]") inBracket = false;
-      else if (!inBracket && (/\s/.test(ch) || ch === ">")) break;
-      i++;
-    }
-    const piece = s.slice(start, i);
-    if (piece === ":scope") {
-      scoped = true;
-      pendingComb = " ";
-      continue;
-    }
-    tokens.push({ comb: pendingComb, simple: parseSimpleSelector(piece) });
-    pendingComb = " ";
-  }
-  return { scoped, tokens };
-}
-
-function matchesChain(el, parsed, scopeRoot) {
-  const { scoped, tokens } = parsed;
-  if (tokens.length === 0) return false;
-  function matchAt(node, idx) {
-    if (!matchesSimple(node, tokens[idx].simple)) return false;
-    if (idx === 0) {
-      if (!scoped) return true;
-      if (tokens[0].comb === ">") return node.parentElement === scopeRoot;
-      let p = node.parentElement;
-      while (p) {
-        if (p === scopeRoot) return true;
-        p = p.parentElement;
-      }
-      return false;
-    }
-    const comb = tokens[idx].comb;
-    if (comb === ">") {
-      return node.parentElement ? matchAt(node.parentElement, idx - 1) : false;
-    }
-    let p = node.parentElement;
-    while (p) {
-      if (matchAt(p, idx - 1)) return true;
-      p = p.parentElement;
-    }
-    return false;
-  }
-  return matchAt(el, tokens.length - 1);
-}
-
-function splitSelectorList(sel) {
-  const parts = [];
-  let start = 0;
-  let inBracket = false;
-  let inQuote = null;
-  for (let i = 0; i < sel.length; i++) {
-    const ch = sel[i];
-    if (inQuote) {
-      if (ch === inQuote) inQuote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      inQuote = ch;
-      continue;
-    }
-    if (ch === "[") inBracket = true;
-    else if (ch === "]") inBracket = false;
-    else if (!inBracket && ch === ",") {
-      const piece = sel.slice(start, i).trim();
-      if (piece) parts.push(piece);
-      start = i + 1;
-    }
-  }
-  const tail = sel.slice(start).trim();
-  if (tail) parts.push(tail);
-  return parts;
-}
-
-function parseSelectorList(sel) {
-  return splitSelectorList(sel).map(tokenizeSelector);
-}
-
-function matchesAnyChain(el, chains, scopeRoot) {
-  for (const ch of chains) {
-    if (matchesChain(el, ch, scopeRoot)) return true;
-  }
-  return false;
-}
-
-class Element {
-  constructor(tag, doc) {
-    this.nodeType = 1;
-    this.tagName = tag.toLowerCase();
-    this.ownerDocument = doc;
-    this.attrs = new Map();
-    this.children = [];
-    this.parentElement = null;
-    this.style = { display: "", left: "", top: "" };
-    this._text = "";
-    this.value = "";
-    this.listeners = new Map();
-    this.classList = new ClassList(this);
-    this.offsetWidth = 320;
-    this.offsetHeight = 160;
-    this.scrolledCount = 0;
-  }
-  get id() { return this.attrs.get("id") || ""; }
-  set id(v) {
-    const old = this.attrs.get("id");
-    if (old && this.ownerDocument) this.ownerDocument._byId.delete(old);
-    this.attrs.set("id", String(v));
-    if (v && this.ownerDocument) this.ownerDocument._byId.set(String(v), this);
-  }
-  get className() { return this.attrs.get("class") || ""; }
-  set className(v) { this.attrs.set("class", String(v)); }
-  get href() { return this.attrs.get("href") || ""; }
-  set href(v) { this.attrs.set("href", String(v)); }
-  get disabled() { return this.attrs.has("disabled"); }
-  set disabled(v) {
-    if (v) this.attrs.set("disabled", "");
-    else this.attrs.delete("disabled");
-  }
-  get textContent() {
-    if (this.children.length === 0) return this._text;
-    let out = this._text;
-    for (const ch of this.children) out += ch.textContent;
-    return out;
-  }
-  set textContent(v) {
-    this.children = [];
-    this._text = String(v);
-  }
-  getAttribute(k) {
-    return this.attrs.has(k) ? this.attrs.get(k) : null;
-  }
-  setAttribute(k, v) {
-    if (k === "id") { this.id = v; return; }
-    this.attrs.set(k, String(v));
-  }
-  appendChild(child) {
-    child.parentElement = this;
-    this.children.push(child);
-    if (child.id && this.ownerDocument) this.ownerDocument._byId.set(child.id, child);
-    return child;
-  }
-  contains(other) {
-    let cur = other;
-    while (cur) {
-      if (cur === this) return true;
-      cur = cur.parentElement;
-    }
-    return false;
-  }
-  matches(sel) {
-    const chains = parseSelectorList(sel);
-    return matchesAnyChain(this, chains, null);
-  }
-  closest(sel) {
-    const chains = parseSelectorList(sel);
-    let cur = this;
-    while (cur) {
-      if (matchesAnyChain(cur, chains, null)) return cur;
-      cur = cur.parentElement;
-    }
-    return null;
-  }
-  querySelectorAll(sel) {
-    const chains = parseSelectorList(sel);
-    const out = [];
-    const walk = (node) => {
-      for (const ch of node.children) {
-        if (matchesAnyChain(ch, chains, this)) out.push(ch);
-        walk(ch);
-      }
-    };
-    walk(this);
-    return out;
-  }
-  querySelector(sel) {
-    const all = this.querySelectorAll(sel);
-    return all.length > 0 ? all[0] : null;
-  }
-  getBoundingClientRect() {
-    return { left: 120, top: 80, right: 200, bottom: 100, width: 80, height: 20 };
-  }
-  scrollIntoView() {
-    this.scrolledCount++;
-  }
-  addEventListener(type, fn) {
-    if (!this.listeners.has(type)) this.listeners.set(type, []);
-    this.listeners.get(type).push(fn);
-  }
-  dispatchEvent(ev) {
-    ev.target = ev.target || this;
-    let cur = this;
-    while (cur) {
-      const fns = cur.listeners.get(ev.type) || [];
-      for (const fn of fns) {
-        fn.call(cur, ev);
-      }
-      if (ev._stopped) return;
-      cur = cur.parentElement;
-    }
-    if (this.ownerDocument && !ev._stopped) {
-      const dfns = this.ownerDocument.listeners.get(ev.type) || [];
-      for (const fn of dfns) fn.call(this.ownerDocument, ev);
-    }
-  }
-  click() {
-    this.dispatchEvent(makeEvent("click"));
-  }
-}
-
-function makeEvent(type, extra) {
-  return Object.assign({
-    type,
-    _stopped: false,
-    defaultPrevented: false,
-    stopPropagation() { this._stopped = true; },
-    preventDefault() { this.defaultPrevented = true; },
-  }, extra || {});
-}
-
-class Document {
-  constructor() {
-    this._byId = new Map();
-    this.listeners = new Map();
-    this.root = new Element("#document", this);
-    this.documentElement = null;
-  }
-  createElement(tag) {
-    return new Element(tag, this);
-  }
-  createTextNode(text) {
-    return { nodeType: 3, textContent: String(text), parentElement: null, children: [] };
-  }
-  getElementById(id) {
-    return this._byId.get(id) || null;
-  }
-  querySelectorAll(sel) {
-    return this.root.querySelectorAll(sel);
-  }
-  querySelector(sel) {
-    return this.root.querySelector(sel);
-  }
-  addEventListener(type, fn) {
-    if (!this.listeners.has(type)) this.listeners.set(type, []);
-    this.listeners.get(type).push(fn);
-  }
-  dispatchEvent(ev) {
-    const fns = this.listeners.get(ev.type) || [];
-    for (const fn of fns) fn.call(this, ev);
-  }
-}
-
-// Parse HTML into lightweight DOM and extract inline script.
-function parseHTML(src) {
-  const doc = new Document();
-  const stack = [doc.root];
-  let inlineScript = "";
-  let pos = 0;
-
-  while (pos < src.length) {
-    const lt = src.indexOf("<", pos);
-    if (lt < 0) {
-      const txt = src.slice(pos);
-      if (txt) stack[stack.length - 1]._text += decodeEntities(txt);
-      break;
-    }
-    if (lt > pos) {
-      const txt = src.slice(pos, lt);
-      stack[stack.length - 1]._text += decodeEntities(txt);
-    }
-    if (src.startsWith("<!--", lt)) {
-      const end = src.indexOf("-->", lt + 4);
-      pos = end < 0 ? src.length : end + 3;
-      continue;
-    }
-    if (src.slice(lt, lt + 9).toLowerCase() === "<!doctype") {
-      const end = src.indexOf(">", lt);
-      pos = end < 0 ? src.length : end + 1;
-      continue;
-    }
-    const gt = src.indexOf(">", lt + 1);
-    if (gt < 0) break;
-    const rawTag = src.slice(lt + 1, gt);
-    pos = gt + 1;
-
-    if (rawTag.startsWith("/")) {
-      const closeName = rawTag.slice(1).trim().toLowerCase();
-      while (stack.length > 1) {
-        const top = stack.pop();
-        if (top.tagName === closeName) break;
-      }
-      continue;
-    }
-
-    const selfClose = rawTag.endsWith("/");
-    const cleanTag = selfClose ? rawTag.slice(0, -1).trim() : rawTag.trim();
-    const spaceIdx = cleanTag.search(/\s/);
-    const tagName = (spaceIdx < 0 ? cleanTag : cleanTag.slice(0, spaceIdx)).toLowerCase();
-    const attrStr = spaceIdx < 0 ? "" : cleanTag.slice(spaceIdx + 1);
-
-    const el = doc.createElement(tagName);
-    const attrRe = /([a-zA-Z0-9_-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
-    let m;
-    while ((m = attrRe.exec(attrStr)) !== null) {
-      const k = m[1];
-      const v = m[2] !== undefined ? decodeEntities(m[2])
-              : m[3] !== undefined ? decodeEntities(m[3])
-              : m[4] !== undefined ? decodeEntities(m[4])
-              : "";
-      el.setAttribute(k, v);
-    }
-
-    stack[stack.length - 1].appendChild(el);
-    if (tagName === "html") doc.documentElement = el;
-
-    if (tagName === "script" || tagName === "style") {
-      const closeNeedle = "</" + tagName + ">";
-      const closeIdx = src.toLowerCase().indexOf(closeNeedle, pos);
-      const body = closeIdx < 0 ? src.slice(pos) : src.slice(pos, closeIdx);
-      el._text = body;
-      if (tagName === "script" && el.getAttribute("type") !== "application/json") {
-        inlineScript += body + "\n";
-      }
-      pos = closeIdx < 0 ? src.length : closeIdx + closeNeedle.length;
-      continue;
-    }
-
-    if (!selfClose && !VOID_TAGS.has(tagName)) {
-      stack.push(el);
-    }
-  }
-
-  // Initialize <select> value from selected <option>.
-  for (const sel of doc.querySelectorAll("select")) {
-    const opt = sel.querySelector("option[selected]") || sel.querySelector("option");
-    if (opt) sel.value = opt.getAttribute("value") || opt.textContent;
-  }
-
-  return { doc, inlineScript };
-}
-
-const { doc, inlineScript } = parseHTML(html);
-assert(inlineScript.trim().length > 0, "inline <script> must be present");
-
-const historyLog = [];
-const loc = { hash: "" };
-const winListeners = new Map();
-const win = {
-  innerWidth: 1440,
-  innerHeight: 900,
-  addEventListener(t, fn) {
-    if (!winListeners.has(t)) winListeners.set(t, []);
-    winListeners.get(t).push(fn);
-  },
-};
-const hist = {
-  pushState(state, title, url) {
-    historyLog.push({ state, url });
-    if (typeof url === "string" && url.startsWith("#")) {
-      loc.hash = url;
-    }
-  },
-};
-
-const scheduledTimers = [];
-const sandbox = {
-  document: doc,
-  window: win,
-  location: loc,
-  history: hist,
-  console,
-  setTimeout(fn, ms) { scheduledTimers.push({ fn, ms }); return scheduledTimers.length; },
-  clearTimeout() {},
-};
-
+// diffDOMAssertionsJS runs on top of ../htmlview/testdata/dom_harness.js to
+// exercise every interactive diff UI behavior end-to-end.
+const diffDOMAssertionsJS = `
 // Execute the actual embedded script — must run with zero syntax/runtime errors.
 vm.runInNewContext(inlineScript, sandbox, { filename: "ell-diff-embedded.js" });
 
@@ -2175,7 +1815,12 @@ func runNodeDOMVerifier(t *testing.T, mode string, htmlContent string) {
 	tmpDir := t.TempDir()
 	scriptPath := filepath.Join(tmpDir, "verify_dom.js")
 	htmlPath := filepath.Join(tmpDir, "diff.html")
-	if err := os.WriteFile(scriptPath, []byte(nodeDOMVerifierJS), 0o600); err != nil {
+	harness, err := os.ReadFile(filepath.Join("..", "htmlview", "testdata", "dom_harness.js"))
+	if err != nil {
+		t.Fatalf("read shared dom_harness.js: %v", err)
+	}
+	fullScript := string(harness) + "\n" + diffDOMAssertionsJS
+	if err := os.WriteFile(scriptPath, []byte(fullScript), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(htmlPath, []byte(htmlContent), 0o600); err != nil {
@@ -2205,8 +1850,8 @@ func TestDiffCLIInteractiveNodeJS(t *testing.T) {
 			t.Fatal(err)
 		}
 		code, htmlOut, stderr := runCLI([]string{"diff", "--html", lPath, rPath}, "", nil)
-		if code != ExitMismatch {
-			t.Fatalf("got exit %d, want %d; stderr=%s", code, ExitMismatch, stderr)
+		if code != exitMismatch {
+			t.Fatalf("got exit %d, want %d; stderr=%s", code, exitMismatch, stderr)
 		}
 		validateDiffHTMLDocument(t, htmlOut)
 		runNodeDOMVerifier(t, "rich", htmlOut)
@@ -2217,7 +1862,7 @@ func TestDiffCLIInteractiveNodeJS(t *testing.T) {
 		gwELL := corpusPath(t, filepath.Join("tier_a_edge_cases", "gateway.ell"))
 		gwYAML := corpusPath(t, filepath.Join("tier_a_edge_cases", "gateway.yaml"))
 		code, htmlOut, stderr := runCLI([]string{"diff", "--html", gwELL, gwYAML}, "", nil)
-		if code != ExitOK {
+		if code != exitOK {
 			t.Fatalf("got exit %d, want 0; stderr=%s", code, stderr)
 		}
 		validateDiffHTMLDocument(t, htmlOut)
@@ -2307,8 +1952,8 @@ listener "edge" {
 	}
 
 	code, htmlOut, stderr := runCLI([]string{"diff", "--html", "--descriptor-set", dsPath, lPath, rPath}, "", nil)
-	if code != ExitMismatch {
-		t.Fatalf("diff --html --descriptor-set exit = %d, want %d; stderr=%s", code, ExitMismatch, stderr)
+	if code != exitMismatch {
+		t.Fatalf("diff --html --descriptor-set exit = %d, want %d; stderr=%s", code, exitMismatch, stderr)
 	}
 	validateDiffHTMLDocument(t, htmlOut)
 

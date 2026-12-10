@@ -9,15 +9,8 @@ import (
 
 	"github.com/envoy-little-lang/ell/internal/diag"
 	"github.com/envoy-little-lang/ell/internal/ir"
-	"github.com/envoy-little-lang/ell/internal/schema"
 	"github.com/envoy-little-lang/ell/internal/syntax"
 	"google.golang.org/protobuf/encoding/protowire"
-)
-
-const (
-	minProtoDurationSec int64 = -315576000000
-	maxProtoDurationSec int64 = 315576000000
-	maxProtoFieldNum    int64 = (1 << 29) - 1 // 536870911
 )
 
 // lowerValue converts any syntax.Expr into an ir.Value.
@@ -67,33 +60,25 @@ func (l *lowerer) lowerValue(expr syntax.Expr) ir.Value {
 		return &ir.EnumValue{Name: e.Token.Raw, Span: e.Span}
 
 	case *syntax.DurationExpr:
-		sec, nanos := e.Seconds, e.Nanos
-		if sec == 0 && nanos == 0 && e.Token.Raw != "" && e.Token.Raw != "0s" {
-			dv, err := ir.ParseDurationLiteral(e.Token.Raw)
-			if err != nil {
-				l.diags.errf(CodeRangeOverflow, e.Span, "", "", "invalid duration literal %q: %v", e.Token.Raw, err)
-				return nil
-			}
-			sec, nanos = dv.Seconds, dv.Nanos
+		sec, nanos, err := e.Resolved()
+		if err != nil {
+			l.diags.errf(CodeRangeOverflow, e.Span, "", "", "invalid duration literal %q: %v", e.Token.Raw, err)
+			return nil
 		}
-		if sec < minProtoDurationSec || sec > maxProtoDurationSec || nanos < -999999999 || nanos > 999999999 || (sec > 0 && nanos < 0) || (sec < 0 && nanos > 0) {
+		dv := ir.DurationValue{Seconds: sec, Nanos: nanos, Span: e.Span}
+		if err := dv.Validate(); err != nil {
 			l.diags.errf(CodeRangeOverflow, e.Span, "", "", "duration %q exceeds google.protobuf.Duration bounds", e.Token.Raw)
 			return nil
 		}
-		return &ir.DurationValue{Seconds: sec, Nanos: nanos, Span: e.Span}
+		return &dv
 
 	case *syntax.ByteSizeExpr:
-		b := e.Bytes
-		raw := e.Token.Raw
-		if b == 0 && raw != "" && raw[0] != '0' {
-			parsed, err := schema.ParseByteSizeLiteral(raw)
-			if err != nil {
-				l.diags.errf(CodeRangeOverflow, e.Span, "", "", "invalid byte-size literal %q: %v", raw, err)
-				return nil
-			}
-			b = parsed
+		b, err := e.Resolved()
+		if err != nil {
+			l.diags.errf(CodeRangeOverflow, e.Span, "", "", "invalid byte-size literal %q: %v", e.Token.Raw, err)
+			return nil
 		}
-		return &ir.ByteSizeValue{Bytes: b, Raw: raw, Span: e.Span}
+		return &ir.ByteSizeValue{Bytes: b, Raw: e.Token.Raw, Span: e.Span}
 
 	case *syntax.ListExpr:
 		elems := make([]ir.Value, 0, len(e.Elements))
@@ -194,43 +179,39 @@ func (l *lowerer) lowerCallValue(c *syntax.CallExpr) ir.Value {
 	}
 }
 
+func (l *lowerer) lowerTypedOrRawValue(kind string, labels []syntax.Token, items []syntax.Item, span diag.Span) ir.Value {
+	typeURL, ok := l.resolveTypeLabel(labels[0])
+	switch kind {
+	case "typed":
+		tm := l.lowerTypedItems(typeURL, items, span)
+		if !ok {
+			return nil
+		}
+		return &ir.TypedMessageValue{Message: tm, Span: span}
+	case "any":
+		ext := l.lowerAnyItems(typeURL, items, span)
+		if !ok {
+			return nil
+		}
+		return &ir.RawExtensionValue{Extension: ext, Span: span}
+	case "any_raw":
+		ext := l.lowerAnyRawItems(typeURL, items, span)
+		if !ok {
+			return nil
+		}
+		return &ir.RawExtensionValue{Extension: ext, Span: span}
+	default:
+		return nil
+	}
+}
+
 func (l *lowerer) lowerInlineBlockValue(blk *syntax.InlineBlockExpr) ir.Value {
 	switch blk.Type.Raw {
-	case "typed":
+	case "typed", "any", "any_raw":
 		if !l.expectInlineTypeLabels(blk, 1, 1) {
 			return nil
 		}
-		typeURL, ok := l.resolveTypeLabel(blk.Labels[0])
-		if !ok {
-			_ = l.lowerTypedItems("", blk.Items, blk.Span)
-			return nil
-		}
-		tm := l.lowerTypedItems(typeURL, blk.Items, blk.Span)
-		return &ir.TypedMessageValue{Message: tm, Span: blk.Span}
-
-	case "any":
-		if !l.expectInlineTypeLabels(blk, 1, 1) {
-			return nil
-		}
-		typeURL, ok := l.resolveTypeLabel(blk.Labels[0])
-		if !ok {
-			_ = l.lowerAnyItems("", blk.Items, blk.Span)
-			return nil
-		}
-		ext := l.lowerAnyItems(typeURL, blk.Items, blk.Span)
-		return &ir.RawExtensionValue{Extension: ext, Span: blk.Span}
-
-	case "any_raw":
-		if !l.expectInlineTypeLabels(blk, 1, 1) {
-			return nil
-		}
-		typeURL, ok := l.resolveTypeLabel(blk.Labels[0])
-		if !ok {
-			_ = l.lowerAnyRawItems("", blk.Items, blk.Span)
-			return nil
-		}
-		ext := l.lowerAnyRawItems(typeURL, blk.Items, blk.Span)
-		return &ir.RawExtensionValue{Extension: ext, Span: blk.Span}
+		return l.lowerTypedOrRawValue(blk.Type.Raw, blk.Labels, blk.Items, blk.Span)
 
 	case "unknown_fields":
 		l.diags.errf(
@@ -403,43 +384,14 @@ func (l *lowerer) lowerBlockAsObjectValue(blk *syntax.Block) *ir.ObjectValue {
 				continue
 			}
 			switch it.Type.Raw {
-			case "typed":
+			case "typed", "any", "any_raw":
 				if l.expectTypeLabels(it, 1, 1) {
-					if typeURL, ok := l.resolveTypeLabel(it.Labels[0]); ok {
-						tm := l.lowerTypedItems(typeURL, it.Items, it.Span)
+					if v := l.lowerTypedOrRawValue(it.Type.Raw, it.Labels, it.Items, it.Span); v != nil {
 						ov.Entries = append(ov.Entries, ir.FieldEntry{
 							Name:  it.Type.Raw,
-							Value: &ir.TypedMessageValue{Message: tm, Span: it.Span},
+							Value: v,
 							Span:  it.Span,
 						})
-					} else {
-						_ = l.lowerTypedItems("", it.Items, it.Span)
-					}
-				}
-			case "any":
-				if l.expectTypeLabels(it, 1, 1) {
-					if typeURL, ok := l.resolveTypeLabel(it.Labels[0]); ok {
-						ext := l.lowerAnyItems(typeURL, it.Items, it.Span)
-						ov.Entries = append(ov.Entries, ir.FieldEntry{
-							Name:  it.Type.Raw,
-							Value: &ir.RawExtensionValue{Extension: ext, Span: it.Span},
-							Span:  it.Span,
-						})
-					} else {
-						_ = l.lowerAnyItems("", it.Items, it.Span)
-					}
-				}
-			case "any_raw":
-				if l.expectTypeLabels(it, 1, 1) {
-					if typeURL, ok := l.resolveTypeLabel(it.Labels[0]); ok {
-						ext := l.lowerAnyRawItems(typeURL, it.Items, it.Span)
-						ov.Entries = append(ov.Entries, ir.FieldEntry{
-							Name:  it.Type.Raw,
-							Value: &ir.RawExtensionValue{Extension: ext, Span: it.Span},
-							Span:  it.Span,
-						})
-					} else {
-						_ = l.lowerAnyRawItems("", it.Items, it.Span)
 					}
 				}
 			default:
@@ -673,7 +625,7 @@ func (l *lowerer) lowerUnknownFieldEntry(blk *syntax.Block) (ir.UnknownField, bo
 					valid = false
 					continue
 				}
-				if v < 1 || v > maxProtoFieldNum || (v >= 19000 && v <= 19999) {
+				if v < math.MinInt32 || v > math.MaxInt32 || ir.ValidateFieldNumber(int32(v)) != nil {
 					l.diags.errf(
 						CodeInvalidWirePayload,
 						it.Span,
@@ -693,11 +645,7 @@ func (l *lowerer) lowerUnknownFieldEntry(blk *syntax.Block) (ir.UnknownField, bo
 					valid = false
 					continue
 				}
-				switch v {
-				case 0, 1, 2, 3, 5:
-					hasWT = true
-					wtVal = v
-				default:
+				if v < math.MinInt32 || v > math.MaxInt32 || ir.ValidateWireType(int32(v)) != nil {
 					l.diags.errf(
 						CodeInvalidWirePayload,
 						it.Span,
@@ -707,7 +655,10 @@ func (l *lowerer) lowerUnknownFieldEntry(blk *syntax.Block) (ir.UnknownField, bo
 						v,
 					)
 					valid = false
+					continue
 				}
+				hasWT = true
+				wtVal = v
 			case "data_base64":
 				b64, ok := l.expectString(it.Value, "data_base64")
 				if !ok {
@@ -1198,6 +1149,38 @@ func (l *lowerer) lowerAddressBlock(blk *syntax.Block) *ir.AddressSpec {
 
 // --- HeaderMutations lowering ---
 
+func (l *lowerer) lowerHeaderShorthandBlock(blk *syntax.Block, appendAction string, hm *ir.HeaderMutationsSpec) {
+	if !l.expectLabels(blk, 0, 0) {
+		return
+	}
+	l.lowerBlockBody(blk, blockBodySpec{
+		name:       blk.Type.Raw,
+		noDupCheck: true,
+		onAttr: func(c *syntax.Attribute) bool {
+			if c.Key.Kind == syntax.TokenQualifiedIdent {
+				l.diags.errf(
+					CodeUnknownConstruct,
+					c.Key.Span,
+					"",
+					"quote header names containing dots, e.g. \"x.custom.header\" = \"value\"",
+					"dotted key %q is not allowed in %s {} header shorthand",
+					c.Key.Raw, blk.Type.Raw,
+				)
+				return true
+			}
+			if val, ok := l.expectString(c.Value, c.KeyName()); ok {
+				hm.Options = append(hm.Options, &ir.HeaderValueOptionSpec{
+					Key:          c.KeyName(),
+					Value:        val,
+					AppendAction: appendAction,
+					Span:         c.Span,
+				})
+			}
+			return true
+		},
+	})
+}
+
 func (l *lowerer) lowerHeaderMutationsBlock(blk *syntax.Block) *ir.HeaderMutationsSpec {
 	if !l.expectLabels(blk, 0, 0) {
 		return nil
@@ -1209,116 +1192,45 @@ func (l *lowerer) lowerHeaderMutationsBlock(blk *syntax.Block) *ir.HeaderMutatio
 	usedShorthand := false
 	usedHeaderBlock := false
 
-	for _, item := range blk.Items {
-		switch it := item.(type) {
-		case *syntax.BadItem:
-			continue
-		case *syntax.Attribute:
-			switch it.KeyName() {
-			case "remove":
-				if seenRemove {
-					l.diags.errf(CodeUnknownConstruct, it.Span, "", "", "duplicate 'remove' attribute in %s block", blk.Type.Raw)
-					continue
-				}
-				seenRemove = true
-				if list, ok := l.expectStringList(it.Value, "remove"); ok {
-					hm.Remove = list
-				}
-			default:
-				l.diags.errf(CodeUnknownConstruct, it.Span, "", "allowed items: add {}, set {}, header \"<k>\" {}, remove = [...]", "unknown attribute %q in %s block", it.KeyName(), blk.Type.Raw)
+	l.lowerBlockBody(blk, blockBodySpec{
+		name:       blk.Type.Raw,
+		pt:         &hm.Passthrough,
+		noDupCheck: true,
+		attrHint:   "allowed items: add {}, set {}, header \"<k>\" {}, remove = [...]",
+		blockHint:  "allowed blocks: add, set, header, raw, unknown_fields",
+		onAttr: func(it *syntax.Attribute) bool {
+			if it.KeyName() != "remove" {
+				return false
 			}
-		case *syntax.Block:
-			if l.rejectNestedDirective(it) {
-				continue
+			if seenRemove {
+				l.diags.errf(CodeUnknownConstruct, it.Span, "", "", "duplicate 'remove' attribute in %s block", blk.Type.Raw)
+				return true
 			}
+			seenRemove = true
+			if list, ok := l.expectStringList(it.Value, "remove"); ok {
+				hm.Remove = list
+			}
+			return true
+		},
+		onBlock: func(it *syntax.Block) bool {
 			switch it.Type.Raw {
 			case "add":
-				if !l.expectLabels(it, 0, 0) {
-					continue
-				}
 				usedShorthand = true
-				for _, child := range it.Items {
-					switch c := child.(type) {
-					case *syntax.BadItem:
-						continue
-					case *syntax.Attribute:
-						if c.Key.Kind == syntax.TokenQualifiedIdent {
-							l.diags.errf(
-								CodeUnknownConstruct,
-								c.Key.Span,
-								"",
-								"quote header names containing dots, e.g. \"x.custom.header\" = \"value\"",
-								"dotted key %q is not allowed in add {} header shorthand",
-								c.Key.Raw,
-							)
-							continue
-						}
-						if val, ok := l.expectString(c.Value, c.KeyName()); ok {
-							hm.Options = append(hm.Options, &ir.HeaderValueOptionSpec{
-								Key:          c.KeyName(),
-								Value:        val,
-								AppendAction: "APPEND_IF_EXISTS_OR_ADD",
-								Span:         c.Span,
-							})
-						}
-					case *syntax.Block:
-						if l.rejectNestedDirective(c) {
-							continue
-						}
-						l.diags.errf(CodeUnknownConstruct, c.Span, "", "", "unexpected block %q inside add {}", c.Type.Raw)
-					}
-				}
+				l.lowerHeaderShorthandBlock(it, "APPEND_IF_EXISTS_OR_ADD", hm)
 			case "set":
-				if !l.expectLabels(it, 0, 0) {
-					continue
-				}
 				usedShorthand = true
-				for _, child := range it.Items {
-					switch c := child.(type) {
-					case *syntax.BadItem:
-						continue
-					case *syntax.Attribute:
-						if c.Key.Kind == syntax.TokenQualifiedIdent {
-							l.diags.errf(
-								CodeUnknownConstruct,
-								c.Key.Span,
-								"",
-								"quote header names containing dots, e.g. \"x.custom.header\" = \"value\"",
-								"dotted key %q is not allowed in set {} header shorthand",
-								c.Key.Raw,
-							)
-							continue
-						}
-						if val, ok := l.expectString(c.Value, c.KeyName()); ok {
-							hm.Options = append(hm.Options, &ir.HeaderValueOptionSpec{
-								Key:          c.KeyName(),
-								Value:        val,
-								AppendAction: "OVERWRITE_IF_EXISTS_OR_ADD",
-								Span:         c.Span,
-							})
-						}
-					case *syntax.Block:
-						if l.rejectNestedDirective(c) {
-							continue
-						}
-						l.diags.errf(CodeUnknownConstruct, c.Span, "", "", "unexpected block %q inside set {}", c.Type.Raw)
-					}
-				}
+				l.lowerHeaderShorthandBlock(it, "OVERWRITE_IF_EXISTS_OR_ADD", hm)
 			case "header":
-				if !l.expectLabels(it, 1, 1) {
-					continue
+				if l.expectLabels(it, 1, 1) {
+					usedHeaderBlock = true
+					hm.Options = append(hm.Options, l.lowerHeaderOptionBlock(it, it.LabelValues()[0]))
 				}
-				usedHeaderBlock = true
-				hm.Options = append(hm.Options, l.lowerHeaderOptionBlock(it, it.LabelValues()[0]))
-			case "raw":
-				l.lowerRawBlock(it, &hm.Passthrough)
-			case "unknown_fields":
-				l.lowerUnknownFieldsBlock(it, &hm.Passthrough)
 			default:
-				l.diags.errf(CodeUnknownConstruct, it.Span, "", "allowed blocks: add, set, header, raw, unknown_fields", "unknown block %q in %s block", it.Type.Raw, blk.Type.Raw)
+				return false
 			}
-		}
-	}
+			return true
+		},
+	})
 
 	hm.UseShorthand = usedShorthand && !usedHeaderBlock
 	return hm
@@ -1329,15 +1241,12 @@ func (l *lowerer) lowerHeaderOptionBlock(blk *syntax.Block, key string) *ir.Head
 		Key:  key,
 		Span: blk.Span,
 	}
-	seen := make(map[string]diag.Span)
-	for _, item := range blk.Items {
-		switch it := item.(type) {
-		case *syntax.BadItem:
-			continue
-		case *syntax.Attribute:
-			if !l.checkDupAttr(seen, it, "header") {
-				continue
-			}
+	l.lowerBlockBody(blk, blockBodySpec{
+		name:      "header",
+		protoName: "envoy.config.core.v3.HeaderValueOption",
+		pt:        &h.Passthrough,
+		attrHint:  "allowed attributes: value, append_action, append, keep_empty_value",
+		onAttr: func(it *syntax.Attribute) bool {
 			switch it.KeyName() {
 			case "value":
 				if s, ok := l.expectString(it.Value, "value"); ok {
@@ -1356,28 +1265,11 @@ func (l *lowerer) lowerHeaderOptionBlock(blk *syntax.Block, key string) *ir.Head
 					h.KeepEmptyValue = b
 				}
 			default:
-				if l.tryLowerExtraAttr("envoy.config.core.v3.HeaderValueOption", it, &h.Passthrough) {
-					continue
-				}
-				l.diags.errf(CodeUnknownConstruct, it.Span, "", "allowed attributes: value, append_action, append, keep_empty_value", "unknown attribute %q in header block", it.KeyName())
+				return false
 			}
-		case *syntax.Block:
-			if l.rejectNestedDirective(it) {
-				continue
-			}
-			switch it.Type.Raw {
-			case "raw":
-				l.lowerRawBlock(it, &h.Passthrough)
-			case "unknown_fields":
-				l.lowerUnknownFieldsBlock(it, &h.Passthrough)
-			default:
-				if l.tryLowerExtraBlock("envoy.config.core.v3.HeaderValueOption", it, &h.Passthrough) {
-					continue
-				}
-				l.diags.errf(CodeUnknownConstruct, it.Span, "", "", "unknown block %q in header block", it.Type.Raw)
-			}
-		}
-	}
+			return true
+		},
+	})
 	return h
 }
 
@@ -1465,6 +1357,20 @@ func (l *lowerer) lowerRetryPolicyBlock(blk *syntax.Block) *ir.RetryPolicySpec {
 
 // --- NamedExtension (typed_per_filter_config) lowering ---
 
+func (l *lowerer) lowerNamedExtensionEntry(key string, expr syntax.Expr, span diag.Span) *ir.NamedExtension {
+	switch x := l.lowerValue(expr).(type) {
+	case *ir.TypedMessageValue:
+		return &ir.NamedExtension{Key: key, Typed: x.Message, Span: span}
+	case *ir.RawExtensionValue:
+		return &ir.NamedExtension{Key: key, Raw: x.Extension, Span: span}
+	case nil:
+		return nil
+	default:
+		l.diags.errf(CodeTypeMismatch, expr.NodeSpan(), "", "use typed \"...\" { ... }, any \"...\" { ... }, or any_raw \"...\" { ... }", "typed_per_filter_config[%q] must be a typed, any, or any_raw inline block", key)
+		return nil
+	}
+}
+
 func (l *lowerer) lowerTypedPerFilterConfigAttr(expr syntax.Expr) []*ir.NamedExtension {
 	obj, ok := expr.(*syntax.ObjectExpr)
 	if !ok {
@@ -1474,24 +1380,8 @@ func (l *lowerer) lowerTypedPerFilterConfigAttr(expr syntax.Expr) []*ir.NamedExt
 	out := make([]*ir.NamedExtension, 0, len(obj.Entries))
 	for i := range obj.Entries {
 		ent := &obj.Entries[i]
-		v := l.lowerValue(ent.Value)
-		switch x := v.(type) {
-		case *ir.TypedMessageValue:
-			out = append(out, &ir.NamedExtension{
-				Key:   ent.KeyName(),
-				Typed: x.Message,
-				Span:  ent.Span,
-			})
-		case *ir.RawExtensionValue:
-			out = append(out, &ir.NamedExtension{
-				Key:  ent.KeyName(),
-				Raw:  x.Extension,
-				Span: ent.Span,
-			})
-		case nil:
-			// Already diagnosed.
-		default:
-			l.diags.errf(CodeTypeMismatch, ent.Value.NodeSpan(), "", "use typed \"...\" { ... }, any \"...\" { ... }, or any_raw \"...\" { ... }", "typed_per_filter_config[%q] must be a typed, any, or any_raw inline block", ent.KeyName())
+		if ne := l.lowerNamedExtensionEntry(ent.KeyName(), ent.Value, ent.Span); ne != nil {
+			out = append(out, ne)
 		}
 	}
 	return out
@@ -1502,72 +1392,44 @@ func (l *lowerer) lowerTypedPerFilterConfigBlock(blk *syntax.Block) []*ir.NamedE
 		return nil
 	}
 	var out []*ir.NamedExtension
-	for _, item := range blk.Items {
-		switch it := item.(type) {
-		case *syntax.BadItem:
-			continue
-		case *syntax.Attribute:
-			v := l.lowerValue(it.Value)
-			switch x := v.(type) {
-			case *ir.TypedMessageValue:
-				out = append(out, &ir.NamedExtension{Key: it.KeyName(), Typed: x.Message, Span: it.Span})
-			case *ir.RawExtensionValue:
-				out = append(out, &ir.NamedExtension{Key: it.KeyName(), Raw: x.Extension, Span: it.Span})
-			case nil:
-			default:
-				l.diags.errf(CodeTypeMismatch, it.Value.NodeSpan(), "", "use typed/any/any_raw inline block", "typed_per_filter_config[%q] must be typed, any, or any_raw", it.KeyName())
+	l.lowerBlockBody(blk, blockBodySpec{
+		name:       "typed_per_filter_config",
+		noDupCheck: true,
+		onAttr: func(it *syntax.Attribute) bool {
+			if ne := l.lowerNamedExtensionEntry(it.KeyName(), it.Value, it.Span); ne != nil {
+				out = append(out, ne)
 			}
-		case *syntax.Block:
-			if l.rejectNestedDirective(it) {
-				continue
+			return true
+		},
+		onBlock: func(it *syntax.Block) bool {
+			if it.Type.Raw != "filter" {
+				return false
 			}
-			if it.Type.Raw == "filter" {
-				if !l.expectTypeLabelsAllowFolded(it, 1, 1) {
-					continue
-				}
-				key, keyOK := l.resolveTypeLabel(it.Labels[0])
-				ne := &ir.NamedExtension{Key: key, Span: it.Span}
-				if !it.FoldedType.IsZero() {
-					ne.Typed, ne.Raw = l.lowerFoldedExtensionConfig(it)
-				} else {
-					for _, child := range it.Items {
-						if cb, ok := child.(*syntax.Block); ok {
-							if l.rejectNestedDirective(cb) {
-								continue
-							}
-							switch cb.Type.Raw {
-							case "typed":
-								if ne.Typed != nil || ne.Raw != nil {
-									l.diags.errf(CodeOneofConflict, cb.Span, "", "", "duplicate config in typed_per_filter_config")
-								} else {
-									ne.Typed = l.lowerTypedBlock(cb)
-								}
-							case "any":
-								if ne.Typed != nil || ne.Raw != nil {
-									l.diags.errf(CodeOneofConflict, cb.Span, "", "", "duplicate config in typed_per_filter_config")
-								} else {
-									ne.Raw = l.lowerAnyBlock(cb)
-								}
-							case "any_raw":
-								if ne.Typed != nil || ne.Raw != nil {
-									l.diags.errf(CodeOneofConflict, cb.Span, "", "", "duplicate config in typed_per_filter_config")
-								} else {
-									ne.Raw = l.lowerAnyRawBlock(cb)
-								}
-							default:
-								l.diags.errf(CodeUnknownConstruct, cb.Span, "", "", "unknown block %q in typed_per_filter_config.filter", cb.Type.Raw)
-							}
+			if !l.expectTypeLabelsAllowFolded(it, 1, 1) {
+				return true
+			}
+			key, keyOK := l.resolveTypeLabel(it.Labels[0])
+			ne := &ir.NamedExtension{Key: key, Span: it.Span}
+			if !it.FoldedType.IsZero() {
+				ne.Typed, ne.Raw = l.lowerFoldedExtensionConfig(it)
+			} else {
+				for _, child := range it.Items {
+					if cb, ok := child.(*syntax.Block); ok {
+						if l.rejectNestedDirective(cb) {
+							continue
+						}
+						if !l.tryLowerExtensionPayload(cb, &ne.Typed, &ne.Raw, "duplicate config in typed_per_filter_config") {
+							l.diags.errf(CodeUnknownConstruct, cb.Span, "", "", "unknown block %q in typed_per_filter_config.filter", cb.Type.Raw)
 						}
 					}
 				}
-				if keyOK && (ne.Typed != nil || ne.Raw != nil) {
-					out = append(out, ne)
-				}
-			} else {
-				l.diags.errf(CodeUnknownConstruct, it.Span, "", "", "unknown block %q in typed_per_filter_config", it.Type.Raw)
 			}
-		}
-	}
+			if keyOK && (ne.Typed != nil || ne.Raw != nil) {
+				out = append(out, ne)
+			}
+			return true
+		},
+	})
 	return out
 }
 
@@ -1686,14 +1548,10 @@ func (l *lowerer) expectUint32OrByteSize(expr syntax.Expr, fieldName string) (ui
 	case *syntax.BadExpr:
 		return 0, false
 	case *syntax.ByteSizeExpr:
-		b := e.Bytes
-		if b == 0 && e.Token.Raw != "" && e.Token.Raw[0] != '0' {
-			parsed, err := schema.ParseByteSizeLiteral(e.Token.Raw)
-			if err != nil {
-				l.diags.errf(CodeRangeOverflow, e.Span, "", "", "invalid byte-size %q for %q: %v", e.Token.Raw, fieldName, err)
-				return 0, false
-			}
-			b = parsed
+		b, err := e.Resolved()
+		if err != nil {
+			l.diags.errf(CodeRangeOverflow, e.Span, "", "", "invalid byte-size %q for %q: %v", e.Token.Raw, fieldName, err)
+			return 0, false
 		}
 		if b > math.MaxUint32 {
 			l.diags.errf(CodeRangeOverflow, e.Span, "", "value must fit within uint32 (<= 4294967295 bytes)", "byte-size %q (%d bytes) overflows uint32 for %q", e.Token.Raw, b, fieldName)

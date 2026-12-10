@@ -10,10 +10,10 @@ import (
 	"fmt"
 	"go/format"
 	"os"
-	"path/filepath"
 	"regexp"
 
 	"github.com/envoy-little-lang/ell/internal/envoyver"
+	"github.com/envoy-little-lang/ell/internal/envoyver/pinning"
 )
 
 var (
@@ -34,7 +34,7 @@ func main() {
 	flag.BoolVar(&checkOnly, "check", false, "verify output files match generated content without writing")
 	flag.Parse()
 
-	m, err := envoyver.ParseEnvFile(manifestPath)
+	m, err := pinning.ParseEnvFile(manifestPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
@@ -46,37 +46,16 @@ func main() {
 		os.Exit(1)
 	}
 
-	if checkOnly {
-		existing, err := os.ReadFile(outPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error reading %s: %v\n", outPath, err)
-			os.Exit(1)
-		}
-		if !bytes.Equal(existing, src) {
-			fmt.Fprintf(os.Stderr, "%s is out of date with %s; run 'make gen-envoy'\n", outPath, manifestPath)
-			os.Exit(1)
-		}
-		if langRefPath != "" {
-			if err := syncLangRef(langRefPath, m, true); err != nil {
-				fmt.Fprintf(os.Stderr, "error: %v\n", err)
-				os.Exit(1)
-			}
-		}
-		return
-	}
-
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-		fmt.Fprintf(os.Stderr, "error creating directory for %s: %v\n", outPath, err)
+	outOfDate := fmt.Sprintf("%s is out of date with %s; run 'make gen-envoy'", outPath, manifestPath)
+	if err := pinning.WriteOrCheckFile(outPath, src, checkOnly, outOfDate); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
-	if err := os.WriteFile(outPath, src, 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "error writing %s: %v\n", outPath, err)
-		os.Exit(1)
+	if !checkOnly {
+		fmt.Fprintf(os.Stderr, "wrote %s (%d bytes)\n", outPath, len(src))
 	}
-	fmt.Fprintf(os.Stderr, "wrote %s (%d bytes)\n", outPath, len(src))
-
 	if langRefPath != "" {
-		if err := syncLangRef(langRefPath, m, false); err != nil {
+		if err := syncLangRef(langRefPath, m, checkOnly); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}

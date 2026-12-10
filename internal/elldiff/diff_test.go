@@ -46,21 +46,21 @@ func assertItemInvariants(t *testing.T, it *ItemDiff) {
 		if it.LeftItem == nil || it.RightItem == nil {
 			t.Errorf("Unchanged ItemDiff missing Left/Right: %+v", it)
 		}
-		if it.Children != nil || it.ValueDiff != nil || it.LetDiff != nil {
+		if it.Children != nil || it.ValueDiff != nil {
 			t.Errorf("Unchanged ItemDiff violates Population Invariant (non-nil child diff): %+v", it)
 		}
 	case Removed:
 		if it.LeftItem == nil || it.RightItem != nil {
 			t.Errorf("Removed ItemDiff must have Left!=nil, Right==nil: %+v", it)
 		}
-		if it.Children != nil || it.ValueDiff != nil || it.LetDiff != nil {
+		if it.Children != nil || it.ValueDiff != nil {
 			t.Errorf("Removed ItemDiff violates Population Invariant: %+v", it)
 		}
 	case Added:
 		if it.LeftItem != nil || it.RightItem == nil {
 			t.Errorf("Added ItemDiff must have Left==nil, Right!=nil: %+v", it)
 		}
-		if it.Children != nil || it.ValueDiff != nil || it.LetDiff != nil {
+		if it.Children != nil || it.ValueDiff != nil {
 			t.Errorf("Added ItemDiff violates Population Invariant: %+v", it)
 		}
 	case Modified:
@@ -69,9 +69,6 @@ func assertItemInvariants(t *testing.T, it *ItemDiff) {
 		}
 		if it.ValueDiff != nil {
 			assertExprInvariants(t, it.ValueDiff)
-		}
-		if it.LetDiff != nil {
-			assertExprInvariants(t, it.LetDiff)
 		}
 		for _, ch := range it.Children {
 			assertItemInvariants(t, ch)
@@ -1007,8 +1004,8 @@ func TestCompareFilesAdditionalEdgeCases(t *testing.T) {
 		if doc.Stats.Modified != 1 || doc.Stats.Added != 1 || doc.Stats.Removed != 1 {
 			t.Fatalf("expected Modified=1 Added=1 Removed=1, got %+v", doc.Stats)
 		}
-		if doc.Items[0].LetDiff == nil || doc.Items[0].LetDiff.Kind != ExprBlockBody || len(doc.Items[0].LetDiff.Children) != 3 {
-			t.Fatalf("expected ExprBlockBody with 3 child diffs, got %+v", doc.Items[0].LetDiff)
+		if doc.Items[0].ValueDiff == nil || doc.Items[0].ValueDiff.Kind != ExprBlockBody || len(doc.Items[0].ValueDiff.Children) != 3 {
+			t.Fatalf("expected ExprBlockBody with 3 child diffs, got %+v", doc.Items[0].ValueDiff)
 		}
 	})
 

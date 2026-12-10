@@ -58,12 +58,6 @@ func (l *liftContext) normalizeDuration(sec int64, nanos int32, protoPath string
 	}
 }
 
-// formatCanonicalDuration formats a protobuf (seconds, nanos) pair into ELL's
-// unique overflow-free canonical duration normal form.
-func formatCanonicalDuration(sec int64, nanos int32) string {
-	return (ir.DurationValue{Seconds: sec, Nanos: nanos}).FormatCanonical()
-}
-
 // --- Wrappers ---
 
 func liftBoolPtr(w *wrapperspb.BoolValue) *bool {

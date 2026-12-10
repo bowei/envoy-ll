@@ -1,0 +1,1191 @@
+{
+  "access_log.outer_filter": {
+    "id": "access_log.outer_filter",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Outer wrapper field",
+    "ell_name": "filter",
+    "summary": "Hoisted from the outer [AccessLog](proto:envoy.config.accesslog.v3.AccessLog) wrapper directly into the Tier-1 `access_log` block.",
+    "path": [
+      {
+        "field": "access_log[]",
+        "type": "envoy.config.accesslog.v3.AccessLog"
+      },
+      {
+        "field": "filter",
+        "type": "envoy.config.accesslog.v3.AccessLog",
+        "target": true
+      }
+    ]
+  },
+  "access_log.outer_name": {
+    "id": "access_log.outer_name",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Outer wrapper field",
+    "ell_name": "name",
+    "summary": "Overrides the outer [AccessLog.name](proto:envoy.config.accesslog.v3.AccessLog#name) (compiler accepts `name` or `filter_name`).",
+    "path": [
+      {
+        "field": "access_log[]",
+        "type": "envoy.config.accesslog.v3.AccessLog"
+      },
+      {
+        "field": "name",
+        "type": "envoy.config.accesslog.v3.AccessLog",
+        "target": true
+      }
+    ]
+  },
+  "addr.additional_block": {
+    "id": "addr.additional_block",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Flattens 2 levels",
+    "ell_name": "additional_address",
+    "summary": "Drops the intermediate [AdditionalAddress](proto:envoy.config.listener.v3.AdditionalAddress) wrapper and flattens [SocketAddress](proto:envoy.config.core.v3.SocketAddress) fields directly inside `additional_address { ... }`.",
+    "path": [
+      {
+        "field": "additional_addresses[]",
+        "type": "envoy.config.listener.v3.AdditionalAddress"
+      },
+      {
+        "field": "address",
+        "type": "envoy.config.core.v3.Address",
+        "target": true
+      },
+      {
+        "field": "socket_address",
+        "type": "envoy.config.core.v3.SocketAddress"
+      }
+    ]
+  },
+  "addr.additional_string": {
+    "id": "addr.additional_string",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Flattens 3 levels",
+    "ell_name": "additional_address",
+    "summary": "Unwraps [Listener.additional_addresses](proto:envoy.config.listener.v3.Listener#additional_addresses) → [AdditionalAddress](proto:envoy.config.listener.v3.AdditionalAddress) → [Address](proto:envoy.config.core.v3.Address) → [SocketAddress](proto:envoy.config.core.v3.SocketAddress) into a single string attribute.",
+    "path": [
+      {
+        "field": "additional_addresses[]",
+        "type": "envoy.config.listener.v3.AdditionalAddress"
+      },
+      {
+        "field": "address",
+        "type": "envoy.config.core.v3.Address"
+      },
+      {
+        "field": "socket_address",
+        "type": "envoy.config.core.v3.SocketAddress",
+        "target": true
+      }
+    ],
+    "example_yaml": "additional_addresses:\n  - address:\n      socket_address:\n        address: \"::\"\n        port_value: 8443",
+    "fallback": "Falls back to schema-native `additional_addresses = [...]` if any entry sets `socket_options` or carries unknown wire bytes."
+  },
+  "addr.envoy_internal": {
+    "id": "addr.envoy_internal",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Block alias",
+    "ell_name": "envoy_internal",
+    "ell_form": "address { envoy_internal { ... } }",
+    "proto_form": "Address.envoy_internal_address",
+    "summary": "Short alias for `envoy_internal_address` inside `address {}`."
+  },
+  "addr.socket_block": {
+    "id": "addr.socket_block",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Flattens socket_address",
+    "ell_name": "address",
+    "summary": "Flattens [SocketAddress](proto:envoy.config.core.v3.SocketAddress) fields (`ip`, `port`, `protocol`, `ipv4_compat`, `resolver_name`, `named_port`) directly inside `address { ... }`, omitting the nested `socket_address` sub-block.",
+    "path": [
+      {
+        "field": "address",
+        "type": "envoy.config.core.v3.Address"
+      },
+      {
+        "field": "socket_address",
+        "type": "envoy.config.core.v3.SocketAddress",
+        "note": "fields hoisted into address {}",
+        "target": true
+      }
+    ],
+    "example_yaml": "address:\n  socket_address:\n    address: \"0.0.0.0\"\n    port_value: 443\n    protocol: UDP"
+  },
+  "addr.tcp_string": {
+    "id": "addr.tcp_string",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Flattens 2 levels",
+    "ell_name": "address",
+    "summary": "Collapses a TCP [Address](proto:envoy.config.core.v3.Address).[socket_address](proto:envoy.config.core.v3.SocketAddress) (`address` + `port_value`) into a single `\"ip:port\"` string shorthand.",
+    "path": [
+      {
+        "field": "address",
+        "type": "envoy.config.core.v3.Address"
+      },
+      {
+        "field": "socket_address",
+        "type": "envoy.config.core.v3.SocketAddress",
+        "note": "protocol = TCP (default)",
+        "target": true
+      }
+    ],
+    "example_yaml": "address:\n  socket_address:\n    address: \"0.0.0.0\"\n    port_value: 8443",
+    "fallback": "Falls back to block form `address { ip = ...; port = ...; protocol = UDP }` whenever `protocol != TCP` or `named_port` / `ipv4_compat` / `resolver_name` is set."
+  },
+  "addr.unix_string": {
+    "id": "addr.unix_string",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Flattens 2 levels",
+    "ell_name": "address",
+    "summary": "Collapses a Unix domain socket [Address](proto:envoy.config.core.v3.Address).[pipe](proto:envoy.config.core.v3.Pipe) (`path` with default `mode == 0`) into a `\"unix://...\"` string shorthand.",
+    "path": [
+      {
+        "field": "address",
+        "type": "envoy.config.core.v3.Address"
+      },
+      {
+        "field": "pipe",
+        "type": "envoy.config.core.v3.Pipe",
+        "note": "mode = 0 (default)",
+        "target": true
+      }
+    ],
+    "example_yaml": "address:\n  pipe:\n    path: /var/run/envoy.sock",
+    "fallback": "Falls back to `address { pipe { path = ...; mode = ... } }` when a non-zero `mode` is specified."
+  },
+  "cb.threshold": {
+    "id": "cb.threshold",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Thresholds entry",
+    "ell_name": "threshold",
+    "summary": "Singular repeatable block for an entry in `CircuitBreakers.thresholds[]` (used when `priority` is a custom/open enum value).",
+    "path": [
+      {
+        "field": "circuit_breakers",
+        "type": "envoy.config.cluster.v3.CircuitBreakers"
+      },
+      {
+        "field": "thresholds[]",
+        "type": "envoy.config.cluster.v3.CircuitBreakers.Thresholds",
+        "target": true
+      }
+    ]
+  },
+  "cert.chain": {
+    "id": "cert.chain",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Field alias",
+    "ell_name": "chain",
+    "ell_form": "chain = file(...)",
+    "proto_form": "TlsCertificate.certificate_chain",
+    "summary": "Short alias for `certificate_chain` inside `certificate {}` (compiler accepts both `chain` and `certificate_chain`)."
+  },
+  "cluster.buffer_limit": {
+    "id": "cluster.buffer_limit",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Field alias",
+    "ell_name": "per_connection_buffer_limit",
+    "ell_form": "per_connection_buffer_limit = 64KiB",
+    "proto_form": "Cluster.per_connection_buffer_limit_bytes",
+    "summary": "Drops the redundant `_bytes` suffix (compiler accepts both) and accepts IEC/SI byte-size literals (`64KiB` → `UInt32Value{ value: 65536 }`)."
+  },
+  "cluster.circuit_breakers": {
+    "id": "cluster.circuit_breakers",
+    "kind": "flatten",
+    "tier": "C",
+    "badge": "Priority blocks",
+    "ell_name": "circuit_breakers",
+    "summary": "Drops the intermediate `thresholds` list inside [CircuitBreakers](proto:envoy.config.cluster.v3.CircuitBreakers) and promotes `priority` (`DEFAULT` / `HIGH`) into named child blocks `default {}` and `high {}`.",
+    "path": [
+      {
+        "field": "circuit_breakers",
+        "type": "envoy.config.cluster.v3.CircuitBreakers",
+        "target": true
+      },
+      {
+        "field": "thresholds[]",
+        "type": "envoy.config.cluster.v3.CircuitBreakers.Thresholds",
+        "note": "default {} / high {}"
+      }
+    ],
+    "mappings": [
+      {
+        "ell": "default { ... }",
+        "proto_path": "thresholds[] (priority: DEFAULT)",
+        "type": "envoy.config.cluster.v3.CircuitBreakers.Thresholds"
+      },
+      {
+        "ell": "high { ... }",
+        "proto_path": "thresholds[] (priority: HIGH)",
+        "type": "envoy.config.cluster.v3.CircuitBreakers.Thresholds"
+      },
+      {
+        "ell": "threshold { priority = enum(N) }",
+        "proto_path": "thresholds[] (custom/open enum priority)",
+        "type": "envoy.config.cluster.v3.CircuitBreakers.Thresholds"
+      }
+    ],
+    "example_ell": "circuit_breakers {\n  default { max_connections = 1024 }\n  high { max_retries = 10 }\n}",
+    "example_yaml": "circuit_breakers:\n  thresholds:\n    - priority: DEFAULT\n      max_connections: 1024\n    - priority: HIGH\n      max_retries: 10"
+  },
+  "cluster.custom_cluster_type": {
+    "id": "cluster.custom_cluster_type",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Alias",
+    "ell_name": "custom_cluster_type",
+    "ell_form": "custom_cluster_type { ... }",
+    "proto_form": "Cluster.cluster_type",
+    "summary": "Compiler alias for `Cluster.cluster_type` ([Cluster.CustomClusterType](proto:envoy.config.cluster.v3.Cluster.CustomClusterType))."
+  },
+  "cluster.eds": {
+    "id": "cluster.eds",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Block alias",
+    "ell_name": "eds",
+    "ell_form": "cluster { eds { ... } }",
+    "proto_form": "Cluster.eds_cluster_config",
+    "summary": "Short alias for `eds_cluster_config` inside `cluster {}`."
+  },
+  "cluster.http2": {
+    "id": "cluster.http2",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Block alias",
+    "ell_name": "http2",
+    "ell_form": "cluster { http2 { ... } }",
+    "proto_form": "Cluster.http2_protocol_options",
+    "summary": "Short alias for `http2_protocol_options` inside `cluster {}` (inside `http_connection_manager` the full name `http2_protocol_options` is used)."
+  },
+  "cluster.protocol_option": {
+    "id": "cluster.protocol_option",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Map entry block",
+    "ell_name": "protocol_option",
+    "summary": "Represents one entry in [Cluster.typed_extension_protocol_options](proto:envoy.config.cluster.v3.Cluster#typed_extension_protocol_options), supporting `%type_alias` shortening on the map key and folded `typed`/`any` headers.",
+    "path": [
+      {
+        "field": "typed_extension_protocol_options[<key>]",
+        "type": "envoy.config.cluster.v3.Cluster",
+        "note": "map<string, Any>",
+        "target": true
+      }
+    ]
+  },
+  "cluster.upstream_protocol_options": {
+    "id": "cluster.upstream_protocol_options",
+    "kind": "unwrap",
+    "tier": "B",
+    "badge": "Unwraps map + Any",
+    "ell_name": "upstream_protocol_options",
+    "summary": "Drops both the `typed_extension_protocol_options` map key (`\"envoy.extensions.upstreams.http.v3.HttpProtocolOptions\"`) and the `google.protobuf.Any` wrapper when it is the sole entry.",
+    "path": [
+      {
+        "field": "typed_extension_protocol_options",
+        "type": "envoy.config.cluster.v3.Cluster",
+        "note": "key = \"envoy.extensions.upstreams.http.v3.HttpProtocolOptions\""
+      },
+      {
+        "field": "value",
+        "type": "envoy.extensions.upstreams.http.v3.HttpProtocolOptions",
+        "note": "Any wrapper",
+        "target": true
+      }
+    ],
+    "example_yaml": "typed_extension_protocol_options:\n  envoy.extensions.upstreams.http.v3.HttpProtocolOptions:\n    \"@type\": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions\n    ...",
+    "fallback": "When multiple keys or a non-canonical key exist, emits `protocol_option <Key> typed <Type> { ... }` entries instead."
+  },
+  "direct_response.body_string": {
+    "id": "direct_response.body_string",
+    "kind": "shorthand",
+    "tier": "A",
+    "badge": "String → DataSource",
+    "ell_name": "body",
+    "ell_form": "body = \"ok\\n\"",
+    "proto_form": "DataSource { inline_string: \"ok\\n\" }",
+    "summary": "Bare string shorthand (accepted exclusively on `direct_response.body`) wraps directly into [DataSource.inline_string](proto:envoy.config.core.v3.DataSource#inline_string)."
+  },
+  "dotted_key": {
+    "id": "dotted_key",
+    "kind": "dotted_key",
+    "tier": "B",
+    "badge": "Dotted path",
+    "title": "Dotted-Key Path Folding",
+    "summary": "Collapses chains of single-field nested protobuf objects into one dotted key (`a.b.c = value`). Sibling dotted keys sharing a prefix merge recursively on compile.",
+    "example_ell": "filter_enabled.default_value.numerator = 100",
+    "example_yaml": "filter_enabled:\n  default_value:\n    numerator: 100",
+    "fallback": "Folding stops at empty objects (`{}`), multi-field objects, or keys requiring quotes (such as headers or dotted map keys)."
+  },
+  "endpoint.address": {
+    "id": "endpoint.address",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Flattens 2 levels",
+    "ell_name": "address",
+    "summary": "Hoists `Endpoint.address` directly into `endpoint {}` (dropping the intermediate `endpoint` wrapper).",
+    "path": [
+      {
+        "field": "lb_endpoints[]",
+        "type": "envoy.config.endpoint.v3.LbEndpoint"
+      },
+      {
+        "field": "endpoint",
+        "type": "envoy.config.endpoint.v3.Endpoint"
+      },
+      {
+        "field": "address",
+        "type": "envoy.config.core.v3.Address",
+        "target": true
+      }
+    ]
+  },
+  "endpoint.hostname": {
+    "id": "endpoint.hostname",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Flattens 2 levels",
+    "ell_name": "hostname",
+    "summary": "Hoists `Endpoint.hostname` directly into `endpoint {}`, dropping the intermediate `endpoint` wrapper.",
+    "path": [
+      {
+        "field": "lb_endpoints[]",
+        "type": "envoy.config.endpoint.v3.LbEndpoint"
+      },
+      {
+        "field": "endpoint",
+        "type": "envoy.config.endpoint.v3.Endpoint"
+      },
+      {
+        "field": "hostname",
+        "type": "envoy.config.endpoint.v3.Endpoint",
+        "target": true
+      }
+    ],
+    "example_yaml": "endpoint:\n  hostname: api-1.internal"
+  },
+  "endpoint.weight": {
+    "id": "endpoint.weight",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Field alias",
+    "ell_name": "weight",
+    "ell_form": "weight = 2",
+    "proto_form": "LbEndpoint.load_balancing_weight",
+    "summary": "Short alias for `load_balancing_weight` inside `endpoint {}` (compiler accepts both)."
+  },
+  "endpoints.endpoint": {
+    "id": "endpoints.endpoint",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Flattens 3 levels",
+    "ell_name": "endpoint",
+    "summary": "Collapses [LbEndpoint](proto:envoy.config.endpoint.v3.LbEndpoint) → [Endpoint](proto:envoy.config.endpoint.v3.Endpoint) → [Address](proto:envoy.config.core.v3.Address) → [SocketAddress](proto:envoy.config.core.v3.SocketAddress): promotes the TCP/Unix address into the block label and hoists `hostname` and `weight` directly inside.",
+    "path": [
+      {
+        "field": "lb_endpoints[]",
+        "type": "envoy.config.endpoint.v3.LbEndpoint",
+        "target": true
+      },
+      {
+        "field": "endpoint",
+        "type": "envoy.config.endpoint.v3.Endpoint",
+        "note": "hostname & address hoisted"
+      },
+      {
+        "field": "address",
+        "type": "envoy.config.core.v3.Address",
+        "note": "block label \"ip:port\""
+      },
+      {
+        "field": "socket_address",
+        "type": "envoy.config.core.v3.SocketAddress"
+      }
+    ],
+    "example_yaml": "lb_endpoints:\n  - endpoint:\n      address:\n        socket_address:\n          address: \"10.0.1.10\"\n          port_value: 8080",
+    "fallback": "Extra fields on `Endpoint` (e.g. `health_check_config`) attach as a nested `endpoint {}` sibling block; non-shorthand addresses emit an explicit `address {}` child block."
+  },
+  "endpoints.inline": {
+    "id": "endpoints.inline",
+    "kind": "flatten",
+    "tier": "C",
+    "badge": "Flattens 3 levels",
+    "ell_name": "endpoints",
+    "summary": "Renames [Cluster.load_assignment](proto:envoy.config.cluster.v3.Cluster#load_assignment) to `endpoints {}`, inherits `cluster_name` from the enclosing `cluster`, and flattens `Locality` and `Endpoint.address` inside child blocks.",
+    "path": [
+      {
+        "field": "load_assignment",
+        "type": "envoy.config.endpoint.v3.ClusterLoadAssignment",
+        "note": "inherits cluster_name",
+        "target": true
+      },
+      {
+        "field": "endpoints[]",
+        "type": "envoy.config.endpoint.v3.LocalityLbEndpoints",
+        "note": "locality {} (hoists region/zone/sub_zone)"
+      },
+      {
+        "field": "lb_endpoints[]",
+        "type": "envoy.config.endpoint.v3.LbEndpoint",
+        "note": "endpoint \"<ip>:<port>\" {}"
+      }
+    ],
+    "mappings": [
+      {
+        "ell": "locality { region, zone, sub_zone }",
+        "proto_path": "endpoints[].locality.{region, zone, sub_zone}",
+        "type": "envoy.config.core.v3.Locality"
+      },
+      {
+        "ell": "endpoint \"10.0.1.10:8080\" {}",
+        "proto_path": "lb_endpoints[].endpoint.address.socket_address",
+        "type": "envoy.config.endpoint.v3.LbEndpoint"
+      },
+      {
+        "ell": "hostname",
+        "proto_path": "lb_endpoints[].endpoint.hostname",
+        "type": "envoy.config.endpoint.v3.Endpoint",
+        "field": "hostname"
+      },
+      {
+        "ell": "weight",
+        "proto_path": "lb_endpoints[].load_balancing_weight",
+        "type": "envoy.config.endpoint.v3.LbEndpoint",
+        "field": "load_balancing_weight"
+      }
+    ],
+    "example_ell": "endpoints {\n  locality {\n    region = \"us-west-2\"\n    endpoint \"10.0.1.10:8080\" { weight = 2 }\n  }\n}",
+    "example_yaml": "load_assignment:\n  cluster_name: backend_api\n  endpoints:\n    - locality: { region: us-west-2 }\n      lb_endpoints:\n        - endpoint:\n            address:\n              socket_address: { address: \"10.0.1.10\", port_value: 8080 }\n          load_balancing_weight: 2"
+  },
+  "endpoints.locality": {
+    "id": "endpoints.locality",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Flattens 2 levels",
+    "ell_name": "locality",
+    "summary": "Merges [LocalityLbEndpoints](proto:envoy.config.endpoint.v3.LocalityLbEndpoints) and its inner [core.Locality](proto:envoy.config.core.v3.Locality) (`region`, `zone`, `sub_zone`) into one `locality {}` block, removing redundant `locality.locality` nesting.",
+    "path": [
+      {
+        "field": "endpoints[]",
+        "type": "envoy.config.endpoint.v3.LocalityLbEndpoints",
+        "target": true
+      },
+      {
+        "field": "locality",
+        "type": "envoy.config.core.v3.Locality",
+        "note": "region / zone / sub_zone hoisted"
+      }
+    ],
+    "example_yaml": "endpoints:\n  - locality:\n      region: us-west-2\n      zone: us-west-2a\n    lb_endpoints: [...]"
+  },
+  "filter_chain.match": {
+    "id": "filter_chain.match",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Block alias",
+    "ell_name": "match",
+    "ell_form": "filter_chain { match { ... } }",
+    "proto_form": "FilterChain.filter_chain_match",
+    "summary": "Short alias for `filter_chain_match` inside `filter_chain {}`."
+  },
+  "filter_chain.prefix_range": {
+    "id": "filter_chain.prefix_range",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Repeatable block",
+    "ell_name": "prefix_range",
+    "ell_form": "prefix_range { address_prefix = ...; prefix_len = ... }",
+    "proto_form": "FilterChainMatch.prefix_ranges[]",
+    "summary": "Singular repeatable block form for `prefix_ranges` ([CidrRange](proto:envoy.config.core.v3.CidrRange))."
+  },
+  "filter_chain.source_prefix_range": {
+    "id": "filter_chain.source_prefix_range",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Repeatable block",
+    "ell_name": "source_prefix_range",
+    "ell_form": "source_prefix_range { address_prefix = ...; prefix_len = ... }",
+    "proto_form": "FilterChainMatch.source_prefix_ranges[]",
+    "summary": "Singular repeatable block form for `source_prefix_ranges` ([CidrRange](proto:envoy.config.core.v3.CidrRange))."
+  },
+  "folded_ext": {
+    "id": "folded_ext",
+    "kind": "folded_header",
+    "tier": "B",
+    "badge": "Folded header",
+    "title": "Folded Extension Header",
+    "summary": "Folds an Envoy extension wrapper (`name`) and its nested `typed_config` (`google.protobuf.Any`) onto a single block header line (`<wrapper> \"<name>\" typed|any|any_raw <Type> { ... }`), removing one level of braces.",
+    "example_ell": "filter \"envoy.filters.http.buffer\" typed buffer.Buffer {\n  max_request_bytes = 1MiB\n}",
+    "example_yaml": "- name: envoy.filters.http.buffer\n  typed_config:\n    \"@type\": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer\n    max_request_bytes: 1048576",
+    "fallback": "Stays unfolded (`filter \"...\" { is_optional = true; typed ... {} }`) whenever the outer wrapper sets sibling fields (`is_optional`, `disabled`, `filter_disabled`, `filter`) or carries unknown wire bytes."
+  },
+  "hcm.http_filters": {
+    "id": "hcm.http_filters",
+    "kind": "synthetic",
+    "tier": "B",
+    "badge": "Filter chain block",
+    "title": "http_filters",
+    "ell_name": "http_filters",
+    "summary": "Groups ordered [HttpFilter](proto:envoy.extensions.filters.network.http_connection_manager.v3.HttpFilter) entries for [HttpConnectionManager.http_filters](proto:envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager#http_filters), accepting 11 Tier-1 short blocks (`router {}`, `cors {}`, etc.) alongside folded `filter \"...\" typed ... {}` entries.",
+    "path": [
+      {
+        "field": "http_filters[]",
+        "type": "envoy.extensions.filters.network.http_connection_manager.v3.HttpFilter",
+        "target": true
+      }
+    ]
+  },
+  "headers.add": {
+    "id": "headers.add",
+    "kind": "synthetic",
+    "tier": "B",
+    "badge": "Header shorthand · APPEND",
+    "title": "add",
+    "ell_name": "add",
+    "summary": "Shorthand map of `\"<key>\" = \"<value>\"` entries that each expand to a [HeaderValueOption](proto:envoy.config.core.v3.HeaderValueOption) with `append_action = APPEND_IF_EXISTS_OR_ADD`.",
+    "path": [
+      {
+        "field": "*_headers_to_add[]",
+        "type": "envoy.config.core.v3.HeaderValueOption",
+        "note": "sets append_action = APPEND_IF_EXISTS_OR_ADD"
+      },
+      {
+        "field": "header",
+        "type": "envoy.config.core.v3.HeaderValue",
+        "note": "{ key, value }",
+        "target": true
+      }
+    ],
+    "example_yaml": "- header:\n    key: x-gateway\n    value: ell\n  append_action: APPEND_IF_EXISTS_OR_ADD"
+  },
+  "headers.header": {
+    "id": "headers.header",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Flattens HeaderValue",
+    "ell_name": "header",
+    "summary": "Flattens `HeaderValueOption.header.key` into the block label and `header.value` to a direct `value = \"...\"` attribute while preserving per-header flags (`append_action`, `keep_empty_value`).",
+    "path": [
+      {
+        "field": "*_headers_to_add[]",
+        "type": "envoy.config.core.v3.HeaderValueOption",
+        "target": true
+      },
+      {
+        "field": "header",
+        "type": "envoy.config.core.v3.HeaderValue",
+        "note": "label = key; value = value"
+      }
+    ],
+    "example_yaml": "- header:\n    key: x-custom\n    value: val\n  append_action: OVERWRITE_IF_EXISTS_OR_ADD"
+  },
+  "headers.header_value": {
+    "id": "headers.header_value",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Flattens 2 levels",
+    "ell_name": "value",
+    "summary": "Hoists `HeaderValueOption.header.value` directly inside `header \"<key>\" { ... }`.",
+    "path": [
+      {
+        "field": "HeaderValueOption",
+        "type": "envoy.config.core.v3.HeaderValueOption"
+      },
+      {
+        "field": "header",
+        "type": "envoy.config.core.v3.HeaderValue"
+      },
+      {
+        "field": "value",
+        "type": "envoy.config.core.v3.HeaderValue",
+        "target": true
+      }
+    ]
+  },
+  "headers.remove": {
+    "id": "headers.remove",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Unified field",
+    "ell_name": "remove",
+    "ell_form": "remove = [\"x-debug\"]",
+    "proto_form": "*_headers_to_remove[]",
+    "summary": "Short attribute inside `request_headers {}` / `response_headers {}` mapping to `request_headers_to_remove` or `response_headers_to_remove`."
+  },
+  "headers.set": {
+    "id": "headers.set",
+    "kind": "synthetic",
+    "tier": "B",
+    "badge": "Header shorthand · OVERWRITE",
+    "title": "set",
+    "ell_name": "set",
+    "summary": "Shorthand map of `\"<key>\" = \"<value>\"` entries that each expand to a [HeaderValueOption](proto:envoy.config.core.v3.HeaderValueOption) with `append_action = OVERWRITE_IF_EXISTS_OR_ADD`.",
+    "path": [
+      {
+        "field": "*_headers_to_add[]",
+        "type": "envoy.config.core.v3.HeaderValueOption",
+        "note": "sets append_action = OVERWRITE_IF_EXISTS_OR_ADD"
+      },
+      {
+        "field": "header",
+        "type": "envoy.config.core.v3.HeaderValue",
+        "note": "{ key, value }",
+        "target": true
+      }
+    ],
+    "example_yaml": "- header:\n    key: x-gateway\n    value: ell\n  append_action: OVERWRITE_IF_EXISTS_OR_ADD"
+  },
+  "headers.tunneling": {
+    "id": "headers.tunneling",
+    "kind": "flatten",
+    "tier": "C",
+    "badge": "Flattens HeaderValueOption",
+    "title": "headers_to_add",
+    "ell_name": "headers_to_add",
+    "summary": "Flattens `TcpProxy.TunnelingConfig.headers_to_add` ([HeaderValueOption](proto:envoy.config.core.v3.HeaderValueOption).`header.{key, value}`) into `add {}`, `set {}`, or `header \"<key>\" { value = \"...\" }` blocks.",
+    "path": [
+      {
+        "field": "headers_to_add[]",
+        "type": "envoy.config.core.v3.HeaderValueOption",
+        "target": true
+      },
+      {
+        "field": "header",
+        "type": "envoy.config.core.v3.HeaderValue",
+        "note": "{ key, value } flattened"
+      }
+    ]
+  },
+  "lang.env": {
+    "id": "lang.env",
+    "kind": "shorthand",
+    "tier": "A",
+    "badge": "DataSource constructor",
+    "ell_name": "env(...)",
+    "ell_form": "env(\"VAR_NAME\")",
+    "proto_form": "DataSource { environment_variable: \"VAR_NAME\" }",
+    "summary": "Flattens a [DataSource](proto:envoy.config.core.v3.DataSource) message setting the `environment_variable` oneof branch into a single constructor call.",
+    "path": [
+      {
+        "field": "environment_variable",
+        "type": "envoy.config.core.v3.DataSource",
+        "note": "oneof specifier",
+        "target": true
+      }
+    ]
+  },
+  "lang.file": {
+    "id": "lang.file",
+    "kind": "shorthand",
+    "tier": "A",
+    "badge": "DataSource constructor",
+    "ell_name": "file(...)",
+    "ell_form": "file(\"/path/to/file\")",
+    "proto_form": "DataSource { filename: \"/path/to/file\" }",
+    "summary": "Flattens a [DataSource](proto:envoy.config.core.v3.DataSource) message setting the `filename` oneof branch into a single constructor call.",
+    "path": [
+      {
+        "field": "filename",
+        "type": "envoy.config.core.v3.DataSource",
+        "note": "oneof specifier",
+        "target": true
+      }
+    ]
+  },
+  "lang.inline": {
+    "id": "lang.inline",
+    "kind": "shorthand",
+    "tier": "A",
+    "badge": "DataSource constructor",
+    "ell_name": "inline(...)",
+    "ell_form": "inline(\"text\")",
+    "proto_form": "DataSource { inline_string: \"text\" }",
+    "summary": "Flattens a [DataSource](proto:envoy.config.core.v3.DataSource) message setting the `inline_string` oneof branch into a single constructor call.",
+    "path": [
+      {
+        "field": "inline_string",
+        "type": "envoy.config.core.v3.DataSource",
+        "note": "oneof specifier",
+        "target": true
+      }
+    ]
+  },
+  "lang.inline_bytes": {
+    "id": "lang.inline_bytes",
+    "kind": "shorthand",
+    "tier": "A",
+    "badge": "DataSource constructor",
+    "ell_name": "inline_bytes(...)",
+    "ell_form": "inline_bytes(\"<base64>\")",
+    "proto_form": "DataSource { inline_bytes: \"<base64>\" }",
+    "summary": "Flattens a [DataSource](proto:envoy.config.core.v3.DataSource) message setting the `inline_bytes` oneof branch into a single constructor call.",
+    "path": [
+      {
+        "field": "inline_bytes",
+        "type": "envoy.config.core.v3.DataSource",
+        "note": "oneof specifier",
+        "target": true
+      }
+    ]
+  },
+  "lang.let": {
+    "id": "lang.let",
+    "kind": "shorthand",
+    "tier": "B",
+    "badge": "Hoisted constant",
+    "ell_name": "%let",
+    "summary": "Hoists repeated expressions or block bodies into file-local `$name` variables and expands them deterministically at the CST level before lowering, eliminating config duplication with zero xDS footprint.",
+    "example_ell": "%let $cb = { default { max_connections = 1024 } }\ncluster \"backend\" { circuit_breakers $cb }",
+    "example_yaml": "name: backend\ncircuit_breakers:\n  thresholds:\n    - priority: DEFAULT\n      max_connections: 1024"
+  },
+  "lang.sds": {
+    "id": "lang.sds",
+    "kind": "shorthand",
+    "tier": "B",
+    "badge": "Flattens SdsSecretConfig",
+    "ell_name": "sds(...)",
+    "summary": "Constructs an [SdsSecretConfig](proto:envoy.extensions.transport_sockets.tls.v3.SdsSecretConfig) inline from a secret name and optional [ConfigSource](proto:envoy.config.core.v3.ConfigSource).",
+    "path": [
+      {
+        "field": "name",
+        "type": "envoy.extensions.transport_sockets.tls.v3.SdsSecretConfig",
+        "note": "1st argument"
+      },
+      {
+        "field": "sds_config",
+        "type": "envoy.config.core.v3.ConfigSource",
+        "note": "optional 2nd argument",
+        "target": true
+      }
+    ],
+    "example_yaml": "name: server_cert\nsds_config:\n  ads: {}\n  resource_api_version: V3"
+  },
+  "lang.type_alias": {
+    "id": "lang.type_alias",
+    "kind": "shorthand",
+    "tier": "B",
+    "badge": "Package alias",
+    "ell_name": "%type_alias",
+    "summary": "Eliminates repeated long protobuf package prefixes and `type.googleapis.com/...` URLs inside `typed`, `any`, `any_raw`, and `protocol_option` labels. Expanded at compile time with zero wire footprint.",
+    "example_ell": "%type_alias { buffer = \"envoy.extensions.filters.http.buffer.v3\" }\nfilter \"envoy.filters.http.buffer\" typed buffer.Buffer {}",
+    "example_yaml": "- name: envoy.filters.http.buffer\n  typed_config:\n    \"@type\": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer"
+  },
+  "listener.buffer_limit": {
+    "id": "listener.buffer_limit",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Field alias",
+    "ell_name": "per_connection_buffer_limit",
+    "ell_form": "per_connection_buffer_limit = 64KiB",
+    "proto_form": "Listener.per_connection_buffer_limit_bytes",
+    "summary": "Drops the redundant `_bytes` suffix (compiler accepts both) and accepts IEC/SI byte-size literals (`64KiB` → `UInt32Value{ value: 65536 }`)."
+  },
+  "listener_filter.outer_disabled": {
+    "id": "listener_filter.outer_disabled",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Outer wrapper field",
+    "ell_name": "filter_disabled",
+    "summary": "Hoisted from the outer [ListenerFilter](proto:envoy.config.listener.v3.ListenerFilter) wrapper directly into the short-named `listener_filter` block.",
+    "path": [
+      {
+        "field": "listener_filters[]",
+        "type": "envoy.config.listener.v3.ListenerFilter"
+      },
+      {
+        "field": "filter_disabled",
+        "type": "envoy.config.listener.v3.ListenerFilter",
+        "target": true
+      }
+    ]
+  },
+  "listener_filter.outer_name": {
+    "id": "listener_filter.outer_name",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Outer wrapper field",
+    "ell_name": "filter_name",
+    "summary": "Overrides the outer [ListenerFilter.name](proto:envoy.config.listener.v3.ListenerFilter#name) when preserving a non-canonical listener filter name.",
+    "path": [
+      {
+        "field": "listener_filters[]",
+        "type": "envoy.config.listener.v3.ListenerFilter"
+      },
+      {
+        "field": "name",
+        "type": "envoy.config.listener.v3.ListenerFilter",
+        "target": true
+      }
+    ]
+  },
+  "literal.bytesize": {
+    "id": "literal.bytesize",
+    "kind": "literal",
+    "tier": "A",
+    "badge": "Byte-size literal",
+    "title": "Byte-Size Literal",
+    "ell_form": "64KiB / 1MiB / 10MB",
+    "proto_form": "uint64 / UInt32Value bytes",
+    "summary": "Compiles binary IEC (`KiB`, `MiB`, `GiB`, `TiB`) or decimal SI (`B`, `KB`, `MB`, `GB`, `TB`) byte units into an exact integer byte count (wrapping in `UInt32Value` / `UInt64Value` when the target field is a protobuf wrapper)."
+  },
+  "literal.duration": {
+    "id": "literal.duration",
+    "kind": "literal",
+    "tier": "A",
+    "badge": "Duration literal",
+    "title": "Duration Literal",
+    "ell_form": "30s / 1m30s / 500ms",
+    "proto_form": "google.protobuf.Duration",
+    "summary": "Compiles human-readable duration units (`h`, `m`, `s`, `ms`, `us`, `ns`) with exact integer arithmetic into [google.protobuf.Duration](proto:google.protobuf.Duration) (`seconds` + `nanos`)."
+  },
+  "locality.weight": {
+    "id": "locality.weight",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Field alias",
+    "ell_name": "weight",
+    "ell_form": "weight = 10",
+    "proto_form": "LocalityLbEndpoints.load_balancing_weight",
+    "summary": "Short alias for `load_balancing_weight` inside `locality {}` (compiler accepts both)."
+  },
+  "match.exact": {
+    "id": "match.exact",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Field alias",
+    "ell_name": "exact",
+    "ell_form": "exact = \"/healthz\"",
+    "proto_form": "RouteMatch.path",
+    "summary": "Clarifies exact path match alongside `prefix`; compiler accepts both `exact` and `path`."
+  },
+  "match.header": {
+    "id": "match.header",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Label promotion",
+    "ell_name": "header",
+    "ell_form": "header \"x-env\" { exact_match = \"prod\" }",
+    "proto_form": "RouteMatch.headers[] (HeaderMatcher)",
+    "summary": "Singular repeatable block for `RouteMatch.headers` with optional `name` promotion into the block label."
+  },
+  "match.query_param": {
+    "id": "match.query_param",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Label promotion",
+    "ell_name": "query_parameter",
+    "ell_form": "query_parameter \"v\" { ... }",
+    "proto_form": "RouteMatch.query_parameters[] (QueryParameterMatcher)",
+    "summary": "Singular repeatable block for `RouteMatch.query_parameters` (compiler alias: `query_param`), with optional `name` label promotion."
+  },
+  "match.regex": {
+    "id": "match.regex",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Flattens RegexMatcher",
+    "ell_name": "regex",
+    "summary": "Flattens `RouteMatch.safe_regex.regex` ([RegexMatcher](proto:envoy.type.matcher.v3.RegexMatcher)) into a single string attribute (compiler accepts both `regex` and `safe_regex`).",
+    "path": [
+      {
+        "field": "safe_regex",
+        "type": "envoy.type.matcher.v3.RegexMatcher"
+      },
+      {
+        "field": "regex",
+        "type": "envoy.type.matcher.v3.RegexMatcher",
+        "target": true
+      }
+    ],
+    "example_yaml": "safe_regex:\n  regex: \"^/v[0-9]+/items$\"",
+    "fallback": "Falls back to `raw { safe_regex = { ... } }` when `google_re2` engine options or unknown wire bytes are set."
+  },
+  "metadata.flattened": {
+    "id": "metadata.flattened",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Flattens filter_metadata",
+    "ell_name": "metadata",
+    "summary": "Unwraps [Metadata.filter_metadata](proto:envoy.config.core.v3.Metadata#filter_metadata) (`map<string, Struct>`) directly into `metadata = { \"envoy.lb\" = { ... } }`.",
+    "path": [
+      {
+        "field": "metadata",
+        "type": "envoy.config.core.v3.Metadata"
+      },
+      {
+        "field": "filter_metadata",
+        "type": "envoy.config.core.v3.Metadata",
+        "target": true
+      }
+    ],
+    "example_yaml": "metadata:\n  filter_metadata:\n    envoy.lb:\n      canary: true",
+    "fallback": "Applies only when `filter_metadata` is non-empty and neither `typed_filter_metadata` nor unknown wire bytes are present; otherwise falls back to `raw { metadata = { ... } }`."
+  },
+  "net_filter.filter_name": {
+    "id": "net_filter.filter_name",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Outer wrapper field",
+    "ell_name": "filter_name",
+    "summary": "Overrides the outer [Filter.name](proto:envoy.config.listener.v3.Filter#name) when a non-canonical legacy filter name must be preserved.",
+    "path": [
+      {
+        "field": "filters[]",
+        "type": "envoy.config.listener.v3.Filter"
+      },
+      {
+        "field": "name",
+        "type": "envoy.config.listener.v3.Filter",
+        "target": true
+      }
+    ]
+  },
+  "retry.retry_on_list": {
+    "id": "retry.retry_on_list",
+    "kind": "shorthand",
+    "tier": "A",
+    "badge": "CSV ↔ list",
+    "ell_name": "retry_on",
+    "ell_form": "retry_on = [\"5xx\", \"reset\"]",
+    "proto_form": "RetryPolicy.retry_on: \"5xx,reset\"",
+    "summary": "Splits Envoy's comma-separated `retry_on` string into an ELL string list and rejoins with `,` on compile.",
+    "fallback": "Non-canonical strings with extra whitespace or empty segments stay as literal strings for lossless round-tripping."
+  },
+  "route.forward": {
+    "id": "route.forward",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Block alias",
+    "ell_name": "forward",
+    "ell_form": "route { forward { ... } }",
+    "proto_form": "Route.route (RouteAction)",
+    "summary": "Renames `Route.route` to `forward` to avoid awkward `route { route { ... } }` nesting."
+  },
+  "route.host_rewrite": {
+    "id": "route.host_rewrite",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Field alias",
+    "ell_name": "host_rewrite",
+    "ell_form": "host_rewrite = \"api.internal\"",
+    "proto_form": "RouteAction.host_rewrite_literal",
+    "summary": "Short alias for `host_rewrite_literal` inside `forward {}`."
+  },
+  "route.typed_per_filter_config": {
+    "id": "route.typed_per_filter_config",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Map block form",
+    "title": "typed_per_filter_config",
+    "ell_name": "typed_per_filter_config",
+    "summary": "Expresses `map<string, google.protobuf.Any>` entries as folded `filter <key> typed|any <Type> { ... }` child blocks instead of verbose nested map-of-Any objects.",
+    "example_ell": "typed_per_filter_config {\n  filter cors.CorsPolicy typed cors.CorsPolicy {}\n}",
+    "example_yaml": "typed_per_filter_config:\n  envoy.extensions.filters.http.cors.v3.CorsPolicy:\n    \"@type\": type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy"
+  },
+  "route.upgrade_config": {
+    "id": "route.upgrade_config",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Label promotion",
+    "ell_name": "upgrade_config",
+    "ell_form": "upgrade_config \"websocket\" { enabled = true }",
+    "proto_form": "upgrade_configs[] { upgrade_type, ... }",
+    "summary": "Singular repeatable block promoting `upgrade_type` into the block label."
+  },
+  "route.weighted_cluster_item": {
+    "id": "route.weighted_cluster_item",
+    "kind": "flatten",
+    "tier": "A",
+    "badge": "Label promotion",
+    "ell_name": "cluster",
+    "ell_form": "cluster \"api_v1\" { weight = 90 }",
+    "proto_form": "WeightedCluster.clusters[] { name, weight }",
+    "summary": "Promotes `ClusterWeight.name` into the block label and drops the intermediate `clusters` list wrapper."
+  },
+  "route.weighted_clusters": {
+    "id": "route.weighted_clusters",
+    "kind": "flatten",
+    "tier": "C",
+    "badge": "Flattens clusters[]",
+    "ell_name": "weighted_clusters",
+    "summary": "Drops the intermediate `clusters` list inside [WeightedCluster](proto:envoy.config.route.v3.WeightedCluster) and promotes each cluster's `name` into a `cluster \"<name>\" { weight = ... }` block label.",
+    "path": [
+      {
+        "field": "weighted_clusters",
+        "type": "envoy.config.route.v3.WeightedCluster",
+        "target": true
+      },
+      {
+        "field": "clusters[]",
+        "type": "envoy.config.route.v3.WeightedCluster.ClusterWeight",
+        "note": "cluster \"<name>\" { weight = N }"
+      }
+    ],
+    "example_ell": "weighted_clusters {\n  cluster \"api_v1\" { weight = 90 }\n  cluster \"api_v2\" { weight = 10 }\n}",
+    "example_yaml": "weighted_clusters:\n  clusters:\n    - name: api_v1\n      weight: 90\n    - name: api_v2\n      weight: 10",
+    "fallback": "Falls back to `raw { weighted_clusters = { ... } }` when outer fields like `total_weight`, `runtime_key_prefix`, or `header_name` are set."
+  },
+  "secret.certificate": {
+    "id": "secret.certificate",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Block alias",
+    "ell_name": "certificate",
+    "ell_form": "secret { certificate { ... } }",
+    "proto_form": "Secret.tls_certificate",
+    "summary": "Short alias for `Secret.tls_certificate` (compiler accepts both `certificate` and `tls_certificate`)."
+  },
+  "secret.generic_secret": {
+    "id": "secret.generic_secret",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Flattens GenericSecret",
+    "ell_name": "generic_secret",
+    "summary": "Drops the intermediate [GenericSecret](proto:envoy.extensions.transport_sockets.tls.v3.GenericSecret) (`{ secret: DataSource }`) wrapper directly into `generic_secret = file(...)` / `inline(...)`.",
+    "path": [
+      {
+        "field": "generic_secret",
+        "type": "envoy.extensions.transport_sockets.tls.v3.GenericSecret"
+      },
+      {
+        "field": "secret",
+        "type": "envoy.config.core.v3.DataSource",
+        "target": true
+      }
+    ],
+    "example_yaml": "generic_secret:\n  secret:\n    filename: /etc/envoy/hmac.key"
+  },
+  "secret.session_ticket_key": {
+    "id": "secret.session_ticket_key",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Repeatable entry",
+    "ell_name": "key",
+    "ell_form": "key = file(...)",
+    "proto_form": "TlsSessionTicketKeys.keys[]",
+    "summary": "Singular repeatable attribute appending a [DataSource](proto:envoy.config.core.v3.DataSource) entry to `TlsSessionTicketKeys.keys`."
+  },
+  "secret.session_ticket_keys": {
+    "id": "secret.session_ticket_keys",
+    "kind": "flatten",
+    "tier": "B",
+    "badge": "Flattens keys[]",
+    "ell_name": "session_ticket_keys",
+    "summary": "Unwraps [TlsSessionTicketKeys](proto:envoy.extensions.transport_sockets.tls.v3.TlsSessionTicketKeys)`.keys[]` into repeated `key = file(...)` attributes (or list shorthand `session_ticket_keys = [file(...)]`).",
+    "path": [
+      {
+        "field": "session_ticket_keys",
+        "type": "envoy.extensions.transport_sockets.tls.v3.TlsSessionTicketKeys",
+        "target": true
+      },
+      {
+        "field": "keys[]",
+        "type": "envoy.config.core.v3.DataSource",
+        "note": "key = file(...)"
+      }
+    ]
+  },
+  "secret.validation": {
+    "id": "secret.validation",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Block alias",
+    "ell_name": "validation",
+    "ell_form": "secret { validation { ... } }",
+    "proto_form": "Secret.validation_context",
+    "summary": "Short alias for `Secret.validation_context` (compiler accepts both `validation` and `validation_context`)."
+  },
+  "tcp_proxy.weighted_cluster_item": {
+    "id": "tcp_proxy.weighted_cluster_item",
+    "kind": "flatten",
+    "tier": "A",
+    "badge": "Label promotion",
+    "ell_name": "cluster",
+    "ell_form": "cluster \"tcp_v1\" { weight = 50 }",
+    "proto_form": "TcpProxy.WeightedCluster.clusters[] { name, weight }",
+    "summary": "Promotes `ClusterWeight.name` into the block label and drops the intermediate `clusters` list wrapper."
+  },
+  "tcp_proxy.weighted_clusters": {
+    "id": "tcp_proxy.weighted_clusters",
+    "kind": "flatten",
+    "tier": "C",
+    "badge": "Flattens clusters[]",
+    "ell_name": "weighted_clusters",
+    "summary": "Drops the intermediate `clusters` list inside [TcpProxy.WeightedCluster](proto:envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy.WeightedCluster) and promotes each cluster's `name` into a `cluster \"<name>\" { weight = ... }` block label.",
+    "path": [
+      {
+        "field": "weighted_clusters",
+        "type": "envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy.WeightedCluster",
+        "target": true
+      },
+      {
+        "field": "clusters[]",
+        "type": "envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy.WeightedCluster.ClusterWeight",
+        "note": "cluster \"<name>\" { weight = N }"
+      }
+    ]
+  },
+  "tracing.random_sampling": {
+    "id": "tracing.random_sampling",
+    "kind": "flatten",
+    "tier": "A",
+    "badge": "Flattens Percent",
+    "ell_name": "random_sampling",
+    "ell_form": "random_sampling = 10",
+    "proto_form": "envoy.type.v3.Percent { value: 10.0 }",
+    "summary": "Unwraps [envoy.type.v3.Percent](proto:envoy.type.v3.Percent) into a bare numeric literal inside `tracing {}` (compiler also accepts object form `{ value = 10 }`).",
+    "path": [
+      {
+        "field": "random_sampling",
+        "type": "envoy.type.v3.Percent"
+      },
+      {
+        "field": "value",
+        "type": "envoy.type.v3.Percent",
+        "target": true
+      }
+    ]
+  },
+  "validation.match_san": {
+    "id": "validation.match_san",
+    "kind": "alias",
+    "tier": "A",
+    "badge": "Block alias",
+    "ell_name": "match_typed_subject_alt_name",
+    "ell_form": "match_typed_subject_alt_name { ... }",
+    "proto_form": "CertificateValidationContext.match_typed_subject_alt_names[]",
+    "summary": "Singular repeatable block form for `match_typed_subject_alt_names`."
+  },
+  "watched_directory.string": {
+    "id": "watched_directory.string",
+    "kind": "flatten",
+    "tier": "A",
+    "badge": "String shorthand",
+    "ell_name": "watched_directory",
+    "ell_form": "watched_directory = \"/etc/envoy/certs\"",
+    "proto_form": "WatchedDirectory { path: \"/etc/envoy/certs\" }",
+    "summary": "Flattens [WatchedDirectory](proto:envoy.config.core.v3.WatchedDirectory) to a plain path string when `path` is the sole populated field.",
+    "path": [
+      {
+        "field": "watched_directory",
+        "type": "envoy.config.core.v3.WatchedDirectory"
+      },
+      {
+        "field": "path",
+        "type": "envoy.config.core.v3.WatchedDirectory",
+        "target": true
+      }
+    ],
+    "fallback": "Falls back to block form `watched_directory { path = \"...\" }` if residuals or unknown wire bytes exist."
+  }
+}

@@ -1,9 +1,16 @@
-package protodocs
+// Package schemadiff computes Envoy xDS schema upgrade impact reports between
+// two protodocs.DocIndex baselines. It is used solely by build/upgrade tooling
+// (cmd/gen-protodocs --diff-from) and is kept out of the runtime ell binary.
+package schemadiff
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
+
+	"github.com/envoy-little-lang/ell/internal/protodocs"
+	"github.com/envoy-little-lang/ell/internal/schema"
 )
 
 // SchemaDiff captures the structured differences between two DocIndex baselines
@@ -62,12 +69,12 @@ type DiffOptions struct {
 }
 
 // DiffDocIndex computes a deterministic SchemaDiff from oldIdx to newIdx.
-func DiffDocIndex(oldIdx, newIdx *DocIndex, opts DiffOptions) *SchemaDiff {
+func DiffDocIndex(oldIdx, newIdx *protodocs.DocIndex, opts DiffOptions) *SchemaDiff {
 	if oldIdx == nil {
-		oldIdx = NewDocIndex()
+		oldIdx = protodocs.NewDocIndex()
 	}
 	if newIdx == nil {
-		newIdx = NewDocIndex()
+		newIdx = protodocs.NewDocIndex()
 	}
 
 	d := &SchemaDiff{
@@ -75,7 +82,6 @@ func DiffDocIndex(oldIdx, newIdx *DocIndex, opts DiffOptions) *SchemaDiff {
 		NewVersion: newIdx.EnvoyVersion,
 	}
 
-	// Messages & fields.
 	for name, nm := range newIdx.Messages {
 		om, existed := oldIdx.Messages[name]
 		if !existed || om == nil {
@@ -89,7 +95,7 @@ func DiffDocIndex(oldIdx, newIdx *DocIndex, opts DiffOptions) *SchemaDiff {
 			}
 			if nm != nil {
 				for fn, fd := range nm.Fields {
-					if fd != nil && isByteSizeCandidateField(fn, fd) {
+					if fd != nil && schema.IsByteSizeCandidateMeta(name, fn, fd.Type, fd.TypeRef) {
 						d.ByteSizeCandidates = append(d.ByteSizeCandidates, FieldChange{
 							Message: name, Field: fn, Type: fd.Type,
 						})
@@ -117,11 +123,14 @@ func DiffDocIndex(oldIdx, newIdx *DocIndex, opts DiffOptions) *SchemaDiff {
 				d.AddedFields = append(d.AddedFields, fc)
 				if opts.Tier1Messages[name] {
 					d.Tier1Impact = append(d.Tier1Impact, fmt.Sprintf("ADDED %s.%s (%s)", name, fn, nfd.Type))
-					if reserved := opts.ReservedTier1Keys[name]; reserved != nil && reserved[fn] {
-						d.ReservedCollisions = append(d.ReservedCollisions, fmt.Sprintf("%s.%s collides with reservedTier1Keys", name, fn))
+				}
+				if reserved := opts.ReservedTier1Keys[name]; reserved != nil && reserved[fn] {
+					d.ReservedCollisions = append(d.ReservedCollisions, fmt.Sprintf("%s.%s collides with reservedTier1Keys", name, fn))
+					if !opts.Tier1Messages[name] {
+						d.Tier1Impact = append(d.Tier1Impact, fmt.Sprintf("ADDED %s.%s (%s)", name, fn, nfd.Type))
 					}
 				}
-				if isByteSizeCandidateField(fn, nfd) {
+				if schema.IsByteSizeCandidateMeta(name, fn, nfd.Type, nfd.TypeRef) {
 					d.ByteSizeCandidates = append(d.ByteSizeCandidates, fc)
 				}
 				continue
@@ -162,7 +171,6 @@ func DiffDocIndex(oldIdx, newIdx *DocIndex, opts DiffOptions) *SchemaDiff {
 		}
 	}
 
-	// Enums & values.
 	for name, ne := range newIdx.Enums {
 		oe, existed := oldIdx.Enums[name]
 		if !existed || oe == nil {
@@ -189,88 +197,38 @@ func DiffDocIndex(oldIdx, newIdx *DocIndex, opts DiffOptions) *SchemaDiff {
 		}
 	}
 
-	// Deterministic sorting everywhere.
-	sort.Strings(d.AddedMessages)
-	sort.Strings(d.RemovedMessages)
-	sort.Strings(d.DeprecatedMessages)
-	sort.Strings(d.AddedEnums)
-	sort.Strings(d.RemovedEnums)
-	sort.Strings(d.AddedEnumValues)
-	sort.Strings(d.RemovedEnumValues)
-	sort.Strings(d.Tier1Impact)
-	sort.Strings(d.ReservedCollisions)
+	slices.Sort(d.AddedMessages)
+	slices.Sort(d.RemovedMessages)
+	slices.Sort(d.DeprecatedMessages)
+	slices.Sort(d.AddedEnums)
+	slices.Sort(d.RemovedEnums)
+	slices.Sort(d.AddedEnumValues)
+	slices.Sort(d.RemovedEnumValues)
+	slices.Sort(d.Tier1Impact)
+	slices.Sort(d.ReservedCollisions)
 
-	sortFieldChanges := func(s []FieldChange) {
-		sort.Slice(s, func(i, j int) bool {
-			if s[i].Message != s[j].Message {
-				return s[i].Message < s[j].Message
-			}
-			return s[i].Field < s[j].Field
-		})
+	cmpFieldChange := func(a, b FieldChange) int {
+		return cmp.Or(cmp.Compare(a.Message, b.Message), cmp.Compare(a.Field, b.Field))
 	}
-	sortFieldChanges(d.AddedFields)
-	sortFieldChanges(d.RemovedFields)
-	sortFieldChanges(d.DeprecatedFields)
-	sortFieldChanges(d.ByteSizeCandidates)
-	sort.Slice(d.TypeChanged, func(i, j int) bool {
-		if d.TypeChanged[i].Message != d.TypeChanged[j].Message {
-			return d.TypeChanged[i].Message < d.TypeChanged[j].Message
-		}
-		return d.TypeChanged[i].Field < d.TypeChanged[j].Field
+	slices.SortFunc(d.AddedFields, cmpFieldChange)
+	slices.SortFunc(d.RemovedFields, cmpFieldChange)
+	slices.SortFunc(d.DeprecatedFields, cmpFieldChange)
+	slices.SortFunc(d.ByteSizeCandidates, cmpFieldChange)
+	slices.SortFunc(d.TypeChanged, func(a, b FieldTypeChange) int {
+		return cmp.Or(cmp.Compare(a.Message, b.Message), cmp.Compare(a.Field, b.Field))
 	})
-	sort.Slice(d.NewExtensions, func(i, j int) bool {
-		return d.NewExtensions[i].Message < d.NewExtensions[j].Message
+	slices.SortFunc(d.NewExtensions, func(a, b ExtensionSummary) int {
+		return cmp.Compare(a.Message, b.Message)
 	})
 
 	return d
 }
 
-func isByteSizeCandidateField(fieldName string, fd *FieldDoc) bool {
-	if fd == nil || fieldName == "" {
-		return false
-	}
-	if strings.HasPrefix(fd.Type, "repeated ") || strings.HasPrefix(fd.Type, "map<") {
-		return false
-	}
-	isInt := false
-	switch fd.Type {
-	case "int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32", "fixed64", "sfixed32", "sfixed64":
-		isInt = true
-	default:
-		switch fd.TypeRef {
-		case "google.protobuf.UInt32Value", "google.protobuf.UInt64Value",
-			"google.protobuf.Int32Value", "google.protobuf.Int64Value":
-			isInt = true
-		}
-	}
-	if !isInt {
-		return false
-	}
-	// Already automatically handled by suffix rules or unit-excluded.
-	for _, suf := range []string{"_bytes", "_byte_size", "_kb", "_mb", "_gb", "_kib", "_mib", "_gib"} {
-		if strings.HasSuffix(fieldName, suf) {
-			return false
-		}
-	}
-	for _, kw := range []string{"size", "length", "limit", "buffer", "window"} {
-		if strings.Contains(fieldName, kw) {
-			return true
-		}
-	}
-	return false
-}
-
 // FormatMarkdown renders d as a concise, deterministic Markdown upgrade impact report.
 func (d *SchemaDiff) FormatMarkdown() string {
 	var b strings.Builder
-	oldV := d.OldVersion
-	if oldV == "" {
-		oldV = "(unknown)"
-	}
-	newV := d.NewVersion
-	if newV == "" {
-		newV = "(unknown)"
-	}
+	oldV := cmp.Or(d.OldVersion, "(unknown)")
+	newV := cmp.Or(d.NewVersion, "(unknown)")
 	fmt.Fprintf(&b, "# Envoy Schema Upgrade Report (%s -> %s)\n\n", oldV, newV)
 	fmt.Fprintf(&b, "## 1. Summary\n\n")
 	fmt.Fprintf(&b, "| Category | Added | Removed | Changed / Deprecated |\n")

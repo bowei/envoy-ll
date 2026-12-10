@@ -20,6 +20,76 @@ const (
 	wireTypeFixed32          int32 = 5
 )
 
+// ValidateFieldNumber checks whether num is a valid non-reserved protobuf field number.
+func ValidateFieldNumber(num int32) error {
+	if num < 1 || num > maxProtoFieldNumber || (num >= firstReservedFieldNumber && num <= lastReservedFieldNumber) {
+		return fmt.Errorf("UnknownField.Number (%d) is outside valid protobuf field number range", num)
+	}
+	return nil
+}
+
+// ValidateWireType checks whether wireType is a valid protobuf wire type (0, 1, 2, 3, or 5).
+func ValidateWireType(wireType int32) error {
+	switch wireType {
+	case wireTypeVarint, wireTypeFixed64, wireTypeBytes, wireTypeStartGroup, wireTypeFixed32:
+		return nil
+	default:
+		return fmt.Errorf("UnknownField.WireType (%d) is not a valid protobuf wire type (expected 0, 1, 2, 3, or 5)", wireType)
+	}
+}
+
+// ValidateHeader checks field number, wire type, and wire-type byte-length invariants on uf.
+func (uf UnknownField) ValidateHeader() error {
+	if err := ValidateFieldNumber(uf.Number); err != nil {
+		return err
+	}
+	switch uf.WireType {
+	case wireTypeVarint, wireTypeBytes, wireTypeStartGroup:
+		if len(uf.Data) == 0 {
+			return fmt.Errorf("UnknownField.Data must not be empty for wire_type %d", uf.WireType)
+		}
+	case wireTypeFixed64:
+		if len(uf.Data) != 8 {
+			return fmt.Errorf("UnknownField.Data must be exactly 8 bytes for wire_type 1 (fixed64), got %d", len(uf.Data))
+		}
+	case wireTypeFixed32:
+		if len(uf.Data) != 4 {
+			return fmt.Errorf("UnknownField.Data must be exactly 4 bytes for wire_type 5 (fixed32), got %d", len(uf.Data))
+		}
+	default:
+		return ValidateWireType(uf.WireType)
+	}
+	return nil
+}
+
+func spanOr(primary, fallback diag.Span) diag.Span {
+	if !primary.IsZero() {
+		return primary
+	}
+	return fallback
+}
+
+func countTrue(conds ...bool) int {
+	n := 0
+	for _, c := range conds {
+		if c {
+			n++
+		}
+	}
+	return n
+}
+
+func verifySlice[T any](v *verifier, items []*T, parentSpan diag.Span, basePath, typeName string, fn func(*T, string)) {
+	for i, item := range items {
+		elemPath := fmt.Sprintf("%s[%d]", basePath, i)
+		if item == nil {
+			v.err(codeInvalidIR, parentSpan, elemPath, "%s must not be nil", typeName)
+			continue
+		}
+		fn(item, elemPath)
+	}
+}
+
 // VerifyIR validates structural invariants across an entire IRDocument tree
 // (E2020 for invalid DurationValue range/sign, E2022 for structural IR violations).
 func VerifyIR(doc *IRDocument) []diag.Diagnostic {
@@ -31,14 +101,7 @@ func VerifyIR(doc *IRDocument) []diag.Diagnostic {
 	if doc.Bootstrap != nil {
 		v.verifyBootstrap(doc.Bootstrap, "bootstrap")
 	}
-	for i, res := range doc.Resources {
-		path := fmt.Sprintf("resources[%d]", i)
-		if res == nil {
-			v.err(codeInvalidIR, doc.Span, path, "ResourceNode must not be nil")
-			continue
-		}
-		v.verifyResource(res, path)
-	}
+	verifySlice(&v, doc.Resources, doc.Span, "resources", "ResourceNode", v.verifyResource)
 	diag.Sort(v.diags)
 	return v.diags
 }
@@ -61,18 +124,8 @@ func (v *verifier) verifyDuration(d *DurationValue, fallbackSpan diag.Span, path
 	if d == nil {
 		return
 	}
-	span := d.Span
-	if span.IsZero() {
-		span = fallbackSpan
-	}
-	if d.Seconds < minDurationSeconds || d.Seconds > maxDurationSeconds {
-		v.err(codeInvalidDuration, span, path, "DurationValue.Seconds (%d) out of protobuf Duration range [%d, %d]", d.Seconds, minDurationSeconds, maxDurationSeconds)
-	}
-	if d.Nanos < minDurationNanos || d.Nanos > maxDurationNanos {
-		v.err(codeInvalidDuration, span, path, "DurationValue.Nanos (%d) out of range [%d, %d]", d.Nanos, minDurationNanos, maxDurationNanos)
-	}
-	if (d.Seconds > 0 && d.Nanos < 0) || (d.Seconds < 0 && d.Nanos > 0) {
-		v.err(codeInvalidDuration, span, path, "DurationValue.Seconds (%d) and Nanos (%d) have opposite signs", d.Seconds, d.Nanos)
+	if err := d.Validate(); err != nil {
+		v.err(codeInvalidDuration, spanOr(d.Span, fallbackSpan), path, "%s", err.Error())
 	}
 }
 
@@ -89,32 +142,13 @@ func (v *verifier) verifyPassthrough(pt Passthrough, span diag.Span, path string
 }
 
 func (v *verifier) verifyUnknownField(uf UnknownField, span diag.Span, path string) {
-	if uf.Number < 1 || uf.Number > maxProtoFieldNumber || (uf.Number >= firstReservedFieldNumber && uf.Number <= lastReservedFieldNumber) {
-		v.err(codeInvalidIR, span, path, "UnknownField.Number (%d) is outside valid protobuf field number range", uf.Number)
-	}
-	switch uf.WireType {
-	case wireTypeVarint, wireTypeBytes, wireTypeStartGroup:
-		if len(uf.Data) == 0 {
-			v.err(codeInvalidIR, span, path, "UnknownField.Data must not be empty for wire_type %d", uf.WireType)
-		}
-	case wireTypeFixed64:
-		if len(uf.Data) != 8 {
-			v.err(codeInvalidIR, span, path, "UnknownField.Data must be exactly 8 bytes for wire_type 1 (fixed64), got %d", len(uf.Data))
-		}
-	case wireTypeFixed32:
-		if len(uf.Data) != 4 {
-			v.err(codeInvalidIR, span, path, "UnknownField.Data must be exactly 4 bytes for wire_type 5 (fixed32), got %d", len(uf.Data))
-		}
-	default:
-		v.err(codeInvalidIR, span, path, "UnknownField.WireType (%d) is not a valid protobuf wire type (expected 0, 1, 2, 3, or 5)", uf.WireType)
+	if err := uf.ValidateHeader(); err != nil {
+		v.err(codeInvalidIR, span, path, "%s", err.Error())
 	}
 }
 
 func (v *verifier) verifyFieldEntry(fe FieldEntry, fallbackSpan diag.Span, path string) {
-	span := fe.Span
-	if span.IsZero() {
-		span = fallbackSpan
-	}
+	span := spanOr(fe.Span, fallbackSpan)
 	if fe.Name == "" {
 		v.err(codeInvalidIR, span, path, "FieldEntry.Name must not be empty")
 	}
@@ -132,7 +166,6 @@ func (v *verifier) verifyValue(val Value, fallbackSpan diag.Span, path string) {
 	}
 	switch x := val.(type) {
 	case *StringValue, *IntValue, *UintValue, *FloatValue, *BoolValue, *NullValue, *ByteSizeValue:
-		// Always structurally valid (non-nil concrete pointer checked below if typed-nil).
 		if isTypedNilValue(val) {
 			v.err(codeInvalidIR, fallbackSpan, path, "Value holds typed nil pointer %T", val)
 		}
@@ -142,11 +175,7 @@ func (v *verifier) verifyValue(val Value, fallbackSpan diag.Span, path string) {
 			return
 		}
 		if !x.IsExplicitNumber && x.Name == "" {
-			span := x.Span
-			if span.IsZero() {
-				span = fallbackSpan
-			}
-			v.err(codeInvalidIR, span, path, "EnumValue must set Name when IsExplicitNumber is false")
+			v.err(codeInvalidIR, spanOr(x.Span, fallbackSpan), path, "EnumValue must set Name when IsExplicitNumber is false")
 		}
 	case *DurationValue:
 		if x == nil {
@@ -159,12 +188,8 @@ func (v *verifier) verifyValue(val Value, fallbackSpan diag.Span, path string) {
 			v.err(codeInvalidIR, fallbackSpan, path, "DataSourceValue must not be nil")
 			return
 		}
-		span := x.Span
-		if span.IsZero() {
-			span = fallbackSpan
-		}
 		if x.Source == nil {
-			v.err(codeInvalidIR, span, path, "DataSourceValue.Source must not be nil")
+			v.err(codeInvalidIR, spanOr(x.Span, fallbackSpan), path, "DataSourceValue.Source must not be nil")
 			return
 		}
 		v.verifyDataSource(x.Source, path)
@@ -181,10 +206,7 @@ func (v *verifier) verifyValue(val Value, fallbackSpan diag.Span, path string) {
 			v.err(codeInvalidIR, fallbackSpan, path, "ListValue must not be nil")
 			return
 		}
-		span := x.Span
-		if span.IsZero() {
-			span = fallbackSpan
-		}
+		span := spanOr(x.Span, fallbackSpan)
 		for i, elem := range x.Elements {
 			v.verifyValue(elem, span, fmt.Sprintf("%s[%d]", path, i))
 		}
@@ -193,10 +215,7 @@ func (v *verifier) verifyValue(val Value, fallbackSpan diag.Span, path string) {
 			v.err(codeInvalidIR, fallbackSpan, path, "ObjectValue must not be nil")
 			return
 		}
-		span := x.Span
-		if span.IsZero() {
-			span = fallbackSpan
-		}
+		span := spanOr(x.Span, fallbackSpan)
 		for i, entry := range x.Entries {
 			v.verifyFieldEntry(entry, span, fmt.Sprintf("%s.%s", path, entryOrIdx(entry.Name, i)))
 		}
@@ -205,12 +224,8 @@ func (v *verifier) verifyValue(val Value, fallbackSpan diag.Span, path string) {
 			v.err(codeInvalidIR, fallbackSpan, path, "TypedMessageValue must not be nil")
 			return
 		}
-		span := x.Span
-		if span.IsZero() {
-			span = fallbackSpan
-		}
 		if x.Message == nil {
-			v.err(codeInvalidIR, span, path, "TypedMessageValue.Message must not be nil")
+			v.err(codeInvalidIR, spanOr(x.Span, fallbackSpan), path, "TypedMessageValue.Message must not be nil")
 			return
 		}
 		v.verifyTypedMessage(x.Message, path)
@@ -219,12 +234,8 @@ func (v *verifier) verifyValue(val Value, fallbackSpan diag.Span, path string) {
 			v.err(codeInvalidIR, fallbackSpan, path, "RawExtensionValue must not be nil")
 			return
 		}
-		span := x.Span
-		if span.IsZero() {
-			span = fallbackSpan
-		}
 		if x.Extension == nil {
-			v.err(codeInvalidIR, span, path, "RawExtensionValue.Extension must not be nil")
+			v.err(codeInvalidIR, spanOr(x.Span, fallbackSpan), path, "RawExtensionValue.Extension must not be nil")
 			return
 		}
 		v.verifyRawExtension(x.Extension, path)
@@ -298,11 +309,7 @@ func (v *verifier) verifyRawExtension(ext *RawExtension, path string) {
 	}
 }
 
-func (v *verifier) verifyNamedExtension(ne *NamedExtension, fallbackSpan diag.Span, path string) {
-	if ne == nil {
-		v.err(codeInvalidIR, fallbackSpan, path, "NamedExtension must not be nil")
-		return
-	}
+func (v *verifier) verifyNamedExtension(ne *NamedExtension, path string) {
 	if ne.Typed != nil && ne.Raw != nil {
 		v.err(codeInvalidIR, ne.Span, path, "NamedExtension %q cannot populate both Typed and Raw", ne.Key)
 	}
@@ -380,12 +387,8 @@ func (v *verifier) verifyBootstrap(b *BootstrapNode, path string) {
 	if b.LayeredRuntime != nil {
 		v.verifyTypedMessage(b.LayeredRuntime, path+".layered_runtime")
 	}
-	for i, sink := range b.StatsSinks {
-		v.verifyGenericExtension(sink, b.Span, fmt.Sprintf("%s.stats_sinks[%d]", path, i))
-	}
-	for i, ext := range b.BootstrapExtensions {
-		v.verifyGenericExtension(ext, b.Span, fmt.Sprintf("%s.bootstrap_extensions[%d]", path, i))
-	}
+	verifySlice(v, b.StatsSinks, b.Span, path+".stats_sinks", "GenericExtensionSpec", v.verifyGenericExtension)
+	verifySlice(v, b.BootstrapExtensions, b.Span, path+".bootstrap_extensions", "GenericExtensionSpec", v.verifyGenericExtension)
 	if b.OverloadManager != nil {
 		v.verifyTypedMessage(b.OverloadManager, path+".overload_manager")
 	}
@@ -406,9 +409,7 @@ func (v *verifier) verifyAdmin(a *AdminSpec, path string) {
 	if a.Address != nil {
 		v.verifyAddress(a.Address, path+".address")
 	}
-	for i, al := range a.AccessLogs {
-		v.verifyAccessLog(al, a.Span, fmt.Sprintf("%s.access_log[%d]", path, i))
-	}
+	verifySlice(v, a.AccessLogs, a.Span, path+".access_log", "AccessLogSpec", v.verifyAccessLog)
 	v.verifyPassthrough(a.Passthrough, a.Span, path)
 }
 
@@ -425,11 +426,7 @@ func (v *verifier) verifyDynamicResources(dr *DynamicResourcesSpec, path string)
 	v.verifyPassthrough(dr.Passthrough, dr.Span, path)
 }
 
-func (v *verifier) verifyGenericExtension(ge *GenericExtensionSpec, fallbackSpan diag.Span, path string) {
-	if ge == nil {
-		v.err(codeInvalidIR, fallbackSpan, path, "GenericExtensionSpec must not be nil")
-		return
-	}
+func (v *verifier) verifyGenericExtension(ge *GenericExtensionSpec, path string) {
 	if ge.Typed != nil && ge.Raw != nil {
 		v.err(codeInvalidIR, ge.Span, path, "GenericExtensionSpec %q cannot populate both Typed and Raw", ge.Name)
 	}
@@ -488,13 +485,9 @@ func (v *verifier) verifyHeaderMutations(hm *HeaderMutationsSpec, path string) {
 	if hm == nil {
 		return
 	}
-	for i, opt := range hm.Options {
-		if opt == nil {
-			v.err(codeInvalidIR, hm.Span, fmt.Sprintf("%s.options[%d]", path, i), "HeaderValueOptionSpec must not be nil")
-			continue
-		}
-		v.verifyPassthrough(opt.Passthrough, opt.Span, fmt.Sprintf("%s.options[%d]", path, i))
-	}
+	verifySlice(v, hm.Options, hm.Span, path+".options", "HeaderValueOptionSpec", func(opt *HeaderValueOptionSpec, p string) {
+		v.verifyPassthrough(opt.Passthrough, opt.Span, p)
+	})
 	v.verifyPassthrough(hm.Passthrough, hm.Span, path)
 }
 
@@ -502,48 +495,22 @@ func (v *verifier) verifyListener(l *ListenerSpec, path string) {
 	if l.Address != nil {
 		v.verifyAddress(l.Address, path+".address")
 	}
-	for i, addr := range l.AdditionalAddresses {
-		if addr == nil {
-			v.err(codeInvalidIR, l.Span, fmt.Sprintf("%s.additional_addresses[%d]", path, i), "AddressSpec must not be nil")
-			continue
-		}
-		v.verifyAddress(addr, fmt.Sprintf("%s.additional_addresses[%d]", path, i))
-	}
+	verifySlice(v, l.AdditionalAddresses, l.Span, path+".additional_addresses", "AddressSpec", v.verifyAddress)
 	if l.InternalListener != nil {
 		v.verifyPassthrough(l.InternalListener.Passthrough, l.InternalListener.Span, path+".internal_listener")
 	}
 	v.verifyDuration(l.ListenerFiltersTimeout, l.Span, path+".listener_filters_timeout")
-	for i, al := range l.AccessLogs {
-		v.verifyAccessLog(al, l.Span, fmt.Sprintf("%s.access_log[%d]", path, i))
-	}
-	for i, lf := range l.ListenerFilters {
-		v.verifyListenerFilter(lf, l.Span, fmt.Sprintf("%s.listener_filters[%d]", path, i))
-	}
-	for i, fc := range l.FilterChains {
-		v.verifyFilterChain(fc, l.Span, fmt.Sprintf("%s.filter_chains[%d]", path, i))
-	}
+	verifySlice(v, l.AccessLogs, l.Span, path+".access_log", "AccessLogSpec", v.verifyAccessLog)
+	verifySlice(v, l.ListenerFilters, l.Span, path+".listener_filters", "ListenerFilterSpec", v.verifyListenerFilter)
+	verifySlice(v, l.FilterChains, l.Span, path+".filter_chains", "FilterChainSpec", v.verifyFilterChain)
 	if l.DefaultFilterChain != nil {
-		v.verifyFilterChain(l.DefaultFilterChain, l.Span, path+".default_filter_chain")
+		v.verifyFilterChain(l.DefaultFilterChain, path+".default_filter_chain")
 	}
 	v.verifyPassthrough(l.Passthrough, l.Span, path)
 }
 
-func (v *verifier) verifyListenerFilter(lf *ListenerFilterSpec, fallbackSpan diag.Span, path string) {
-	if lf == nil {
-		v.err(codeInvalidIR, fallbackSpan, path, "ListenerFilterSpec must not be nil")
-		return
-	}
-	setCount := 0
-	if lf.HasEmptyConfig {
-		setCount++
-	}
-	if lf.Typed != nil {
-		setCount++
-	}
-	if lf.Raw != nil {
-		setCount++
-	}
-	if setCount > 1 {
+func (v *verifier) verifyListenerFilter(lf *ListenerFilterSpec, path string) {
+	if countTrue(lf.HasEmptyConfig, lf.Typed != nil, lf.Raw != nil) > 1 {
 		v.err(codeInvalidIR, lf.Span, path, "ListenerFilterSpec can set at most one of HasEmptyConfig, Typed, Raw")
 	}
 	if lf.Typed != nil {
@@ -558,53 +525,26 @@ func (v *verifier) verifyListenerFilter(lf *ListenerFilterSpec, fallbackSpan dia
 	v.verifyPassthrough(lf.Passthrough, lf.Span, path)
 }
 
-func (v *verifier) verifyFilterChain(fc *FilterChainSpec, fallbackSpan diag.Span, path string) {
-	if fc == nil {
-		v.err(codeInvalidIR, fallbackSpan, path, "FilterChainSpec must not be nil")
-		return
-	}
+func (v *verifier) verifyFilterChain(fc *FilterChainSpec, path string) {
 	if fc.Match != nil {
 		v.verifyFilterChainMatch(fc.Match, path+".filter_chain_match")
 	}
 	if fc.TransportSocket != nil {
 		v.verifyTransportSocket(fc.TransportSocket, path+".transport_socket")
 	}
-	for i, nf := range fc.Filters {
-		v.verifyNetworkFilter(nf, fc.Span, fmt.Sprintf("%s.filters[%d]", path, i))
-	}
+	verifySlice(v, fc.Filters, fc.Span, path+".filters", "NetworkFilterSpec", v.verifyNetworkFilter)
 	v.verifyPassthrough(fc.Passthrough, fc.Span, path)
 }
 
 func (v *verifier) verifyFilterChainMatch(m *FilterChainMatchSpec, path string) {
-	for i, cr := range m.PrefixRanges {
-		if cr == nil {
-			v.err(codeInvalidIR, m.Span, fmt.Sprintf("%s.prefix_ranges[%d]", path, i), "CidrRangeSpec must not be nil")
-			continue
-		}
-		v.verifyPassthrough(cr.Passthrough, cr.Span, fmt.Sprintf("%s.prefix_ranges[%d]", path, i))
-	}
-	for i, cr := range m.SourcePrefixRanges {
-		if cr == nil {
-			v.err(codeInvalidIR, m.Span, fmt.Sprintf("%s.source_prefix_ranges[%d]", path, i), "CidrRangeSpec must not be nil")
-			continue
-		}
-		v.verifyPassthrough(cr.Passthrough, cr.Span, fmt.Sprintf("%s.source_prefix_ranges[%d]", path, i))
-	}
+	verifyCidr := func(cr *CidrRangeSpec, p string) { v.verifyPassthrough(cr.Passthrough, cr.Span, p) }
+	verifySlice(v, m.PrefixRanges, m.Span, path+".prefix_ranges", "CidrRangeSpec", verifyCidr)
+	verifySlice(v, m.SourcePrefixRanges, m.Span, path+".source_prefix_ranges", "CidrRangeSpec", verifyCidr)
 	v.verifyPassthrough(m.Passthrough, m.Span, path)
 }
 
 func (v *verifier) verifyTransportSocket(ts *TransportSocketSpec, path string) {
-	setCount := 0
-	if ts.TLS != nil {
-		setCount++
-	}
-	if ts.Typed != nil {
-		setCount++
-	}
-	if ts.Raw != nil {
-		setCount++
-	}
-	if setCount > 1 {
+	if countTrue(ts.TLS != nil, ts.Typed != nil, ts.Raw != nil) > 1 {
 		v.err(codeInvalidIR, ts.Span, path, "TransportSocketSpec can set at most one of TLS, Typed, Raw")
 	}
 	if ts.TLS != nil {
@@ -620,31 +560,11 @@ func (v *verifier) verifyTransportSocket(ts *TransportSocketSpec, path string) {
 }
 
 func (v *verifier) verifyTlsContext(tc *TlsContextSpec, path string) {
-	for i, cert := range tc.Certificates {
-		if cert == nil {
-			v.err(codeInvalidIR, tc.Span, fmt.Sprintf("%s.certificates[%d]", path, i), "TlsCertificateSpec must not be nil")
-			continue
-		}
-		v.verifyTlsCertificate(cert, fmt.Sprintf("%s.certificates[%d]", path, i))
-	}
-	for i, ref := range tc.CertificateSDS {
-		if ref == nil {
-			v.err(codeInvalidIR, tc.Span, fmt.Sprintf("%s.certificate_sds[%d]", path, i), "SDSRefValue must not be nil")
-			continue
-		}
-		v.verifyValue(ref, tc.Span, fmt.Sprintf("%s.certificate_sds[%d]", path, i))
-	}
-	valCount := 0
-	if tc.Validation != nil {
-		valCount++
-	}
-	if tc.ValidationSDS != nil {
-		valCount++
-	}
-	if tc.CombinedValidation != nil {
-		valCount++
-	}
-	if valCount > 1 {
+	verifySlice(v, tc.Certificates, tc.Span, path+".certificates", "TlsCertificateSpec", v.verifyTlsCertificate)
+	verifySlice(v, tc.CertificateSDS, tc.Span, path+".certificate_sds", "SDSRefValue", func(ref *SDSRefValue, p string) {
+		v.verifyValue(ref, tc.Span, p)
+	})
+	if countTrue(tc.Validation != nil, tc.ValidationSDS != nil, tc.CombinedValidation != nil) > 1 {
 		v.err(codeInvalidIR, tc.Span, path, "TlsContextSpec can populate at most one of Validation, ValidationSDS, CombinedValidation")
 	}
 	if tc.Validation != nil {
@@ -680,24 +600,14 @@ func (v *verifier) verifyTlsCertificate(c *TlsCertificateSpec, path string) {
 func (v *verifier) verifyValidationContext(vc *ValidationContextSpec, path string) {
 	v.verifyDataSource(vc.TrustedCA, path+".trusted_ca")
 	v.verifyDataSource(vc.CRL, path+".crl")
-	for i, san := range vc.MatchTypedSubjectAltNames {
-		if san == nil {
-			v.err(codeInvalidIR, vc.Span, fmt.Sprintf("%s.match_typed_subject_alt_names[%d]", path, i), "TypedMessage must not be nil")
-			continue
-		}
-		v.verifyTypedMessage(san, fmt.Sprintf("%s.match_typed_subject_alt_names[%d]", path, i))
-	}
+	verifySlice(v, vc.MatchTypedSubjectAltNames, vc.Span, path+".match_typed_subject_alt_names", "TypedMessage", v.verifyTypedMessage)
 	if vc.WatchedDirectory != nil {
 		v.verifyTypedMessage(vc.WatchedDirectory, path+".watched_directory")
 	}
 	v.verifyPassthrough(vc.Passthrough, vc.Span, path)
 }
 
-func (v *verifier) verifyNetworkFilter(nf *NetworkFilterSpec, fallbackSpan diag.Span, path string) {
-	if nf == nil {
-		v.err(codeInvalidIR, fallbackSpan, path, "NetworkFilterSpec must not be nil")
-		return
-	}
+func (v *verifier) verifyNetworkFilter(nf *NetworkFilterSpec, path string) {
 	switch nf.Kind {
 	case NetworkFilterHCM:
 		if nf.HCM == nil {
@@ -751,27 +661,17 @@ func (v *verifier) verifyHCM(hcm *HttpConnectionManagerSpec, path string) {
 		}
 		v.verifyPassthrough(hcm.RDS.Passthrough, hcm.RDS.Span, path+".rds")
 	}
-	for i, al := range hcm.AccessLogs {
-		v.verifyAccessLog(al, hcm.Span, fmt.Sprintf("%s.access_log[%d]", path, i))
-	}
-	for i, hf := range hcm.HttpFilters {
-		v.verifyHttpFilter(hf, hcm.Span, fmt.Sprintf("%s.http_filters[%d]", path, i))
-	}
+	verifySlice(v, hcm.AccessLogs, hcm.Span, path+".access_log", "AccessLogSpec", v.verifyAccessLog)
+	verifySlice(v, hcm.HttpFilters, hcm.Span, path+".http_filters", "HttpFilterSpec", v.verifyHttpFilter)
 	v.verifyDuration(hcm.StreamIdleTimeout, hcm.Span, path+".stream_idle_timeout")
 	v.verifyDuration(hcm.RequestTimeout, hcm.Span, path+".request_timeout")
 	v.verifyDuration(hcm.RequestHeadersTimeout, hcm.Span, path+".request_headers_timeout")
 	v.verifyDuration(hcm.DrainTimeout, hcm.Span, path+".drain_timeout")
 	v.verifyDuration(hcm.DelayedCloseTimeout, hcm.Span, path+".delayed_close_timeout")
-	for i, uc := range hcm.UpgradeConfigs {
-		if uc == nil {
-			v.err(codeInvalidIR, hcm.Span, fmt.Sprintf("%s.upgrade_configs[%d]", path, i), "UpgradeConfigSpec must not be nil")
-			continue
-		}
-		for j, hf := range uc.Filters {
-			v.verifyHttpFilter(hf, uc.Span, fmt.Sprintf("%s.upgrade_configs[%d].filters[%d]", path, i, j))
-		}
-		v.verifyPassthrough(uc.Passthrough, uc.Span, fmt.Sprintf("%s.upgrade_configs[%d]", path, i))
-	}
+	verifySlice(v, hcm.UpgradeConfigs, hcm.Span, path+".upgrade_configs", "UpgradeConfigSpec", func(uc *UpgradeConfigSpec, p string) {
+		verifySlice(v, uc.Filters, uc.Span, p+".filters", "HttpFilterSpec", v.verifyHttpFilter)
+		v.verifyPassthrough(uc.Passthrough, uc.Span, p)
+	})
 	if hcm.CommonHttpProtocolOptions != nil {
 		v.verifyTypedMessage(hcm.CommonHttpProtocolOptions, path+".common_http_protocol_options")
 	}
@@ -780,18 +680,14 @@ func (v *verifier) verifyHCM(hcm *HttpConnectionManagerSpec, path string) {
 	}
 	if hcm.Tracing != nil {
 		if hcm.Tracing.Provider != nil {
-			v.verifyGenericExtension(hcm.Tracing.Provider, hcm.Tracing.Span, path+".tracing.provider")
+			v.verifyGenericExtension(hcm.Tracing.Provider, path+".tracing.provider")
 		}
 		v.verifyPassthrough(hcm.Tracing.Passthrough, hcm.Tracing.Span, path+".tracing")
 	}
 	v.verifyPassthrough(hcm.Passthrough, hcm.Span, path)
 }
 
-func (v *verifier) verifyAccessLog(al *AccessLogSpec, fallbackSpan diag.Span, path string) {
-	if al == nil {
-		v.err(codeInvalidIR, fallbackSpan, path, "AccessLogSpec must not be nil")
-		return
-	}
+func (v *verifier) verifyAccessLog(al *AccessLogSpec, path string) {
 	if al.Typed != nil && al.Raw != nil {
 		v.err(codeInvalidIR, al.Span, path, "AccessLogSpec cannot populate both Typed and Raw")
 	}
@@ -813,22 +709,8 @@ func (v *verifier) verifyAccessLog(al *AccessLogSpec, fallbackSpan diag.Span, pa
 	v.verifyPassthrough(al.Passthrough, al.Span, path)
 }
 
-func (v *verifier) verifyHttpFilter(hf *HttpFilterSpec, fallbackSpan diag.Span, path string) {
-	if hf == nil {
-		v.err(codeInvalidIR, fallbackSpan, path, "HttpFilterSpec must not be nil")
-		return
-	}
-	setCount := 0
-	if hf.HasEmptyConfig {
-		setCount++
-	}
-	if hf.Typed != nil {
-		setCount++
-	}
-	if hf.Raw != nil {
-		setCount++
-	}
-	if setCount > 1 {
+func (v *verifier) verifyHttpFilter(hf *HttpFilterSpec, path string) {
+	if countTrue(hf.HasEmptyConfig, hf.Typed != nil, hf.Raw != nil) > 1 {
 		v.err(codeInvalidIR, hf.Span, path, "HttpFilterSpec can set at most one of HasEmptyConfig, Typed, Raw")
 	}
 	if hf.Typed != nil {
@@ -844,13 +726,9 @@ func (v *verifier) verifyTcpProxy(tp *TcpProxySpec, path string) {
 	if tp.Cluster != "" && len(tp.WeightedClusters) > 0 {
 		v.err(codeInvalidIR, tp.Span, path, "TcpProxySpec cannot populate both Cluster and WeightedClusters")
 	}
-	for i, wc := range tp.WeightedClusters {
-		v.verifyWeightedCluster(wc, tp.Span, fmt.Sprintf("%s.weighted_clusters[%d]", path, i))
-	}
+	verifySlice(v, tp.WeightedClusters, tp.Span, path+".weighted_clusters", "WeightedClusterSpec", v.verifyWeightedCluster)
 	v.verifyDuration(tp.IdleTimeout, tp.Span, path+".idle_timeout")
-	for i, al := range tp.AccessLogs {
-		v.verifyAccessLog(al, tp.Span, fmt.Sprintf("%s.access_log[%d]", path, i))
-	}
+	verifySlice(v, tp.AccessLogs, tp.Span, path+".access_log", "AccessLogSpec", v.verifyAccessLog)
 	if tp.TunnelingConfig != nil {
 		v.verifyHeaderMutations(tp.TunnelingConfig.HeadersToAdd, path+".tunneling_config.headers_to_add")
 		v.verifyPassthrough(tp.TunnelingConfig.Passthrough, tp.TunnelingConfig.Span, path+".tunneling_config")
@@ -859,38 +737,24 @@ func (v *verifier) verifyTcpProxy(tp *TcpProxySpec, path string) {
 }
 
 func (v *verifier) verifyRouteConfig(rc *RouteConfigSpec, path string) {
-	for i, vh := range rc.VirtualHosts {
-		v.verifyVirtualHost(vh, rc.Span, fmt.Sprintf("%s.virtual_hosts[%d]", path, i))
-	}
+	verifySlice(v, rc.VirtualHosts, rc.Span, path+".virtual_hosts", "VirtualHostSpec", v.verifyVirtualHost)
 	v.verifyHeaderMutations(rc.RequestHeaders, path+".request_headers")
 	v.verifyHeaderMutations(rc.ResponseHeaders, path+".response_headers")
 	v.verifyPassthrough(rc.Passthrough, rc.Span, path)
 }
 
-func (v *verifier) verifyVirtualHost(vh *VirtualHostSpec, fallbackSpan diag.Span, path string) {
-	if vh == nil {
-		v.err(codeInvalidIR, fallbackSpan, path, "VirtualHostSpec must not be nil")
-		return
-	}
-	for i, r := range vh.Routes {
-		v.verifyRoute(r, vh.Span, fmt.Sprintf("%s.routes[%d]", path, i))
-	}
+func (v *verifier) verifyVirtualHost(vh *VirtualHostSpec, path string) {
+	verifySlice(v, vh.Routes, vh.Span, path+".routes", "RouteSpec", v.verifyRoute)
 	v.verifyHeaderMutations(vh.RequestHeaders, path+".request_headers")
 	v.verifyHeaderMutations(vh.ResponseHeaders, path+".response_headers")
 	if vh.RetryPolicy != nil {
 		v.verifyRetryPolicy(vh.RetryPolicy, path+".retry_policy")
 	}
-	for i, ext := range vh.TypedPerFilterConfig {
-		v.verifyNamedExtension(ext, vh.Span, fmt.Sprintf("%s.typed_per_filter_config[%d]", path, i))
-	}
+	verifySlice(v, vh.TypedPerFilterConfig, vh.Span, path+".typed_per_filter_config", "NamedExtension", v.verifyNamedExtension)
 	v.verifyPassthrough(vh.Passthrough, vh.Span, path)
 }
 
-func (v *verifier) verifyRoute(r *RouteSpec, fallbackSpan diag.Span, path string) {
-	if r == nil {
-		v.err(codeInvalidIR, fallbackSpan, path, "RouteSpec must not be nil")
-		return
-	}
+func (v *verifier) verifyRoute(r *RouteSpec, path string) {
 	if r.Match != nil {
 		v.verifyRouteMatch(r.Match, path+".match")
 	}
@@ -935,9 +799,7 @@ func (v *verifier) verifyRoute(r *RouteSpec, fallbackSpan diag.Span, path string
 	}
 	v.verifyHeaderMutations(r.RequestHeaders, path+".request_headers")
 	v.verifyHeaderMutations(r.ResponseHeaders, path+".response_headers")
-	for i, ext := range r.TypedPerFilterConfig {
-		v.verifyNamedExtension(ext, r.Span, fmt.Sprintf("%s.typed_per_filter_config[%d]", path, i))
-	}
+	verifySlice(v, r.TypedPerFilterConfig, r.Span, path+".typed_per_filter_config", "NamedExtension", v.verifyNamedExtension)
 	if r.Metadata != nil {
 		v.verifyValue(r.Metadata, r.Span, path+".metadata")
 	}
@@ -958,20 +820,8 @@ func (v *verifier) verifyRouteMatch(m *RouteMatchSpec, path string) {
 	default:
 		v.err(codeInvalidIR, m.Span, path, "RouteMatchSpec.PathKind (%d) is invalid", m.PathKind)
 	}
-	for i, h := range m.Headers {
-		if h == nil {
-			v.err(codeInvalidIR, m.Span, fmt.Sprintf("%s.headers[%d]", path, i), "HeaderMatcher TypedMessage must not be nil")
-			continue
-		}
-		v.verifyTypedMessage(h, fmt.Sprintf("%s.headers[%d]", path, i))
-	}
-	for i, qp := range m.QueryParams {
-		if qp == nil {
-			v.err(codeInvalidIR, m.Span, fmt.Sprintf("%s.query_parameters[%d]", path, i), "QueryParameterMatcher TypedMessage must not be nil")
-			continue
-		}
-		v.verifyTypedMessage(qp, fmt.Sprintf("%s.query_parameters[%d]", path, i))
-	}
+	verifySlice(v, m.Headers, m.Span, path+".headers", "HeaderMatcher TypedMessage", v.verifyTypedMessage)
+	verifySlice(v, m.QueryParams, m.Span, path+".query_parameters", "QueryParameterMatcher TypedMessage", v.verifyTypedMessage)
 	if m.Grpc != nil {
 		v.verifyPassthrough(m.Grpc.Passthrough, m.Grpc.Span, path+".grpc")
 	}
@@ -979,50 +829,28 @@ func (v *verifier) verifyRouteMatch(m *RouteMatchSpec, path string) {
 }
 
 func (v *verifier) verifyForwardAction(fa *ForwardActionSpec, path string) {
-	setCount := 0
-	if fa.Cluster != "" {
-		setCount++
-	}
-	if fa.ClusterHeader != "" {
-		setCount++
-	}
-	if len(fa.WeightedClusters) > 0 {
-		setCount++
-	}
-	if setCount > 1 {
+	if countTrue(fa.Cluster != "", fa.ClusterHeader != "", len(fa.WeightedClusters) > 0) > 1 {
 		v.err(codeInvalidIR, fa.Span, path, "ForwardActionSpec can set at most one of Cluster, ClusterHeader, WeightedClusters")
 	}
-	for i, wc := range fa.WeightedClusters {
-		v.verifyWeightedCluster(wc, fa.Span, fmt.Sprintf("%s.weighted_clusters[%d]", path, i))
-	}
+	verifySlice(v, fa.WeightedClusters, fa.Span, path+".weighted_clusters", "WeightedClusterSpec", v.verifyWeightedCluster)
 	v.verifyDuration(fa.Timeout, fa.Span, path+".timeout")
 	v.verifyDuration(fa.IdleTimeout, fa.Span, path+".idle_timeout")
 	if fa.RetryPolicy != nil {
 		v.verifyRetryPolicy(fa.RetryPolicy, path+".retry_policy")
 	}
-	for i, uc := range fa.UpgradeConfigs {
-		if uc == nil {
-			v.err(codeInvalidIR, fa.Span, fmt.Sprintf("%s.upgrade_configs[%d]", path, i), "RouteUpgradeConfigSpec must not be nil")
-			continue
-		}
+	verifySlice(v, fa.UpgradeConfigs, fa.Span, path+".upgrade_configs", "RouteUpgradeConfigSpec", func(uc *RouteUpgradeConfigSpec, p string) {
 		if uc.ConnectConfig != nil {
-			v.verifyPassthrough(uc.ConnectConfig.Passthrough, uc.ConnectConfig.Span, fmt.Sprintf("%s.upgrade_configs[%d].connect_config", path, i))
+			v.verifyPassthrough(uc.ConnectConfig.Passthrough, uc.ConnectConfig.Span, p+".connect_config")
 		}
-		v.verifyPassthrough(uc.Passthrough, uc.Span, fmt.Sprintf("%s.upgrade_configs[%d]", path, i))
-	}
+		v.verifyPassthrough(uc.Passthrough, uc.Span, p)
+	})
 	v.verifyPassthrough(fa.Passthrough, fa.Span, path)
 }
 
-func (v *verifier) verifyWeightedCluster(wc *WeightedClusterSpec, fallbackSpan diag.Span, path string) {
-	if wc == nil {
-		v.err(codeInvalidIR, fallbackSpan, path, "WeightedClusterSpec must not be nil")
-		return
-	}
+func (v *verifier) verifyWeightedCluster(wc *WeightedClusterSpec, path string) {
 	v.verifyHeaderMutations(wc.RequestHeaders, path+".request_headers")
 	v.verifyHeaderMutations(wc.ResponseHeaders, path+".response_headers")
-	for i, ext := range wc.TypedPerFilterConfig {
-		v.verifyNamedExtension(ext, wc.Span, fmt.Sprintf("%s.typed_per_filter_config[%d]", path, i))
-	}
+	verifySlice(v, wc.TypedPerFilterConfig, wc.Span, path+".typed_per_filter_config", "NamedExtension", v.verifyNamedExtension)
 	v.verifyPassthrough(wc.Passthrough, wc.Span, path)
 }
 
@@ -1040,13 +868,9 @@ func (v *verifier) verifyCluster(c *ClusterSpec, path string) {
 	}
 	v.verifyDuration(c.ConnectTimeout, c.Span, path+".connect_timeout")
 	if c.CircuitBreakers != nil {
-		for i, th := range c.CircuitBreakers.Thresholds {
-			if th == nil {
-				v.err(codeInvalidIR, c.CircuitBreakers.Span, fmt.Sprintf("%s.circuit_breakers.thresholds[%d]", path, i), "CircuitBreakerThresholdSpec must not be nil")
-				continue
-			}
-			v.verifyPassthrough(th.Passthrough, th.Span, fmt.Sprintf("%s.circuit_breakers.thresholds[%d]", path, i))
-		}
+		verifySlice(v, c.CircuitBreakers.Thresholds, c.CircuitBreakers.Span, path+".circuit_breakers.thresholds", "CircuitBreakerThresholdSpec", func(th *CircuitBreakerThresholdSpec, p string) {
+			v.verifyPassthrough(th.Passthrough, th.Span, p)
+		})
 		v.verifyPassthrough(c.CircuitBreakers.Passthrough, c.CircuitBreakers.Span, path+".circuit_breakers")
 	}
 	if c.OutlierDetection != nil {
@@ -1055,9 +879,7 @@ func (v *verifier) verifyCluster(c *ClusterSpec, path string) {
 		v.verifyDuration(od.BaseEjectionTime, od.Span, path+".outlier_detection.base_ejection_time")
 		v.verifyPassthrough(od.Passthrough, od.Span, path+".outlier_detection")
 	}
-	for i, hc := range c.HealthChecks {
-		v.verifyHealthCheck(hc, c.Span, fmt.Sprintf("%s.health_checks[%d]", path, i))
-	}
+	verifySlice(v, c.HealthChecks, c.Span, path+".health_checks", "HealthCheckSpec", v.verifyHealthCheck)
 	if c.TransportSocket != nil {
 		v.verifyTransportSocket(c.TransportSocket, path+".transport_socket")
 	}
@@ -1076,18 +898,12 @@ func (v *verifier) verifyCluster(c *ClusterSpec, path string) {
 	if c.UpstreamProtocolOptions != nil {
 		v.verifyTypedMessage(c.UpstreamProtocolOptions, path+".typed_extension_protocol_options")
 	}
-	for i, po := range c.ProtocolOptions {
-		v.verifyNamedExtension(po, c.Span, fmt.Sprintf("%s.protocol_options[%d]", path, i))
-	}
+	verifySlice(v, c.ProtocolOptions, c.Span, path+".protocol_options", "NamedExtension", v.verifyNamedExtension)
 	v.verifyDuration(c.DnsRefreshRate, c.Span, path+".dns_refresh_rate")
 	v.verifyPassthrough(c.Passthrough, c.Span, path)
 }
 
-func (v *verifier) verifyHealthCheck(hc *HealthCheckSpec, fallbackSpan diag.Span, path string) {
-	if hc == nil {
-		v.err(codeInvalidIR, fallbackSpan, path, "HealthCheckSpec must not be nil")
-		return
-	}
+func (v *verifier) verifyHealthCheck(hc *HealthCheckSpec, path string) {
 	v.verifyDuration(hc.Timeout, hc.Span, path+".timeout")
 	v.verifyDuration(hc.Interval, hc.Span, path+".interval")
 	v.verifyDuration(hc.InitialJitter, hc.Span, path+".initial_jitter")
@@ -1132,26 +948,16 @@ func (v *verifier) verifyHealthCheck(hc *HealthCheckSpec, fallbackSpan diag.Span
 	}
 
 	if hc.HTTP != nil {
-		for i, r := range hc.HTTP.ExpectedStatuses {
-			if r == nil {
-				v.err(codeInvalidIR, hc.HTTP.Span, fmt.Sprintf("%s.http_health_check.expected_statuses[%d]", path, i), "Int64RangeSpec must not be nil")
-				continue
-			}
-			v.verifyPassthrough(r.Passthrough, r.Span, fmt.Sprintf("%s.http_health_check.expected_statuses[%d]", path, i))
-		}
+		verifySlice(v, hc.HTTP.ExpectedStatuses, hc.HTTP.Span, path+".http_health_check.expected_statuses", "Int64RangeSpec", func(r *Int64RangeSpec, p string) {
+			v.verifyPassthrough(r.Passthrough, r.Span, p)
+		})
 		v.verifyPassthrough(hc.HTTP.Passthrough, hc.HTTP.Span, path+".http_health_check")
 	}
 	if hc.TCP != nil {
 		if hc.TCP.Send != nil {
 			v.verifyHealthCheckPayload(hc.TCP.Send, path+".tcp_health_check.send")
 		}
-		for i, p := range hc.TCP.Receive {
-			if p == nil {
-				v.err(codeInvalidIR, hc.TCP.Span, fmt.Sprintf("%s.tcp_health_check.receive[%d]", path, i), "HealthCheckPayloadSpec must not be nil")
-				continue
-			}
-			v.verifyHealthCheckPayload(p, fmt.Sprintf("%s.tcp_health_check.receive[%d]", path, i))
-		}
+		verifySlice(v, hc.TCP.Receive, hc.TCP.Span, path+".tcp_health_check.receive", "HealthCheckPayloadSpec", v.verifyHealthCheckPayload)
 		v.verifyPassthrough(hc.TCP.Passthrough, hc.TCP.Span, path+".tcp_health_check")
 	}
 	if hc.GRPC != nil {
@@ -1171,18 +977,8 @@ func (v *verifier) verifyHealthCheckPayload(p *HealthCheckPayloadSpec, path stri
 }
 
 func (v *verifier) verifyEndpoints(e *EndpointsSpec, path string) {
-	for i, loc := range e.Localities {
-		if loc == nil {
-			v.err(codeInvalidIR, e.Span, fmt.Sprintf("%s.endpoints[%d]", path, i), "LocalityEndpointsSpec must not be nil")
-			continue
-		}
-		locPath := fmt.Sprintf("%s.endpoints[%d]", path, i)
-		for j, ep := range loc.Endpoints {
-			if ep == nil {
-				v.err(codeInvalidIR, loc.Span, fmt.Sprintf("%s.lb_endpoints[%d]", locPath, j), "EndpointSpec must not be nil")
-				continue
-			}
-			epPath := fmt.Sprintf("%s.lb_endpoints[%d]", locPath, j)
+	verifySlice(v, e.Localities, e.Span, path+".endpoints", "LocalityEndpointsSpec", func(loc *LocalityEndpointsSpec, locPath string) {
+		verifySlice(v, loc.Endpoints, loc.Span, locPath+".lb_endpoints", "EndpointSpec", func(ep *EndpointSpec, epPath string) {
 			if ep.Address != nil {
 				v.verifyAddress(ep.Address, epPath+".address")
 			}
@@ -1190,9 +986,9 @@ func (v *verifier) verifyEndpoints(e *EndpointsSpec, path string) {
 				v.verifyValue(ep.Metadata, ep.Span, epPath+".metadata")
 			}
 			v.verifyPassthrough(ep.Passthrough, ep.Span, epPath)
-		}
+		})
 		v.verifyPassthrough(loc.Passthrough, loc.Span, locPath)
-	}
+	})
 	if e.Policy != nil {
 		v.verifyTypedMessage(e.Policy, path+".policy")
 	}
@@ -1239,13 +1035,7 @@ func (v *verifier) verifySecret(s *SecretSpec, path string) {
 	if s.ValidationContext != nil {
 		v.verifyValidationContext(s.ValidationContext, path+".validation_context")
 	}
-	for i, key := range s.SessionTicketKeys {
-		if key == nil {
-			v.err(codeInvalidIR, s.Span, fmt.Sprintf("%s.session_ticket_keys[%d]", path, i), "DataSource must not be nil")
-			continue
-		}
-		v.verifyDataSource(key, fmt.Sprintf("%s.session_ticket_keys[%d]", path, i))
-	}
+	verifySlice(v, s.SessionTicketKeys, s.Span, path+".session_ticket_keys", "DataSource", v.verifyDataSource)
 	if s.GenericSecret != nil {
 		v.verifyDataSource(s.GenericSecret, path+".generic_secret")
 	}

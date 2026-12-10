@@ -181,8 +181,12 @@ func CompareEnvelopes(left, right []*schema.XDSMessage, opts CompareOptions) (*E
 		c.leftOv = lIdx
 		c.rightOv = rIdx
 
+		lNil := lEnv == nil || lEnv.Message == nil
+		rNil := rEnv == nil || rEnv.Message == nil
 		switch {
-		case !hasLeft && hasRight:
+		case lNil && rNil:
+			// Both absent/nil: equal unless either carries orphaned overlays (checked below).
+		case lNil:
 			c.addDiff(DiffEntry{
 				Path:     rootDisplay,
 				Kind:     DiffMissingLeft,
@@ -190,7 +194,7 @@ func CompareEnvelopes(left, right []*schema.XDSMessage, opts CompareOptions) (*E
 				Right:    summarizeEnvelope(rEnv),
 				Severity: diag.SeverityError,
 			})
-		case hasLeft && !hasRight:
+		case rNil:
 			c.addDiff(DiffEntry{
 				Path:     rootDisplay,
 				Kind:     DiffMissingRight,
@@ -199,45 +203,20 @@ func CompareEnvelopes(left, right []*schema.XDSMessage, opts CompareOptions) (*E
 				Severity: diag.SeverityError,
 			})
 		default:
-			lNil := lEnv == nil || lEnv.Message == nil
-			rNil := rEnv == nil || rEnv.Message == nil
-			switch {
-			case lNil && rNil:
-				// Both nil: equal unless either carries orphaned overlays (checked below).
-			case lNil && !rNil:
+			lMsg := lEnv.Message.ProtoReflect()
+			rMsg := rEnv.Message.ProtoReflect()
+			lName := lMsg.Descriptor().FullName()
+			rName := rMsg.Descriptor().FullName()
+			if lName != rName {
 				c.addDiff(DiffEntry{
 					Path:     rootDisplay,
-					Kind:     DiffMissingLeft,
-					Left:     "<unset>",
-					Right:    summarizeEnvelope(rEnv),
+					Kind:     DiffTypeChanged,
+					Left:     string(lName),
+					Right:    string(rName),
 					Severity: diag.SeverityError,
 				})
-			case !lNil && rNil:
-				c.addDiff(DiffEntry{
-					Path:     rootDisplay,
-					Kind:     DiffMissingRight,
-					Left:     summarizeEnvelope(lEnv),
-					Right:    "<unset>",
-					Severity: diag.SeverityError,
-				})
-			default:
-				lMsg := lEnv.Message.ProtoReflect()
-				rMsg := rEnv.Message.ProtoReflect()
-				lName := lMsg.Descriptor().FullName()
-				rName := rMsg.Descriptor().FullName()
-				if lName != rName {
-					c.addDiff(DiffEntry{
-						Path:     rootDisplay,
-						Kind:     DiffTypeChanged,
-						Left:     string(lName),
-						Right:    string(rName),
-						Severity: diag.SeverityError,
-					})
-				} else {
-					if err := c.compareMessage(lMsg, rMsg, rootDisplay, "", "", 0); err != nil {
-						return nil, err
-					}
-				}
+			} else if err := c.compareMessage(lMsg, rMsg, rootDisplay, "", "", 0); err != nil {
+				return nil, err
 			}
 		}
 
@@ -375,18 +354,10 @@ func (c *comparator) buildReport(envelopeCount int) *EquivalenceReport {
 		}
 	}
 
-	var diffs []DiffEntry
-	if len(c.diffs) > 0 {
-		diffs = c.diffs
-	}
-	var diags []diag.Diagnostic
-	if len(c.diags) > 0 {
-		diags = c.diags
-	}
 	return &EquivalenceReport{
 		Equivalent:  equivalent,
-		Differences: diffs,
-		Diagnostics: diags,
+		Differences: c.diffs,
+		Diagnostics: c.diags,
 		Summary:     summary,
 	}
 }
@@ -413,26 +384,46 @@ func (c *comparator) compareMessage(
 	fullName := md.FullName()
 
 	// Dispatch well-known types & google.protobuf.Any (Rules 4, 8, 9).
+	var bodyErr error
 	switch fullName {
 	case "google.protobuf.Any":
 		return c.compareAny(left, right, displayPath, leftRelPath, rightRelPath, depth)
 	case "google.protobuf.Duration":
-		return c.compareDuration(left, right, displayPath)
+		bodyErr = c.compareDurationBody(left, right, displayPath)
 	case "google.protobuf.Timestamp":
-		return c.compareTimestamp(left, right, displayPath)
+		bodyErr = c.compareTimestampBody(left, right, displayPath)
 	case "google.protobuf.Struct":
-		return c.compareStruct(left, right, displayPath, leftRelPath, rightRelPath, depth)
+		bodyErr = c.compareStructBody(left, right, displayPath, leftRelPath, rightRelPath, depth)
 	case "google.protobuf.Value":
-		return c.compareStructValue(left, right, displayPath, leftRelPath, rightRelPath, depth)
-	case "google.protobuf.ListValue":
-		return c.compareListValue(left, right, displayPath, leftRelPath, rightRelPath, depth)
-	case "google.protobuf.FieldMask":
-		return c.compareFieldMask(left, right, displayPath, leftRelPath, rightRelPath, depth)
+		bodyErr = c.compareStructValueBody(left, right, displayPath, leftRelPath, rightRelPath, depth)
+	case "google.protobuf.ListValue", "google.protobuf.FieldMask":
+		bodyErr = c.compareSingleListWKTBody(left, right, displayPath, leftRelPath, rightRelPath, depth)
+	default:
+		if isWrapperType(fullName) {
+			c.compareWrapperScalar(left, right, displayPath)
+		} else {
+			bodyErr = c.compareGeneralMessageBody(left, right, md, displayPath, leftRelPath, rightRelPath, depth)
+		}
 	}
-	if isWrapperType(fullName) {
-		return c.compareWrapperMessages(left, right, displayPath)
+	if bodyErr != nil {
+		return bodyErr
 	}
 
+	// Rule 10: Unknown wire fields.
+	if c.opts.CheckUnknownFields {
+		if err := c.compareUnknownFields(left.GetUnknown(), right.GetUnknown(), displayPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *comparator) compareGeneralMessageBody(
+	left, right protoreflect.Message,
+	md protoreflect.MessageDescriptor,
+	displayPath, leftRelPath, rightRelPath string,
+	depth int,
+) error {
 	fields := getSortedFields(md)
 	var seenOneofs map[int]bool
 
@@ -482,17 +473,7 @@ func (c *comparator) compareMessage(
 	}
 
 	// Compare any populated proto2/proto3 extension fields in ascending field-number order.
-	if err := c.compareExtensions(left, right, displayPath, leftRelPath, rightRelPath, depth); err != nil {
-		return err
-	}
-
-	// Rule 10: Unknown wire fields.
-	if c.opts.CheckUnknownFields {
-		if err := c.compareUnknownFields(left.GetUnknown(), right.GetUnknown(), displayPath); err != nil {
-			return err
-		}
-	}
-	return nil
+	return c.compareExtensions(left, right, displayPath, leftRelPath, rightRelPath, depth)
 }
 
 func (c *comparator) compareRealOneof(
@@ -942,35 +923,32 @@ func (c *comparator) compareListField(
 	return nil
 }
 
-func (c *comparator) isListPermutation(
-	fd protoreflect.FieldDescriptor,
-	lList, rList protoreflect.List,
-	leftRelPath, rightRelPath string,
-	depth int,
+// isPermutation checks whether two equal-length sequences are exact multiset
+// permutations by bucketing elements via structural hash and verifying 1-to-1
+// semantic equality within each bucket.
+func isPermutation(
+	n int,
+	hashLeft, hashRight func(i int) (structHash, error),
+	eq func(li, ri int) (bool, error),
 ) (bool, error) {
-	n := lList.Len()
 	lBuckets := make(map[structHash][]int, n)
 	rBuckets := make(map[structHash][]int, n)
-
 	for i := 0; i < n; i++ {
-		lh, err := hashListElement(fd, lList.Get(i), c.leftOv, joinIndex(leftRelPath, i), c.opts, depth)
+		lh, err := hashLeft(i)
 		if err != nil {
 			return false, err
 		}
 		lBuckets[lh] = append(lBuckets[lh], i)
 
-		rh, err := hashListElement(fd, rList.Get(i), c.rightOv, joinIndex(rightRelPath, i), c.opts, depth)
+		rh, err := hashRight(i)
 		if err != nil {
 			return false, err
 		}
 		rBuckets[rh] = append(rBuckets[rh], i)
 	}
-
 	if len(lBuckets) != len(rBuckets) {
 		return false, nil
 	}
-
-	isMsg := fd.Kind() == protoreflect.MessageKind || fd.Kind() == protoreflect.GroupKind
 	for h, lIdxs := range lBuckets {
 		rIdxs := rBuckets[h]
 		if len(lIdxs) != len(rIdxs) {
@@ -983,23 +961,11 @@ func (c *comparator) isListPermutation(
 				if used[j] {
 					continue
 				}
-				var eq bool
-				var err error
-				if isMsg {
-					eq, err = c.messagesEqualSilent(
-						lList.Get(li).Message(),
-						rList.Get(ri).Message(),
-						joinIndex(leftRelPath, li),
-						joinIndex(rightRelPath, ri),
-						depth,
-					)
-				} else {
-					eq = scalarsEqual(fd, lList.Get(li), rList.Get(ri))
-				}
+				same, err := eq(li, ri)
 				if err != nil {
 					return false, err
 				}
-				if eq {
+				if same {
 					used[j] = true
 					matched = true
 					break
@@ -1011,6 +977,36 @@ func (c *comparator) isListPermutation(
 		}
 	}
 	return true, nil
+}
+
+func (c *comparator) isListPermutation(
+	fd protoreflect.FieldDescriptor,
+	lList, rList protoreflect.List,
+	leftRelPath, rightRelPath string,
+	depth int,
+) (bool, error) {
+	isMsg := fd.Kind() == protoreflect.MessageKind || fd.Kind() == protoreflect.GroupKind
+	return isPermutation(
+		lList.Len(),
+		func(i int) (structHash, error) {
+			return hashListElement(fd, lList.Get(i), c.leftOv, joinIndex(leftRelPath, i), c.opts, depth)
+		},
+		func(i int) (structHash, error) {
+			return hashListElement(fd, rList.Get(i), c.rightOv, joinIndex(rightRelPath, i), c.opts, depth)
+		},
+		func(li, ri int) (bool, error) {
+			if isMsg {
+				return c.messagesEqualSilent(
+					lList.Get(li).Message(),
+					rList.Get(ri).Message(),
+					joinIndex(leftRelPath, li),
+					joinIndex(rightRelPath, ri),
+					depth,
+				)
+			}
+			return scalarsEqual(fd, lList.Get(li), rList.Get(ri)), nil
+		},
+	)
 }
 
 func (c *comparator) messagesEqualSilent(

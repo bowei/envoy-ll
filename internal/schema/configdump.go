@@ -1,10 +1,11 @@
 package schema
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	adminv3 "github.com/envoyproxy/go-control-plane/envoy/admin/v3"
@@ -38,16 +39,170 @@ type staticHashKey struct {
 	hash string
 }
 
-type inlineStaticKey struct {
-	kind string
-	name string
-	hash string
+type configDumpExtractor struct {
+	reg             *SchemaRegistry
+	rawOverlays     []UnregisteredAnyOverlay
+	seenStaticNamed map[staticNamedKey]bool
+	seenStaticHash  map[staticHashKey]bool
+	seenInlineHash  map[staticHashKey]bool
+	resources       []extractedResource
+	diags           []diag.Diagnostic
+}
+
+func (x *configDumpExtractor) addResource(msg proto.Message, overlays []UnregisteredAnyOverlay) extractedResource {
+	sortOverlays(overlays)
+	er := extractedResource{
+		env: &XDSMessage{
+			Message:          msg,
+			UnregisteredAnys: overlays,
+		},
+		priority: ResourceKindPriority(msg),
+		name:     ExtractResourceName(msg),
+		hash:     canonicalContentHash(msg, overlays),
+	}
+	x.resources = append(x.resources, er)
+	return er
+}
+
+func (x *configDumpExtractor) recordStatic(kind, name, hash string) {
+	if name != "" {
+		x.seenStaticNamed[staticNamedKey{kind: kind, name: name}] = true
+	}
+	x.seenStaticHash[staticHashKey{kind: kind, hash: hash}] = true
+}
+
+func (x *configDumpExtractor) addDiag(code string, sev diag.Severity, path, format string, args ...any) {
+	x.diags = append(x.diags, diag.Diagnostic{
+		Code:      code,
+		Severity:  sev,
+		Message:   fmt.Sprintf(format, args...),
+		ProtoPath: path,
+	})
+}
+
+func (x *configDumpExtractor) skipState(cond bool, path, format string, args ...any) {
+	if cond {
+		x.addDiag("I2002", diag.SeverityInfo, path, format, args...)
+	}
+}
+
+func (x *configDumpExtractor) promoteBootstrap(bcd *adminv3.BootstrapConfigDump, cfgIdx int) *XDSMessage {
+	bootPrefix := fmt.Sprintf("configs[%d].bootstrap", cfgIdx)
+	boot := proto.Clone(bcd.GetBootstrap()).(*bootstrapv3.Bootstrap)
+
+	if sr := boot.GetStaticResources(); sr != nil {
+		for j, l := range sr.GetListeners() {
+			if l == nil {
+				continue
+			}
+			lPrefix := fmt.Sprintf("%s.static_resources.listeners[%d]", bootPrefix, j)
+			er := x.addResource(l, rebaseOverlays(x.rawOverlays, lPrefix))
+			x.recordStatic("listener", er.name, er.hash)
+			x.collectInlineRouteConfigs(l, lPrefix)
+		}
+
+		for j, c := range sr.GetClusters() {
+			if c == nil {
+				continue
+			}
+			cPrefix := fmt.Sprintf("%s.static_resources.clusters[%d]", bootPrefix, j)
+			er := x.addResource(c, rebaseOverlays(x.rawOverlays, cPrefix))
+			x.recordStatic("cluster", er.name, er.hash)
+			if cla := c.GetLoadAssignment(); cla != nil {
+				claPrefix := cPrefix + ".load_assignment"
+				claHash := canonicalContentHash(cla, rebaseOverlays(x.rawOverlays, claPrefix))
+				x.seenInlineHash[staticHashKey{kind: "endpoints", hash: claHash}] = true
+			}
+		}
+
+		for j, s := range sr.GetSecrets() {
+			if s == nil {
+				continue
+			}
+			sPrefix := fmt.Sprintf("%s.static_resources.secrets[%d]", bootPrefix, j)
+			er := x.addResource(s, rebaseOverlays(x.rawOverlays, sPrefix))
+			x.recordStatic("secret", er.name, er.hash)
+		}
+
+		// Clear promoted static_resources collections; drop static_resources
+		// altogether if no other fields or unknown fields remain on it.
+		sr.Listeners = nil
+		sr.Clusters = nil
+		sr.Secrets = nil
+		if !hasAnyPopulatedFields(sr.ProtoReflect()) {
+			boot.StaticResources = nil
+		}
+	}
+
+	bootOverlays := rebaseOverlaysExcluding(x.rawOverlays, bootPrefix, []string{
+		"static_resources.listeners[",
+		"static_resources.clusters[",
+		"static_resources.secrets[",
+	})
+	return &XDSMessage{
+		Message:          boot,
+		UnregisteredAnys: bootOverlays,
+	}
+}
+
+type staticExtractSpec struct {
+	kind             string
+	display          string
+	unpackLabel      string
+	fallbackName     string
+	dupNamedSuffix   string
+	dupUnnamedSuffix string
+	inlineDupNote    string
+}
+
+func (x *configDumpExtractor) extractStaticAny(anyMsg *anypb.Any, path string, spec staticExtractSpec) {
+	if anyMsg == nil {
+		return
+	}
+	msg, err := UnpackAny(anyMsg, x.reg)
+	if err != nil {
+		x.addDiag("E2017", diag.SeverityError, path, "failed to unpack %s: %v", spec.unpackLabel, err)
+		return
+	}
+	ov := rebaseOverlays(x.rawOverlays, path)
+	name := ExtractResourceName(msg)
+	if name == "" {
+		name = spec.fallbackName
+	}
+	hash := canonicalContentHash(msg, ov)
+
+	if spec.inlineDupNote != "" && x.seenInlineHash[staticHashKey{kind: spec.kind, hash: hash}] {
+		x.addDiag("W2004", diag.SeverityWarning, path, "duplicate inline static %s %q skipped (%s)", spec.display, name, spec.inlineDupNote)
+		return
+	}
+	if name != "" && x.seenStaticNamed[staticNamedKey{kind: spec.kind, name: name}] {
+		x.addDiag("W2004", diag.SeverityWarning, path, "duplicate static %s %q skipped%s", spec.display, name, spec.dupNamedSuffix)
+		return
+	}
+	if name == "" && x.seenStaticHash[staticHashKey{kind: spec.kind, hash: hash}] {
+		x.addDiag("W2004", diag.SeverityWarning, path, "duplicate unnamed static %s skipped%s", spec.display, spec.dupUnnamedSuffix)
+		return
+	}
+	x.recordStatic(spec.kind, name, hash)
+	x.addResource(msg, ov)
+}
+
+func (x *configDumpExtractor) extractDynamicAny(anyMsg *anypb.Any, path, unpackLabel string) {
+	if anyMsg == nil {
+		return
+	}
+	msg, err := UnpackAny(anyMsg, x.reg)
+	if err != nil {
+		x.addDiag("E2017", diag.SeverityError, path, "failed to unpack %s: %v", unpackLabel, err)
+		return
+	}
+	x.addResource(msg, rebaseOverlays(x.rawOverlays, path))
 }
 
 // ExtractConfigDumpEnvelopes is the sole wire-level extractor for Envoy Admin
 // envoy.admin.v3.ConfigDump payloads (§2.4.6). It performs three-way static
 // deduplication (named via BootstrapConfigDump, unnamed via canonical content
-// hash, and inline static routes/endpoints via seenInlineStatic), skips
+// hash, and inline static routes/endpoints via canonical content hash), skips
 // warming/draining/error states (I2002), rebases UnregisteredAnyOverlay paths
 // relative to each extracted envelope root, and emits the canonical normalized
 // projection:
@@ -61,7 +216,13 @@ func ExtractConfigDumpEnvelopes(cd *adminv3.ConfigDump, rawOverlays []Unregister
 		return nil, []diag.Diagnostic{diag.Errorf("E2001", diag.Span{}, "nil SchemaRegistry passed to ExtractConfigDumpEnvelopes")}
 	}
 
-	var diags []diag.Diagnostic
+	x := &configDumpExtractor{
+		reg:             reg,
+		rawOverlays:     rawOverlays,
+		seenStaticNamed: make(map[staticNamedKey]bool),
+		seenStaticHash:  make(map[staticHashKey]bool),
+		seenInlineHash:  make(map[staticHashKey]bool),
+	}
 
 	// Unpack all ConfigDump entries first while preserving their configs[i] index.
 	type unpackedDump struct {
@@ -73,132 +234,26 @@ func ExtractConfigDumpEnvelopes(cd *adminv3.ConfigDump, rawOverlays []Unregister
 		if cfgAny == nil {
 			continue
 		}
-		m, err := unpackAnyWithRegistry(cfgAny, reg)
+		m, err := UnpackAny(cfgAny, reg)
 		if err != nil {
-			diags = append(diags, diag.Diagnostic{
-				Code:      "E2017",
-				Severity:  diag.SeverityError,
-				Message:   fmt.Sprintf("failed to unpack ConfigDump entry configs[%d] (%s): %v", i, cfgAny.GetTypeUrl(), err),
-				ProtoPath: fmt.Sprintf("configs[%d]", i),
-			})
+			x.addDiag("E2017", diag.SeverityError, fmt.Sprintf("configs[%d]", i), "failed to unpack ConfigDump entry configs[%d] (%s): %v", i, cfgAny.GetTypeUrl(), err)
 			continue
 		}
 		dumps = append(dumps, unpackedDump{index: i, msg: m})
 	}
-	if diag.HasErrors(diags) {
-		diag.Sort(diags)
-		return nil, diags
+	if diag.HasErrors(x.diags) {
+		diag.Sort(x.diags)
+		return nil, x.diags
 	}
-
-	seenStaticNamed := make(map[staticNamedKey]bool)
-	seenStaticHash := make(map[staticHashKey]bool)
-	seenInlineStatic := make(map[inlineStaticKey]bool)
-	seenInlineHashOnly := make(map[staticHashKey]bool)
 
 	var bootstrapEnv *XDSMessage
-	var resources []extractedResource
-
-	addResource := func(msg proto.Message, overlays []UnregisteredAnyOverlay) extractedResource {
-		sortOverlays(overlays)
-		env := &XDSMessage{
-			Message:          msg,
-			UnregisteredAnys: overlays,
-		}
-		er := extractedResource{
-			env:      env,
-			priority: resourceKindPriority(msg),
-			name:     extractResourceName(msg),
-			hash:     canonicalContentHash(msg, overlays),
-		}
-		resources = append(resources, er)
-		return er
-	}
 
 	// Pass 1: Process BootstrapConfigDump first so Bootstrap.static_resources is
 	// authoritative for named, unnamed, and inline static deduplication.
 	if opts.IncludeStatic {
 		for _, d := range dumps {
-			bcd, ok := d.msg.(*adminv3.BootstrapConfigDump)
-			if !ok || bcd.GetBootstrap() == nil {
-				continue
-			}
-
-			bootPrefix := fmt.Sprintf("configs[%d].bootstrap", d.index)
-			boot := proto.Clone(bcd.GetBootstrap()).(*bootstrapv3.Bootstrap)
-
-			if sr := boot.GetStaticResources(); sr != nil {
-				// Promote static listeners.
-				for j, l := range sr.GetListeners() {
-					if l == nil {
-						continue
-					}
-					lPrefix := fmt.Sprintf("%s.static_resources.listeners[%d]", bootPrefix, j)
-					lOverlays := rebaseOverlays(rawOverlays, lPrefix)
-					er := addResource(l, lOverlays)
-					if er.name != "" {
-						seenStaticNamed[staticNamedKey{kind: "listener", name: er.name}] = true
-					}
-					seenStaticHash[staticHashKey{kind: "listener", hash: er.hash}] = true
-
-					// Inspect inline route_config inside HttpConnectionManager filters.
-					collectInlineRouteConfigs(l, lPrefix, rawOverlays, reg, seenInlineStatic, seenInlineHashOnly)
-				}
-
-				// Promote static clusters.
-				for j, c := range sr.GetClusters() {
-					if c == nil {
-						continue
-					}
-					cPrefix := fmt.Sprintf("%s.static_resources.clusters[%d]", bootPrefix, j)
-					cOverlays := rebaseOverlays(rawOverlays, cPrefix)
-					er := addResource(c, cOverlays)
-					if er.name != "" {
-						seenStaticNamed[staticNamedKey{kind: "cluster", name: er.name}] = true
-					}
-					seenStaticHash[staticHashKey{kind: "cluster", hash: er.hash}] = true
-
-					// Inspect inline load_assignment.
-					if cla := c.GetLoadAssignment(); cla != nil {
-						claPrefix := cPrefix + ".load_assignment"
-						claOverlays := rebaseOverlays(rawOverlays, claPrefix)
-						claHash := canonicalContentHash(cla, claOverlays)
-						seenInlineStatic[inlineStaticKey{kind: "endpoints", name: cla.GetClusterName(), hash: claHash}] = true
-						seenInlineHashOnly[staticHashKey{kind: "endpoints", hash: claHash}] = true
-					}
-				}
-
-				// Promote static secrets.
-				for j, s := range sr.GetSecrets() {
-					if s == nil {
-						continue
-					}
-					sPrefix := fmt.Sprintf("%s.static_resources.secrets[%d]", bootPrefix, j)
-					sOverlays := rebaseOverlays(rawOverlays, sPrefix)
-					er := addResource(s, sOverlays)
-					if er.name != "" {
-						seenStaticNamed[staticNamedKey{kind: "secret", name: er.name}] = true
-					}
-					seenStaticHash[staticHashKey{kind: "secret", hash: er.hash}] = true
-				}
-
-				// Clear promoted static_resources collections; drop static_resources
-				// altogether if no other fields or unknown fields remain on it.
-				sr.Listeners = nil
-				sr.Clusters = nil
-				sr.Secrets = nil
-				if !hasAnyPopulatedFields(sr.ProtoReflect()) {
-					boot.StaticResources = nil
-				}
-			}
-
-			bootOverlays := rebaseOverlaysExcluding(rawOverlays, bootPrefix, []string{
-				"static_resources.listeners[",
-				"static_resources.clusters[",
-				"static_resources.secrets[",
-			})
-			bootstrapEnv = &XDSMessage{
-				Message:          boot,
-				UnregisteredAnys: bootOverlays,
+			if bcd, ok := d.msg.(*adminv3.BootstrapConfigDump); ok && bcd.GetBootstrap() != nil {
+				bootstrapEnv = x.promoteBootstrap(bcd, d.index)
 			}
 		}
 	}
@@ -213,46 +268,16 @@ func ExtractConfigDumpEnvelopes(cd *adminv3.ConfigDump, rawOverlays []Unregister
 		case *adminv3.ListenersConfigDump:
 			if opts.IncludeStatic {
 				for j, sl := range dump.GetStaticListeners() {
-					if sl == nil || sl.GetListener() == nil {
+					if sl == nil {
 						continue
 					}
-					p := fmt.Sprintf("%s.static_listeners[%d].listener", cfgPrefix, j)
-					msg, err := unpackAnyWithRegistry(sl.GetListener(), reg)
-					if err != nil {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "E2017",
-							Severity:  diag.SeverityError,
-							Message:   fmt.Sprintf("failed to unpack static listener: %v", err),
-							ProtoPath: p,
-						})
-						continue
-					}
-					ov := rebaseOverlays(rawOverlays, p)
-					name := extractResourceName(msg)
-					hash := canonicalContentHash(msg, ov)
-					if name != "" && seenStaticNamed[staticNamedKey{kind: "listener", name: name}] {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "W2004",
-							Severity:  diag.SeverityWarning,
-							Message:   fmt.Sprintf("duplicate static listener %q skipped (Bootstrap static_resources is authoritative)", name),
-							ProtoPath: p,
-						})
-						continue
-					}
-					if name == "" && seenStaticHash[staticHashKey{kind: "listener", hash: hash}] {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "W2004",
-							Severity:  diag.SeverityWarning,
-							Message:   "duplicate unnamed static listener skipped (matched canonical content hash)",
-							ProtoPath: p,
-						})
-						continue
-					}
-					if name != "" {
-						seenStaticNamed[staticNamedKey{kind: "listener", name: name}] = true
-					}
-					seenStaticHash[staticHashKey{kind: "listener", hash: hash}] = true
-					addResource(msg, ov)
+					x.extractStaticAny(sl.GetListener(), fmt.Sprintf("%s.static_listeners[%d].listener", cfgPrefix, j), staticExtractSpec{
+						kind:             "listener",
+						display:          "listener",
+						unpackLabel:      "static listener",
+						dupNamedSuffix:   " (Bootstrap static_resources is authoritative)",
+						dupUnnamedSuffix: " (matched canonical content hash)",
+					})
 				}
 			}
 			if opts.IncludeDynamic {
@@ -260,43 +285,11 @@ func ExtractConfigDumpEnvelopes(cd *adminv3.ConfigDump, rawOverlays []Unregister
 					if dl == nil {
 						continue
 					}
-					if dl.GetWarmingState() != nil {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "I2002",
-							Severity:  diag.SeverityInfo,
-							Message:   fmt.Sprintf("skipped warming dynamic listener %q", dl.GetName()),
-							ProtoPath: fmt.Sprintf("%s.dynamic_listeners[%d].warming_state", cfgPrefix, j),
-						})
-					}
-					if dl.GetDrainingState() != nil {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "I2002",
-							Severity:  diag.SeverityInfo,
-							Message:   fmt.Sprintf("skipped draining dynamic listener %q", dl.GetName()),
-							ProtoPath: fmt.Sprintf("%s.dynamic_listeners[%d].draining_state", cfgPrefix, j),
-						})
-					}
-					if dl.GetErrorState() != nil {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "I2002",
-							Severity:  diag.SeverityInfo,
-							Message:   fmt.Sprintf("skipped error_state on dynamic listener %q", dl.GetName()),
-							ProtoPath: fmt.Sprintf("%s.dynamic_listeners[%d].error_state", cfgPrefix, j),
-						})
-					}
-					if as := dl.GetActiveState(); as != nil && as.GetListener() != nil {
-						p := fmt.Sprintf("%s.dynamic_listeners[%d].active_state.listener", cfgPrefix, j)
-						msg, err := unpackAnyWithRegistry(as.GetListener(), reg)
-						if err != nil {
-							diags = append(diags, diag.Diagnostic{
-								Code:      "E2017",
-								Severity:  diag.SeverityError,
-								Message:   fmt.Sprintf("failed to unpack active dynamic listener %q: %v", dl.GetName(), err),
-								ProtoPath: p,
-							})
-							continue
-						}
-						addResource(msg, rebaseOverlays(rawOverlays, p))
+					x.skipState(dl.GetWarmingState() != nil, fmt.Sprintf("%s.dynamic_listeners[%d].warming_state", cfgPrefix, j), "skipped warming dynamic listener %q", dl.GetName())
+					x.skipState(dl.GetDrainingState() != nil, fmt.Sprintf("%s.dynamic_listeners[%d].draining_state", cfgPrefix, j), "skipped draining dynamic listener %q", dl.GetName())
+					x.skipState(dl.GetErrorState() != nil, fmt.Sprintf("%s.dynamic_listeners[%d].error_state", cfgPrefix, j), "skipped error_state on dynamic listener %q", dl.GetName())
+					if as := dl.GetActiveState(); as != nil {
+						x.extractDynamicAny(as.GetListener(), fmt.Sprintf("%s.dynamic_listeners[%d].active_state.listener", cfgPrefix, j), fmt.Sprintf("active dynamic listener %q", dl.GetName()))
 					}
 				}
 			}
@@ -304,46 +297,16 @@ func ExtractConfigDumpEnvelopes(cd *adminv3.ConfigDump, rawOverlays []Unregister
 		case *adminv3.ClustersConfigDump:
 			if opts.IncludeStatic {
 				for j, sc := range dump.GetStaticClusters() {
-					if sc == nil || sc.GetCluster() == nil {
+					if sc == nil {
 						continue
 					}
-					p := fmt.Sprintf("%s.static_clusters[%d].cluster", cfgPrefix, j)
-					msg, err := unpackAnyWithRegistry(sc.GetCluster(), reg)
-					if err != nil {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "E2017",
-							Severity:  diag.SeverityError,
-							Message:   fmt.Sprintf("failed to unpack static cluster: %v", err),
-							ProtoPath: p,
-						})
-						continue
-					}
-					ov := rebaseOverlays(rawOverlays, p)
-					name := extractResourceName(msg)
-					hash := canonicalContentHash(msg, ov)
-					if name != "" && seenStaticNamed[staticNamedKey{kind: "cluster", name: name}] {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "W2004",
-							Severity:  diag.SeverityWarning,
-							Message:   fmt.Sprintf("duplicate static cluster %q skipped (Bootstrap static_resources is authoritative)", name),
-							ProtoPath: p,
-						})
-						continue
-					}
-					if name == "" && seenStaticHash[staticHashKey{kind: "cluster", hash: hash}] {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "W2004",
-							Severity:  diag.SeverityWarning,
-							Message:   "duplicate unnamed static cluster skipped (matched canonical content hash)",
-							ProtoPath: p,
-						})
-						continue
-					}
-					if name != "" {
-						seenStaticNamed[staticNamedKey{kind: "cluster", name: name}] = true
-					}
-					seenStaticHash[staticHashKey{kind: "cluster", hash: hash}] = true
-					addResource(msg, ov)
+					x.extractStaticAny(sc.GetCluster(), fmt.Sprintf("%s.static_clusters[%d].cluster", cfgPrefix, j), staticExtractSpec{
+						kind:             "cluster",
+						display:          "cluster",
+						unpackLabel:      "static cluster",
+						dupNamedSuffix:   " (Bootstrap static_resources is authoritative)",
+						dupUnnamedSuffix: " (matched canonical content hash)",
+					})
 				}
 			}
 			if opts.IncludeDynamic {
@@ -351,92 +314,26 @@ func ExtractConfigDumpEnvelopes(cd *adminv3.ConfigDump, rawOverlays []Unregister
 					if dc == nil {
 						continue
 					}
-					if dc.GetErrorState() != nil {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "I2002",
-							Severity:  diag.SeverityInfo,
-							Message:   "skipped error_state on dynamic active cluster",
-							ProtoPath: fmt.Sprintf("%s.dynamic_active_clusters[%d].error_state", cfgPrefix, j),
-						})
-					}
-					if dc.GetCluster() != nil {
-						p := fmt.Sprintf("%s.dynamic_active_clusters[%d].cluster", cfgPrefix, j)
-						msg, err := unpackAnyWithRegistry(dc.GetCluster(), reg)
-						if err != nil {
-							diags = append(diags, diag.Diagnostic{
-								Code:      "E2017",
-								Severity:  diag.SeverityError,
-								Message:   fmt.Sprintf("failed to unpack dynamic active cluster: %v", err),
-								ProtoPath: p,
-							})
-							continue
-						}
-						addResource(msg, rebaseOverlays(rawOverlays, p))
-					}
+					x.skipState(dc.GetErrorState() != nil, fmt.Sprintf("%s.dynamic_active_clusters[%d].error_state", cfgPrefix, j), "skipped error_state on dynamic active cluster")
+					x.extractDynamicAny(dc.GetCluster(), fmt.Sprintf("%s.dynamic_active_clusters[%d].cluster", cfgPrefix, j), "dynamic active cluster")
 				}
 				for j := range dump.GetDynamicWarmingClusters() {
-					diags = append(diags, diag.Diagnostic{
-						Code:      "I2002",
-						Severity:  diag.SeverityInfo,
-						Message:   "skipped warming dynamic cluster",
-						ProtoPath: fmt.Sprintf("%s.dynamic_warming_clusters[%d]", cfgPrefix, j),
-					})
+					x.skipState(true, fmt.Sprintf("%s.dynamic_warming_clusters[%d]", cfgPrefix, j), "skipped warming dynamic cluster")
 				}
 			}
 
 		case *adminv3.RoutesConfigDump:
 			if opts.IncludeStatic {
 				for j, sr := range dump.GetStaticRouteConfigs() {
-					if sr == nil || sr.GetRouteConfig() == nil {
+					if sr == nil {
 						continue
 					}
-					p := fmt.Sprintf("%s.static_route_configs[%d].route_config", cfgPrefix, j)
-					msg, err := unpackAnyWithRegistry(sr.GetRouteConfig(), reg)
-					if err != nil {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "E2017",
-							Severity:  diag.SeverityError,
-							Message:   fmt.Sprintf("failed to unpack static route config: %v", err),
-							ProtoPath: p,
-						})
-						continue
-					}
-					ov := rebaseOverlays(rawOverlays, p)
-					name := extractResourceName(msg)
-					hash := canonicalContentHash(msg, ov)
-					if seenInlineStatic[inlineStaticKey{kind: "route_config", name: name, hash: hash}] ||
-						seenInlineHashOnly[staticHashKey{kind: "route_config", hash: hash}] {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "W2004",
-							Severity:  diag.SeverityWarning,
-							Message:   fmt.Sprintf("duplicate inline static route_config %q skipped (already embedded in Bootstrap listener)", name),
-							ProtoPath: p,
-						})
-						continue
-					}
-					if name != "" && seenStaticNamed[staticNamedKey{kind: "route_config", name: name}] {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "W2004",
-							Severity:  diag.SeverityWarning,
-							Message:   fmt.Sprintf("duplicate static route_config %q skipped", name),
-							ProtoPath: p,
-						})
-						continue
-					}
-					if name == "" && seenStaticHash[staticHashKey{kind: "route_config", hash: hash}] {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "W2004",
-							Severity:  diag.SeverityWarning,
-							Message:   "duplicate unnamed static route_config skipped",
-							ProtoPath: p,
-						})
-						continue
-					}
-					if name != "" {
-						seenStaticNamed[staticNamedKey{kind: "route_config", name: name}] = true
-					}
-					seenStaticHash[staticHashKey{kind: "route_config", hash: hash}] = true
-					addResource(msg, ov)
+					x.extractStaticAny(sr.GetRouteConfig(), fmt.Sprintf("%s.static_route_configs[%d].route_config", cfgPrefix, j), staticExtractSpec{
+						kind:          "route_config",
+						display:       "route_config",
+						unpackLabel:   "static route config",
+						inlineDupNote: "already embedded in Bootstrap listener",
+					})
 				}
 			}
 			if opts.IncludeDynamic {
@@ -444,84 +341,23 @@ func ExtractConfigDumpEnvelopes(cd *adminv3.ConfigDump, rawOverlays []Unregister
 					if dr == nil {
 						continue
 					}
-					if dr.GetErrorState() != nil {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "I2002",
-							Severity:  diag.SeverityInfo,
-							Message:   "skipped error_state on dynamic route_config",
-							ProtoPath: fmt.Sprintf("%s.dynamic_route_configs[%d].error_state", cfgPrefix, j),
-						})
-					}
-					if dr.GetRouteConfig() != nil {
-						p := fmt.Sprintf("%s.dynamic_route_configs[%d].route_config", cfgPrefix, j)
-						msg, err := unpackAnyWithRegistry(dr.GetRouteConfig(), reg)
-						if err != nil {
-							diags = append(diags, diag.Diagnostic{
-								Code:      "E2017",
-								Severity:  diag.SeverityError,
-								Message:   fmt.Sprintf("failed to unpack dynamic route_config: %v", err),
-								ProtoPath: p,
-							})
-							continue
-						}
-						addResource(msg, rebaseOverlays(rawOverlays, p))
-					}
+					x.skipState(dr.GetErrorState() != nil, fmt.Sprintf("%s.dynamic_route_configs[%d].error_state", cfgPrefix, j), "skipped error_state on dynamic route_config")
+					x.extractDynamicAny(dr.GetRouteConfig(), fmt.Sprintf("%s.dynamic_route_configs[%d].route_config", cfgPrefix, j), "dynamic route_config")
 				}
 			}
 
 		case *adminv3.EndpointsConfigDump:
 			if opts.IncludeStatic {
 				for j, se := range dump.GetStaticEndpointConfigs() {
-					if se == nil || se.GetEndpointConfig() == nil {
+					if se == nil {
 						continue
 					}
-					p := fmt.Sprintf("%s.static_endpoint_configs[%d].endpoint_config", cfgPrefix, j)
-					msg, err := unpackAnyWithRegistry(se.GetEndpointConfig(), reg)
-					if err != nil {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "E2017",
-							Severity:  diag.SeverityError,
-							Message:   fmt.Sprintf("failed to unpack static endpoint config: %v", err),
-							ProtoPath: p,
-						})
-						continue
-					}
-					ov := rebaseOverlays(rawOverlays, p)
-					name := extractResourceName(msg)
-					hash := canonicalContentHash(msg, ov)
-					if seenInlineStatic[inlineStaticKey{kind: "endpoints", name: name, hash: hash}] ||
-						seenInlineHashOnly[staticHashKey{kind: "endpoints", hash: hash}] {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "W2004",
-							Severity:  diag.SeverityWarning,
-							Message:   fmt.Sprintf("duplicate inline static endpoints %q skipped (already embedded in Bootstrap cluster)", name),
-							ProtoPath: p,
-						})
-						continue
-					}
-					if name != "" && seenStaticNamed[staticNamedKey{kind: "endpoints", name: name}] {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "W2004",
-							Severity:  diag.SeverityWarning,
-							Message:   fmt.Sprintf("duplicate static endpoints %q skipped", name),
-							ProtoPath: p,
-						})
-						continue
-					}
-					if name == "" && seenStaticHash[staticHashKey{kind: "endpoints", hash: hash}] {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "W2004",
-							Severity:  diag.SeverityWarning,
-							Message:   "duplicate unnamed static endpoints skipped",
-							ProtoPath: p,
-						})
-						continue
-					}
-					if name != "" {
-						seenStaticNamed[staticNamedKey{kind: "endpoints", name: name}] = true
-					}
-					seenStaticHash[staticHashKey{kind: "endpoints", hash: hash}] = true
-					addResource(msg, ov)
+					x.extractStaticAny(se.GetEndpointConfig(), fmt.Sprintf("%s.static_endpoint_configs[%d].endpoint_config", cfgPrefix, j), staticExtractSpec{
+						kind:          "endpoints",
+						display:       "endpoints",
+						unpackLabel:   "static endpoint config",
+						inlineDupNote: "already embedded in Bootstrap cluster",
+					})
 				}
 			}
 			if opts.IncludeDynamic {
@@ -529,77 +365,24 @@ func ExtractConfigDumpEnvelopes(cd *adminv3.ConfigDump, rawOverlays []Unregister
 					if de == nil {
 						continue
 					}
-					if de.GetErrorState() != nil {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "I2002",
-							Severity:  diag.SeverityInfo,
-							Message:   "skipped error_state on dynamic endpoint config",
-							ProtoPath: fmt.Sprintf("%s.dynamic_endpoint_configs[%d].error_state", cfgPrefix, j),
-						})
-					}
-					if de.GetEndpointConfig() != nil {
-						p := fmt.Sprintf("%s.dynamic_endpoint_configs[%d].endpoint_config", cfgPrefix, j)
-						msg, err := unpackAnyWithRegistry(de.GetEndpointConfig(), reg)
-						if err != nil {
-							diags = append(diags, diag.Diagnostic{
-								Code:      "E2017",
-								Severity:  diag.SeverityError,
-								Message:   fmt.Sprintf("failed to unpack dynamic endpoint config: %v", err),
-								ProtoPath: p,
-							})
-							continue
-						}
-						addResource(msg, rebaseOverlays(rawOverlays, p))
-					}
+					x.skipState(de.GetErrorState() != nil, fmt.Sprintf("%s.dynamic_endpoint_configs[%d].error_state", cfgPrefix, j), "skipped error_state on dynamic endpoint config")
+					x.extractDynamicAny(de.GetEndpointConfig(), fmt.Sprintf("%s.dynamic_endpoint_configs[%d].endpoint_config", cfgPrefix, j), "dynamic endpoint config")
 				}
 			}
 
 		case *adminv3.SecretsConfigDump:
 			if opts.IncludeStatic {
 				for j, ss := range dump.GetStaticSecrets() {
-					if ss == nil || ss.GetSecret() == nil {
+					if ss == nil {
 						continue
 					}
-					p := fmt.Sprintf("%s.static_secrets[%d].secret", cfgPrefix, j)
-					msg, err := unpackAnyWithRegistry(ss.GetSecret(), reg)
-					if err != nil {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "E2017",
-							Severity:  diag.SeverityError,
-							Message:   fmt.Sprintf("failed to unpack static secret %q: %v", ss.GetName(), err),
-							ProtoPath: p,
-						})
-						continue
-					}
-					ov := rebaseOverlays(rawOverlays, p)
-					name := extractResourceName(msg)
-					if name == "" {
-						name = ss.GetName()
-					}
-					hash := canonicalContentHash(msg, ov)
-					if name != "" && seenStaticNamed[staticNamedKey{kind: "secret", name: name}] {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "W2004",
-							Severity:  diag.SeverityWarning,
-							Message:   fmt.Sprintf("duplicate static secret %q skipped (Bootstrap static_resources is authoritative)", name),
-							ProtoPath: p,
-						})
-						continue
-					}
-					if name == "" && seenStaticHash[staticHashKey{kind: "secret", hash: hash}] {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "W2004",
-							Severity:  diag.SeverityWarning,
-							Message:   "duplicate unnamed static secret skipped",
-							ProtoPath: p,
-						})
-						continue
-					}
-					if name != "" {
-						seenStaticNamed[staticNamedKey{kind: "secret", name: name}] = true
-					}
-					seenStaticHash[staticHashKey{kind: "secret", hash: hash}] = true
-					addResource(msg, ov)
+					x.extractStaticAny(ss.GetSecret(), fmt.Sprintf("%s.static_secrets[%d].secret", cfgPrefix, j), staticExtractSpec{
+						kind:           "secret",
+						display:        "secret",
+						unpackLabel:    fmt.Sprintf("static secret %q", ss.GetName()),
+						fallbackName:   ss.GetName(),
+						dupNamedSuffix: " (Bootstrap static_resources is authoritative)",
+					})
 				}
 			}
 			if opts.IncludeDynamic {
@@ -607,40 +390,15 @@ func ExtractConfigDumpEnvelopes(cd *adminv3.ConfigDump, rawOverlays []Unregister
 					if ds == nil {
 						continue
 					}
-					if ds.GetErrorState() != nil {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "I2002",
-							Severity:  diag.SeverityInfo,
-							Message:   fmt.Sprintf("skipped error_state on dynamic secret %q", ds.GetName()),
-							ProtoPath: fmt.Sprintf("%s.dynamic_active_secrets[%d].error_state", cfgPrefix, j),
-						})
-					}
-					if ds.GetSecret() != nil {
-						p := fmt.Sprintf("%s.dynamic_active_secrets[%d].secret", cfgPrefix, j)
-						msg, err := unpackAnyWithRegistry(ds.GetSecret(), reg)
-						if err != nil {
-							diags = append(diags, diag.Diagnostic{
-								Code:      "E2017",
-								Severity:  diag.SeverityError,
-								Message:   fmt.Sprintf("failed to unpack dynamic active secret %q: %v", ds.GetName(), err),
-								ProtoPath: p,
-							})
-							continue
-						}
-						addResource(msg, rebaseOverlays(rawOverlays, p))
-					}
+					x.skipState(ds.GetErrorState() != nil, fmt.Sprintf("%s.dynamic_active_secrets[%d].error_state", cfgPrefix, j), "skipped error_state on dynamic secret %q", ds.GetName())
+					x.extractDynamicAny(ds.GetSecret(), fmt.Sprintf("%s.dynamic_active_secrets[%d].secret", cfgPrefix, j), fmt.Sprintf("dynamic active secret %q", ds.GetName()))
 				}
 				for j, ws := range dump.GetDynamicWarmingSecrets() {
 					name := ""
 					if ws != nil {
 						name = ws.GetName()
 					}
-					diags = append(diags, diag.Diagnostic{
-						Code:      "I2002",
-						Severity:  diag.SeverityInfo,
-						Message:   fmt.Sprintf("skipped warming dynamic secret %q", name),
-						ProtoPath: fmt.Sprintf("%s.dynamic_warming_secrets[%d]", cfgPrefix, j),
-					})
+					x.skipState(true, fmt.Sprintf("%s.dynamic_warming_secrets[%d]", cfgPrefix, j), "skipped warming dynamic secret %q", name)
 				}
 			}
 
@@ -651,46 +409,11 @@ func ExtractConfigDumpEnvelopes(cd *adminv3.ConfigDump, rawOverlays []Unregister
 						continue
 					}
 					for k, rcAny := range isr.GetScopedRouteConfigs() {
-						if rcAny == nil {
-							continue
-						}
-						p := fmt.Sprintf("%s.inline_scoped_route_configs[%d].scoped_route_configs[%d]", cfgPrefix, j, k)
-						msg, err := unpackAnyWithRegistry(rcAny, reg)
-						if err != nil {
-							diags = append(diags, diag.Diagnostic{
-								Code:      "E2017",
-								Severity:  diag.SeverityError,
-								Message:   fmt.Sprintf("failed to unpack inline scoped route config: %v", err),
-								ProtoPath: p,
-							})
-							continue
-						}
-						ov := rebaseOverlays(rawOverlays, p)
-						name := extractResourceName(msg)
-						hash := canonicalContentHash(msg, ov)
-						if name != "" && seenStaticNamed[staticNamedKey{kind: "scoped_route", name: name}] {
-							diags = append(diags, diag.Diagnostic{
-								Code:      "W2004",
-								Severity:  diag.SeverityWarning,
-								Message:   fmt.Sprintf("duplicate static scoped route %q skipped", name),
-								ProtoPath: p,
-							})
-							continue
-						}
-						if name == "" && seenStaticHash[staticHashKey{kind: "scoped_route", hash: hash}] {
-							diags = append(diags, diag.Diagnostic{
-								Code:      "W2004",
-								Severity:  diag.SeverityWarning,
-								Message:   "duplicate unnamed static scoped route skipped",
-								ProtoPath: p,
-							})
-							continue
-						}
-						if name != "" {
-							seenStaticNamed[staticNamedKey{kind: "scoped_route", name: name}] = true
-						}
-						seenStaticHash[staticHashKey{kind: "scoped_route", hash: hash}] = true
-						addResource(msg, ov)
+						x.extractStaticAny(rcAny, fmt.Sprintf("%s.inline_scoped_route_configs[%d].scoped_route_configs[%d]", cfgPrefix, j, k), staticExtractSpec{
+							kind:        "scoped_route",
+							display:     "scoped route",
+							unpackLabel: "inline scoped route config",
+						})
 					}
 				}
 			}
@@ -699,30 +422,9 @@ func ExtractConfigDumpEnvelopes(cd *adminv3.ConfigDump, rawOverlays []Unregister
 					if dsr == nil {
 						continue
 					}
-					if dsr.GetErrorState() != nil {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "I2002",
-							Severity:  diag.SeverityInfo,
-							Message:   fmt.Sprintf("skipped error_state on dynamic scoped route config %q", dsr.GetName()),
-							ProtoPath: fmt.Sprintf("%s.dynamic_scoped_route_configs[%d].error_state", cfgPrefix, j),
-						})
-					}
+					x.skipState(dsr.GetErrorState() != nil, fmt.Sprintf("%s.dynamic_scoped_route_configs[%d].error_state", cfgPrefix, j), "skipped error_state on dynamic scoped route config %q", dsr.GetName())
 					for k, rcAny := range dsr.GetScopedRouteConfigs() {
-						if rcAny == nil {
-							continue
-						}
-						p := fmt.Sprintf("%s.dynamic_scoped_route_configs[%d].scoped_route_configs[%d]", cfgPrefix, j, k)
-						msg, err := unpackAnyWithRegistry(rcAny, reg)
-						if err != nil {
-							diags = append(diags, diag.Diagnostic{
-								Code:      "E2017",
-								Severity:  diag.SeverityError,
-								Message:   fmt.Sprintf("failed to unpack dynamic scoped route config: %v", err),
-								ProtoPath: p,
-							})
-							continue
-						}
-						addResource(msg, rebaseOverlays(rawOverlays, p))
+						x.extractDynamicAny(rcAny, fmt.Sprintf("%s.dynamic_scoped_route_configs[%d].scoped_route_configs[%d]", cfgPrefix, j, k), "dynamic scoped route config")
 					}
 				}
 			}
@@ -733,64 +435,35 @@ func ExtractConfigDumpEnvelopes(cd *adminv3.ConfigDump, rawOverlays []Unregister
 					if ef == nil {
 						continue
 					}
-					if ef.GetErrorState() != nil {
-						diags = append(diags, diag.Diagnostic{
-							Code:      "I2002",
-							Severity:  diag.SeverityInfo,
-							Message:   "skipped error_state on ECDS filter config",
-							ProtoPath: fmt.Sprintf("%s.ecds_filters[%d].error_state", cfgPrefix, j),
-						})
-					}
-					if ef.GetEcdsFilter() != nil {
-						p := fmt.Sprintf("%s.ecds_filters[%d].ecds_filter", cfgPrefix, j)
-						msg, err := unpackAnyWithRegistry(ef.GetEcdsFilter(), reg)
-						if err != nil {
-							diags = append(diags, diag.Diagnostic{
-								Code:      "E2017",
-								Severity:  diag.SeverityError,
-								Message:   fmt.Sprintf("failed to unpack ECDS filter config: %v", err),
-								ProtoPath: p,
-							})
-							continue
-						}
-						addResource(msg, rebaseOverlays(rawOverlays, p))
-					}
+					x.skipState(ef.GetErrorState() != nil, fmt.Sprintf("%s.ecds_filters[%d].error_state", cfgPrefix, j), "skipped error_state on ECDS filter config")
+					x.extractDynamicAny(ef.GetEcdsFilter(), fmt.Sprintf("%s.ecds_filters[%d].ecds_filter", cfgPrefix, j), "ECDS filter config")
 				}
 			}
 		}
 	}
 
 	// Deterministic sort by (ResourceKindPriority, Name, CanonicalContentHash).
-	sort.Slice(resources, func(i, j int) bool {
-		if resources[i].priority != resources[j].priority {
-			return resources[i].priority < resources[j].priority
-		}
-		if resources[i].name != resources[j].name {
-			return resources[i].name < resources[j].name
-		}
-		return resources[i].hash < resources[j].hash
+	slices.SortFunc(x.resources, func(a, b extractedResource) int {
+		return cmp.Or(
+			cmp.Compare(a.priority, b.priority),
+			cmp.Compare(a.name, b.name),
+			cmp.Compare(a.hash, b.hash),
+		)
 	})
 
-	out := make([]*XDSMessage, 0, len(resources)+1)
+	out := make([]*XDSMessage, 0, len(x.resources)+1)
 	if bootstrapEnv != nil {
 		out = append(out, bootstrapEnv)
 	}
-	for _, r := range resources {
+	for _, r := range x.resources {
 		out = append(out, r.env)
 	}
 
-	diag.Sort(diags)
-	return out, diags
+	diag.Sort(x.diags)
+	return out, x.diags
 }
 
-func collectInlineRouteConfigs(
-	l *listenerv3.Listener,
-	listenerPrefix string,
-	rawOverlays []UnregisteredAnyOverlay,
-	reg *SchemaRegistry,
-	seenInline map[inlineStaticKey]bool,
-	seenHashOnly map[staticHashKey]bool,
-) {
+func (x *configDumpExtractor) collectInlineRouteConfigs(l *listenerv3.Listener, listenerPrefix string) {
 	inspectChain := func(fc *listenerv3.FilterChain, fcPrefix string) {
 		if fc == nil {
 			return
@@ -803,10 +476,10 @@ func collectInlineRouteConfigs(
 			if tc == nil {
 				continue
 			}
-			if extractFullName(tc.GetTypeUrl()) != "envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager" {
+			if ExtractFullName(tc.GetTypeUrl()) != "envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager" {
 				continue
 			}
-			msg, err := unpackAnyWithRegistry(tc, reg)
+			msg, err := UnpackAny(tc, x.reg)
 			if err != nil {
 				continue
 			}
@@ -819,10 +492,8 @@ func collectInlineRouteConfigs(
 				continue
 			}
 			rcPrefix := fmt.Sprintf("%s.filters[%d].typed_config.route_config", fcPrefix, fi)
-			rcOverlays := rebaseOverlays(rawOverlays, rcPrefix)
-			rcHash := canonicalContentHash(rc, rcOverlays)
-			seenInline[inlineStaticKey{kind: "route_config", name: rc.GetName(), hash: rcHash}] = true
-			seenHashOnly[staticHashKey{kind: "route_config", hash: rcHash}] = true
+			rcHash := canonicalContentHash(rc, rebaseOverlays(x.rawOverlays, rcPrefix))
+			x.seenInlineHash[staticHashKey{kind: "route_config", hash: rcHash}] = true
 		}
 	}
 
@@ -832,21 +503,6 @@ func collectInlineRouteConfigs(
 	if dfc := l.GetDefaultFilterChain(); dfc != nil {
 		inspectChain(dfc, listenerPrefix+".default_filter_chain")
 	}
-}
-
-func unpackAnyWithRegistry(a *anypb.Any, reg *SchemaRegistry) (proto.Message, error) {
-	if a == nil {
-		return nil, fmt.Errorf("nil Any")
-	}
-	mt, ok := reg.FindMessageByURL(a.GetTypeUrl())
-	if !ok {
-		return nil, fmt.Errorf("unregistered type %q", a.GetTypeUrl())
-	}
-	msg := mt.New().Interface()
-	if err := proto.Unmarshal(a.GetValue(), msg); err != nil {
-		return nil, err
-	}
-	return msg, nil
 }
 
 func rebaseOverlays(rawOverlays []UnregisteredAnyOverlay, prefix string) []UnregisteredAnyOverlay {
@@ -907,31 +563,48 @@ func sortOverlays(overlays []UnregisteredAnyOverlay) {
 	if len(overlays) <= 1 {
 		return
 	}
-	sort.Slice(overlays, func(i, j int) bool {
-		return overlays[i].ProtoPath < overlays[j].ProtoPath
+	slices.SortFunc(overlays, func(a, b UnregisteredAnyOverlay) int {
+		return cmp.Compare(a.ProtoPath, b.ProtoPath)
 	})
 }
 
-func resourceKindPriority(msg proto.Message) int {
-	switch string(msg.ProtoReflect().Descriptor().FullName()) {
-	case listenerFullName:
+// ResourceKindPriority returns the canonical sort rank for top-level Envoy xDS
+// v3 resource types (Listener=0, Route=1, Cluster=2, Endpoint=3, Secret=4,
+// ScopedRoute=5, other=6).
+func ResourceKindPriority(msg proto.Message) int {
+	if msg == nil {
+		return 6
+	}
+	return ResourceKindPriorityByName(string(msg.ProtoReflect().Descriptor().FullName()))
+}
+
+// ResourceKindPriorityByName returns the canonical sort rank for a protobuf
+// full name.
+func ResourceKindPriorityByName(fullName string) int {
+	switch fullName {
+	case ListenerFullName:
 		return 0
-	case routeConfigFullName:
+	case RouteConfigFullName:
 		return 1
-	case clusterFullName:
+	case ClusterFullName:
 		return 2
-	case endpointsFullName:
+	case EndpointsFullName:
 		return 3
-	case secretFullName:
+	case SecretFullName:
 		return 4
-	case scopedRouteFullName:
+	case ScopedRouteFullName:
 		return 5
 	default:
 		return 6
 	}
 }
 
-func extractResourceName(msg proto.Message) string {
+// ExtractResourceName extracts the canonical name (or cluster_name for
+// ClusterLoadAssignment) from an Envoy xDS v3 resource message.
+func ExtractResourceName(msg proto.Message) string {
+	if msg == nil {
+		return ""
+	}
 	switch m := msg.(type) {
 	case *listenerv3.Listener:
 		return m.GetName()
@@ -948,6 +621,9 @@ func extractResourceName(msg proto.Message) string {
 	default:
 		r := msg.ProtoReflect()
 		if fd := r.Descriptor().Fields().ByName("name"); fd != nil && fd.Kind() == protoreflect.StringKind {
+			return r.Get(fd).String()
+		}
+		if fd := r.Descriptor().Fields().ByName("cluster_name"); fd != nil && fd.Kind() == protoreflect.StringKind {
 			return r.Get(fd).String()
 		}
 		return ""

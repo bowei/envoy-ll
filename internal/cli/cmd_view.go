@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/envoy-little-lang/ell/internal/diag"
+	"github.com/envoy-little-lang/ell/internal/htmlview"
 	"github.com/envoy-little-lang/ell/internal/syntax"
 )
 
@@ -35,7 +36,7 @@ type viewTheme struct {
 	LineNumber  string // -n line-number gutter
 }
 
-var viewThemeOrder = []string{"dark", "light", "monokai", "nord", "solarized", "ansi16"}
+var viewThemeOrder = htmlview.ThemeNames
 
 var viewThemes = map[string]viewTheme{
 	"dark": {
@@ -177,6 +178,25 @@ func lookupViewTheme(name string) (viewTheme, bool) {
 	return t, ok
 }
 
+func resolveViewTheme(flagVal string, env func(string) string) (viewTheme, *runOutcome) {
+	name := strings.TrimSpace(flagVal)
+	if name == "" {
+		name = strings.TrimSpace(env("ELL_THEME"))
+	}
+	if name == "" {
+		name = "dark"
+	}
+	theme, ok := lookupViewTheme(name)
+	if !ok {
+		out := usageErrorOutcome(
+			fmt.Sprintf("unknown --theme %q", name),
+			"available themes: "+strings.Join(viewThemeOrder, ", "),
+		)
+		return viewTheme{}, &out
+	}
+	return theme, nil
+}
+
 func printViewUsage(w io.Writer) {
 	_, _ = io.WriteString(w, `Usage:
   ell view [file.ell | -] [flags]
@@ -217,27 +237,16 @@ func runView(_ context.Context, args []string, ioCfg IO, gopts globalOpts) int {
 	fs.BoolVar(&listThemes, "list-themes", false, "list available color themes")
 	fs.BoolVar(&lineNumbers, "line-numbers", false, "show line numbers")
 	fs.BoolVar(&lineNumbers, "n", false, "show line numbers (shorthand)")
-	diagFmtStr, colorStr := registerCommonDiagFlags(fs, gopts)
-
-	positionals, help, err := parseFlagsInterspersed(fs, args)
-	if help {
-		printViewUsage(ioCfg.Stdout)
-		return ExitOK
-	}
-	if err != nil {
-		return finishOutcome(usageErrorOutcome(err.Error(), "run 'ell view --help' for usage"), ioCfg, gopts)
-	}
-
-	gopts, diagErr := resolveCommonDiagFlags(*diagFmtStr, *colorStr, gopts)
-	if diagErr != nil {
-		return finishOutcome(runOutcome{diags: []diag.Diagnostic{*diagErr}, usageErr: true}, ioCfg, gopts)
+	positionals, gopts, exitCode, done := parseSubcommand(fs, args, printViewUsage, ioCfg, gopts)
+	if done {
+		return exitCode
 	}
 
 	useColor := shouldUseColor(gopts.colorMode, ioCfg.StdoutIsTTY, ioCfg.Env)
 
 	if listThemes {
 		renderThemeList(ioCfg.Stdout, useColor)
-		return ExitOK
+		return exitOK
 	}
 
 	if len(positionals) > 1 {
@@ -247,18 +256,9 @@ func runView(_ context.Context, args []string, ioCfg IO, gopts globalOpts) int {
 		), ioCfg, gopts)
 	}
 
-	if themeName == "" {
-		themeName = strings.TrimSpace(ioCfg.Env("ELL_THEME"))
-	}
-	if themeName == "" {
-		themeName = "dark"
-	}
-	theme, ok := lookupViewTheme(themeName)
-	if !ok {
-		return finishOutcome(usageErrorOutcome(
-			fmt.Sprintf("unknown --theme %q", themeName),
-			"available themes: "+strings.Join(viewThemeOrder, ", "),
-		), ioCfg, gopts)
+	theme, themeErr := resolveViewTheme(themeName, ioCfg.Env)
+	if themeErr != nil {
+		return finishOutcome(*themeErr, ioCfg, gopts)
 	}
 
 	inPath := ""
@@ -275,11 +275,12 @@ func runView(_ context.Context, args []string, ioCfg IO, gopts globalOpts) int {
 
 	var rendered string
 	if htmlMode {
-		docs, docDiags := loadProtoDocs(descriptorSets)
-		if len(docDiags) > 0 {
-			return finishOutcome(runOutcome{diags: append(parseDiags, docDiags...), sources: sources, usageErr: true}, ioCfg, gopts)
+		docs, docErr := htmlview.LoadProtoDocs(descriptorSets)
+		if docErr != nil {
+			docDiag := diag.Errorf(codeLocalIO, diag.Span{}, "%v", docErr)
+			return finishOutcome(runOutcome{diags: append(parseDiags, docDiag), sources: sources, usageErr: true}, ioCfg, gopts)
 		}
-		rendered = renderHTMLELLWithDocs(file, in.name, theme.Name, true, docs)
+		rendered = htmlview.RenderFile(file, in.name, theme.Name, true, docs)
 	} else {
 		rendered = renderHighlightedELL(file, theme, useColor, lineNumbers)
 	}
@@ -492,10 +493,6 @@ func (h *ellHighlighter) paintDottedKey(raw string) {
 	}
 }
 
-func isTypeKeywordBlock(raw string) bool {
-	return raw == "typed" || raw == "any" || raw == "any_raw" || raw == "protocol_option"
-}
-
 func (h *ellHighlighter) writeItem(item syntax.Item) {
 	switch it := item.(type) {
 	case *syntax.Attribute:
@@ -513,13 +510,13 @@ func (h *ellHighlighter) writeItem(item syntax.Item) {
 		typeRole := roleBlockType
 		if it.Type.Kind == syntax.TokenDirective {
 			typeRole = roleDirective
-		} else if isTypeKeywordBlock(it.Type.Raw) {
+		} else if syntax.IsTypeKeywordBlock(it.Type.Raw) {
 			typeRole = roleKeyword
 		}
 		h.writeToken(it.Type, typeRole)
 
 		lblRole := roleLabel
-		if isTypeKeywordBlock(it.Type.Raw) {
+		if syntax.IsTypeKeywordBlock(it.Type.Raw) {
 			lblRole = roleTypeName
 		}
 		for _, lbl := range it.Labels {

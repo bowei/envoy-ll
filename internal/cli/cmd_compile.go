@@ -50,20 +50,9 @@ func runCompile(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) 
 	fs.BoolVar(&strict, "strict", false, "promote warnings to errors")
 	fs.BoolVar(&validateEnvoy, "validate-envoy", false, "run external envoy --mode validate")
 	fs.StringVar(&envoyBin, "envoy-bin", "", "path to envoy binary")
-	diagFmtStr, colorStr := registerCommonDiagFlags(fs, gopts)
-
-	positionals, help, err := parseFlagsInterspersed(fs, args)
-	if help {
-		printCompileUsage(ioCfg.Stdout)
-		return ExitOK
-	}
-	if err != nil {
-		return finishOutcome(usageErrorOutcome(err.Error(), "run 'ell compile --help' for usage"), ioCfg, gopts)
-	}
-
-	gopts, diagErr := resolveCommonDiagFlags(*diagFmtStr, *colorStr, gopts)
-	if diagErr != nil {
-		return finishOutcome(runOutcome{diags: []diag.Diagnostic{*diagErr}, usageErr: true}, ioCfg, gopts)
+	positionals, gopts, exitCode, done := parseSubcommand(fs, args, printCompileUsage, ioCfg, gopts)
+	if done {
+		return exitCode
 	}
 
 	return executeCompileOrCheck(ctx, compileCheckRequest{
@@ -148,7 +137,7 @@ func executeCompileOrCheck(ctx context.Context, req compileCheckRequest, ioCfg I
 	})
 	allDiags = append(allDiags, compileDiags...)
 
-	hasErr := diag.HasErrors(allDiags) || (req.strict && hasWarnings(allDiags))
+	hasErr := diag.HasErrors(allDiags) || (req.strict && diag.HasWarnings(allDiags))
 	if hasErr {
 		return finishOutcome(runOutcome{diags: allDiags, sources: sources, strict: req.strict}, ioCfg, gopts)
 	}
@@ -156,14 +145,14 @@ func executeCompileOrCheck(ctx context.Context, req compileCheckRequest, ioCfg I
 	// Optional live Envoy validation (`envoy --mode validate`).
 	if req.validateEnvoy {
 		logicalName := inputs[0].name
-		validator := ioCfg.NewValidator(envoyio.ValidatorOptions{
+		validator := ioCfg.newValidator(envoyio.ValidatorOptions{
 			EnvoyBin:    req.envoyBin,
 			LogicalName: logicalName,
 			Env:         ioCfg.Env,
 		})
 		valDiags := validator.Validate(ctx, res.Output, res.Format)
 		allDiags = append(allDiags, valDiags...)
-		if diag.HasErrors(allDiags) || (req.strict && hasWarnings(allDiags)) {
+		if diag.HasErrors(allDiags) || (req.strict && diag.HasWarnings(allDiags)) {
 			return finishOutcome(runOutcome{diags: allDiags, sources: sources, strict: req.strict}, ioCfg, gopts)
 		}
 	}
@@ -184,13 +173,4 @@ func cmdName(isCheck bool) string {
 		return "check"
 	}
 	return "compile"
-}
-
-func hasWarnings(diags []diag.Diagnostic) bool {
-	for _, d := range diags {
-		if d.Severity == diag.SeverityWarning {
-			return true
-		}
-	}
-	return false
 }

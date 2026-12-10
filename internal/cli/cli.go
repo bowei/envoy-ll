@@ -6,6 +6,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"github.com/envoy-little-lang/ell/internal/diag"
 	"github.com/envoy-little-lang/ell/internal/envoyio"
 	"github.com/envoy-little-lang/ell/internal/envoyver"
+	"github.com/envoy-little-lang/ell/internal/schema"
 )
 
 // Build metadata injected via -ldflags at build time (see Makefile).
@@ -28,55 +30,51 @@ var (
 
 // Canonical CLI exit codes (Proposal 05 §3.1).
 const (
-	ExitOK           = 0
-	ExitError        = 1
-	ExitUsage        = 2
-	ExitMismatch     = 3
-	ExitEnvoyFailure = 4
+	exitOK           = 0
+	exitError        = 1
+	exitUsage        = 2
+	exitMismatch     = 3
+	exitEnvoyFailure = 4
 )
 
 // Diagnostic codes owned by internal/cli (Proposal 05 §3.5).
 const (
-	CodeUsage                 = "E5001"
-	CodeDuplicateStdin        = "E5002"
-	CodeInvalidAdminURL       = "E5003"
-	CodeInvalidTLSConfig      = "E5004"
-	CodeMissingNodeID         = "E5005"
-	CodeFmtWriteStdin         = "E5006"
-	CodeMutuallyExclusive     = "E5007"
-	CodeDescriptorRead        = "E5008"
-	CodeDescriptorParse       = "E5009"
-	CodeLocalIO               = "E5010"
-	CodeMergeCommentsRead     = "E5011"
-	CodeMergeCommentsParse    = "E5012"
-	CodeSchemaNotFound        = "E5013"
-	CodeWarnAutoDetect        = "W5001"
-	CodeWarnUnmatchedComments = "W5002"
-	CodeInfoADSSecretsFetched = "I5101"
+	codeUsage                 = "E5001"
+	codeDuplicateStdin        = "E5002"
+	codeFmtWriteStdin         = "E5006"
+	codeMutuallyExclusive     = "E5007"
+	codeDescriptorRead        = "E5008"
+	codeDescriptorParse       = "E5009"
+	codeLocalIO               = "E5010"
+	codeMergeCommentsRead     = "E5011"
+	codeMergeCommentsParse    = "E5012"
+	codeSchemaNotFound        = "E5013"
+	codeWarnAutoDetect        = "W5001"
+	codeWarnUnmatchedComments = "W5002"
+	codeInfoADSSecretsFetched = "I5101"
 )
 
-// DiagFormat selects the stderr diagnostic output format.
-type DiagFormat string
+// diagFormat selects the stderr diagnostic output format.
+type diagFormat string
 
 const (
-	DiagFormatText  DiagFormat = "text"
-	DiagFormatJSON  DiagFormat = "json"
-	DiagFormatSARIF DiagFormat = "sarif"
+	diagFormatText  diagFormat = "text"
+	diagFormatJSON  diagFormat = "json"
+	diagFormatSARIF diagFormat = "sarif"
 )
 
-// ParseDiagFormat parses and validates a --diag-format value.
-func ParseDiagFormat(s string) (DiagFormat, *diag.Diagnostic) {
-	f := DiagFormat(strings.ToLower(strings.TrimSpace(s)))
+func parseDiagFormat(s string) (diagFormat, *diag.Diagnostic) {
+	f := diagFormat(strings.ToLower(strings.TrimSpace(s)))
 	switch f {
-	case "", DiagFormatText:
-		return DiagFormatText, nil
-	case DiagFormatJSON:
-		return DiagFormatJSON, nil
-	case DiagFormatSARIF:
-		return DiagFormatSARIF, nil
+	case "", diagFormatText:
+		return diagFormatText, nil
+	case diagFormatJSON:
+		return diagFormatJSON, nil
+	case diagFormatSARIF:
+		return diagFormatSARIF, nil
 	default:
 		d := diag.Diagnostic{
-			Code:     CodeUsage,
+			Code:     codeUsage,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("invalid --diag-format %q", s),
 			Hint:     "supported values: text, json, sarif",
@@ -85,34 +83,46 @@ func ParseDiagFormat(s string) (DiagFormat, *diag.Diagnostic) {
 	}
 }
 
-// ColorMode controls ANSI color emission for the text diagnostic renderer.
-type ColorMode string
+// colorMode controls ANSI color emission for the text diagnostic renderer.
+type colorMode string
 
 const (
-	ColorAuto   ColorMode = "auto"
-	ColorAlways ColorMode = "always"
-	ColorNever  ColorMode = "never"
+	colorAuto   colorMode = "auto"
+	colorAlways colorMode = "always"
+	colorNever  colorMode = "never"
 )
 
-// ParseColorMode parses and validates a --color value.
-func ParseColorMode(s string) (ColorMode, *diag.Diagnostic) {
-	m := ColorMode(strings.ToLower(strings.TrimSpace(s)))
+func parseColorMode(s string) (colorMode, *diag.Diagnostic) {
+	m := colorMode(strings.ToLower(strings.TrimSpace(s)))
 	switch m {
-	case "", ColorAuto:
-		return ColorAuto, nil
-	case ColorAlways:
-		return ColorAlways, nil
-	case ColorNever:
-		return ColorNever, nil
+	case "", colorAuto:
+		return colorAuto, nil
+	case colorAlways:
+		return colorAlways, nil
+	case colorNever:
+		return colorNever, nil
 	default:
 		d := diag.Diagnostic{
-			Code:     CodeUsage,
+			Code:     codeUsage,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("invalid --color mode %q", s),
 			Hint:     "supported values: auto, always, never",
 		}
 		return "", &d
 	}
+}
+
+// Consumer-side interfaces for testing live Envoy Admin, ADS, and validator paths.
+type adminFetcher interface {
+	FetchConfigDump(ctx context.Context) ([]byte, []diag.Diagnostic)
+}
+
+type adsFetcher interface {
+	FetchSnapshot(ctx context.Context) (*envoyio.ADSSnapshot, []diag.Diagnostic)
+}
+
+type configValidator interface {
+	Validate(ctx context.Context, configBytes []byte, format schema.WireFormat) []diag.Diagnostic
 }
 
 // BuildInfo carries version metadata injected via -ldflags at build time and
@@ -128,9 +138,7 @@ type BuildInfo struct {
 	EnvoyProtoCommit           string `json:"envoy_proto_commit,omitempty"`
 }
 
-// DefaultBuildInfo returns BuildInfo populated from package-level ldflags vars,
-// internal/envoyver, and runtime.Version().
-func DefaultBuildInfo() BuildInfo {
+func defaultBuildInfo() BuildInfo {
 	return BuildInfo{
 		Version:                    Version,
 		Commit:                     Commit,
@@ -155,9 +163,9 @@ type IO struct {
 	Build       BuildInfo
 
 	// Optional overrides for unit/integration testing; nil uses real internal/envoyio implementations.
-	NewAdminClient func(opts envoyio.AdminOptions) (envoyio.AdminFetcher, error)
-	NewADSClient   func(opts envoyio.ADSOptions) (envoyio.ADSFetcher, error)
-	NewValidator   func(opts envoyio.ValidatorOptions) envoyio.ConfigValidator
+	newAdminClient func(opts envoyio.AdminOptions) (adminFetcher, error)
+	newADSClient   func(opts envoyio.ADSOptions) (adsFetcher, error)
+	newValidator   func(opts envoyio.ValidatorOptions) configValidator
 }
 
 // DefaultIO wires os.Stdin/Stdout/Stderr, TTY detection, os.Getenv, and real
@@ -170,7 +178,7 @@ func DefaultIO() IO {
 		StdoutIsTTY: isTerminalFile(os.Stdout),
 		StderrIsTTY: isTerminalFile(os.Stderr),
 		Env:         os.Getenv,
-		Build:       DefaultBuildInfo(),
+		Build:       defaultBuildInfo(),
 	}
 }
 
@@ -199,7 +207,7 @@ func normalizeIO(in IO) IO {
 	if out.Env == nil {
 		out.Env = func(string) string { return "" }
 	}
-	def := DefaultBuildInfo()
+	def := defaultBuildInfo()
 	if out.Build.Version == "" {
 		out.Build.Version = def.Version
 	}
@@ -224,18 +232,18 @@ func normalizeIO(in IO) IO {
 	if out.Build.EnvoyProtoCommit == "" {
 		out.Build.EnvoyProtoCommit = def.EnvoyProtoCommit
 	}
-	if out.NewAdminClient == nil {
-		out.NewAdminClient = func(opts envoyio.AdminOptions) (envoyio.AdminFetcher, error) {
+	if out.newAdminClient == nil {
+		out.newAdminClient = func(opts envoyio.AdminOptions) (adminFetcher, error) {
 			return envoyio.NewAdminClient(opts)
 		}
 	}
-	if out.NewADSClient == nil {
-		out.NewADSClient = func(opts envoyio.ADSOptions) (envoyio.ADSFetcher, error) {
+	if out.newADSClient == nil {
+		out.newADSClient = func(opts envoyio.ADSOptions) (adsFetcher, error) {
 			return envoyio.NewADSClient(opts)
 		}
 	}
-	if out.NewValidator == nil {
-		out.NewValidator = func(opts envoyio.ValidatorOptions) envoyio.ConfigValidator {
+	if out.newValidator == nil {
+		out.newValidator = func(opts envoyio.ValidatorOptions) configValidator {
 			return envoyio.NewEnvoyValidator(opts)
 		}
 	}
@@ -243,8 +251,8 @@ func normalizeIO(in IO) IO {
 }
 
 type globalOpts struct {
-	diagFormat DiagFormat
-	colorMode  ColorMode
+	diagFormat diagFormat
+	colorMode  colorMode
 }
 
 type runOutcome struct {
@@ -256,6 +264,23 @@ type runOutcome struct {
 	envoyErr bool
 }
 
+type subcommandDef struct {
+	run   func(context.Context, []string, IO, globalOpts) int
+	usage func(io.Writer)
+}
+
+var subcommands = map[string]subcommandDef{
+	"compile":   {run: runCompile, usage: printCompileUsage},
+	"decompile": {run: runDecompile, usage: printDecompileUsage},
+	"fmt":       {run: runFmt, usage: printFmtUsage},
+	"view":      {run: runView, usage: printViewUsage},
+	"check":     {run: runCheck, usage: printCheckUsage},
+	"diff":      {run: runDiff, usage: printDiffUsage},
+	"inspect":   {run: runInspect, usage: printInspectUsage},
+	"schema":    {run: runSchema, usage: printSchemaUsage},
+	"version":   {run: runVersion, usage: printVersionUsage},
+}
+
 // Run executes the ell CLI for the given arguments (excluding argv[0]) and
 // returns a deterministic exit code (0..4).
 func Run(ctx context.Context, args []string, ioCfg IO) int {
@@ -265,8 +290,8 @@ func Run(ctx context.Context, args []string, ioCfg IO) int {
 	ioCfg = normalizeIO(ioCfg)
 
 	gopts := globalOpts{
-		diagFormat: DiagFormatText,
-		colorMode:  ColorAuto,
+		diagFormat: diagFormatText,
+		colorMode:  colorAuto,
 	}
 
 	// Parse leading global flags before the subcommand name.
@@ -275,13 +300,13 @@ func Run(ctx context.Context, args []string, ioCfg IO) int {
 		a := args[i]
 		if a == "-h" || a == "--help" || a == "-help" {
 			printTopLevelUsage(ioCfg.Stdout)
-			return ExitOK
+			return exitOK
 		}
 		if a == "--version" || a == "-V" {
 			return runVersion(ctx, nil, ioCfg, gopts)
 		}
 		if a == "--diag-format" && i+1 < len(args) {
-			df, d := ParseDiagFormat(args[i+1])
+			df, d := parseDiagFormat(args[i+1])
 			if d != nil {
 				return finishOutcome(runOutcome{diags: []diag.Diagnostic{*d}, usageErr: true}, ioCfg, gopts)
 			}
@@ -290,7 +315,7 @@ func Run(ctx context.Context, args []string, ioCfg IO) int {
 			continue
 		}
 		if strings.HasPrefix(a, "--diag-format=") {
-			df, d := ParseDiagFormat(strings.TrimPrefix(a, "--diag-format="))
+			df, d := parseDiagFormat(strings.TrimPrefix(a, "--diag-format="))
 			if d != nil {
 				return finishOutcome(runOutcome{diags: []diag.Diagnostic{*d}, usageErr: true}, ioCfg, gopts)
 			}
@@ -299,7 +324,7 @@ func Run(ctx context.Context, args []string, ioCfg IO) int {
 			continue
 		}
 		if a == "--color" && i+1 < len(args) {
-			cm, d := ParseColorMode(args[i+1])
+			cm, d := parseColorMode(args[i+1])
 			if d != nil {
 				return finishOutcome(runOutcome{diags: []diag.Diagnostic{*d}, usageErr: true}, ioCfg, gopts)
 			}
@@ -308,7 +333,7 @@ func Run(ctx context.Context, args []string, ioCfg IO) int {
 			continue
 		}
 		if strings.HasPrefix(a, "--color=") {
-			cm, d := ParseColorMode(strings.TrimPrefix(a, "--color="))
+			cm, d := parseColorMode(strings.TrimPrefix(a, "--color="))
 			if d != nil {
 				return finishOutcome(runOutcome{diags: []diag.Diagnostic{*d}, usageErr: true}, ioCfg, gopts)
 			}
@@ -318,7 +343,7 @@ func Run(ctx context.Context, args []string, ioCfg IO) int {
 		}
 		if strings.HasPrefix(a, "-") {
 			d := diag.Diagnostic{
-				Code:     CodeUsage,
+				Code:     codeUsage,
 				Severity: diag.SeverityError,
 				Message:  fmt.Sprintf("unknown flag %q", a),
 				Hint:     "run 'ell --help' for usage",
@@ -330,81 +355,47 @@ func Run(ctx context.Context, args []string, ioCfg IO) int {
 
 	if i >= len(args) {
 		printTopLevelUsage(ioCfg.Stderr)
-		return ExitUsage
+		return exitUsage
 	}
 
 	subcmd := args[i]
 	subArgs := args[i+1:]
 
-	switch subcmd {
-	case "help":
+	if subcmd == "help" {
 		return runHelp(subArgs, ioCfg)
-	case "compile":
-		return runCompile(ctx, subArgs, ioCfg, gopts)
-	case "decompile":
-		return runDecompile(ctx, subArgs, ioCfg, gopts)
-	case "fmt":
-		return runFmt(ctx, subArgs, ioCfg, gopts)
-	case "view":
-		return runView(ctx, subArgs, ioCfg, gopts)
-	case "check":
-		return runCheck(ctx, subArgs, ioCfg, gopts)
-	case "diff":
-		return runDiff(ctx, subArgs, ioCfg, gopts)
-	case "inspect":
-		return runInspect(ctx, subArgs, ioCfg, gopts)
-	case "schema":
-		return runSchema(ctx, subArgs, ioCfg, gopts)
-	case "version":
-		return runVersion(ctx, subArgs, ioCfg, gopts)
-	default:
-		d := diag.Diagnostic{
-			Code:     CodeUsage,
-			Severity: diag.SeverityError,
-			Message:  fmt.Sprintf("unknown subcommand %q", subcmd),
-			Hint:     "available subcommands: compile, decompile, fmt, view, check, diff, inspect, schema, version",
-		}
-		return finishOutcome(runOutcome{diags: []diag.Diagnostic{d}, usageErr: true}, ioCfg, gopts)
 	}
+	if def, ok := subcommands[subcmd]; ok {
+		return def.run(ctx, subArgs, ioCfg, gopts)
+	}
+
+	d := diag.Diagnostic{
+		Code:     codeUsage,
+		Severity: diag.SeverityError,
+		Message:  fmt.Sprintf("unknown subcommand %q", subcmd),
+		Hint:     "available subcommands: compile, decompile, fmt, view, check, diff, inspect, schema, version",
+	}
+	return finishOutcome(runOutcome{diags: []diag.Diagnostic{d}, usageErr: true}, ioCfg, gopts)
 }
 
 func runHelp(args []string, ioCfg IO) int {
 	if len(args) == 0 {
 		printTopLevelUsage(ioCfg.Stdout)
-		return ExitOK
+		return exitOK
 	}
-	switch args[0] {
-	case "compile":
-		printCompileUsage(ioCfg.Stdout)
-	case "decompile":
-		printDecompileUsage(ioCfg.Stdout)
-	case "fmt":
-		printFmtUsage(ioCfg.Stdout)
-	case "view":
-		printViewUsage(ioCfg.Stdout)
-	case "check":
-		printCheckUsage(ioCfg.Stdout)
-	case "diff":
-		printDiffUsage(ioCfg.Stdout)
-	case "inspect":
-		printInspectUsage(ioCfg.Stdout)
-	case "schema":
-		printSchemaUsage(ioCfg.Stdout)
-	case "version":
-		printVersionUsage(ioCfg.Stdout)
-	default:
-		d := diag.Diagnostic{
-			Code:     CodeUsage,
-			Severity: diag.SeverityError,
-			Message:  fmt.Sprintf("unknown help topic %q", args[0]),
-			Hint:     "available subcommands: compile, decompile, fmt, view, check, diff, inspect, schema, version",
-		}
-		return finishOutcome(runOutcome{diags: []diag.Diagnostic{d}, usageErr: true}, ioCfg, globalOpts{
-			diagFormat: DiagFormatText,
-			colorMode:  ColorAuto,
-		})
+	if def, ok := subcommands[args[0]]; ok {
+		def.usage(ioCfg.Stdout)
+		return exitOK
 	}
-	return ExitOK
+	d := diag.Diagnostic{
+		Code:     codeUsage,
+		Severity: diag.SeverityError,
+		Message:  fmt.Sprintf("unknown help topic %q", args[0]),
+		Hint:     "available subcommands: compile, decompile, fmt, view, check, diff, inspect, schema, version",
+	}
+	return finishOutcome(runOutcome{diags: []diag.Diagnostic{d}, usageErr: true}, ioCfg, globalOpts{
+		diagFormat: diagFormatText,
+		colorMode:  colorAuto,
+	})
 }
 
 func printTopLevelUsage(w io.Writer) {
@@ -438,20 +429,16 @@ Run 'ell <command> --help' for command-specific flags.
 // exit code according to Proposal 05 §2.2 strict precedence rules.
 func finishOutcome(out runOutcome, ioCfg IO, gopts globalOpts) int {
 	if out.strict {
-		for i := range out.diags {
-			if out.diags[i].Severity == diag.SeverityWarning {
-				out.diags[i].Severity = diag.SeverityError
-			}
-		}
+		diag.PromoteWarnings(out.diags)
 	}
 
-	renderer, err := NewDiagnosticRenderer(gopts.diagFormat, gopts.colorMode, ioCfg.StderrIsTTY, ioCfg.Env, ioCfg.Build)
+	renderer, err := newDiagnosticRenderer(gopts.diagFormat, gopts.colorMode, ioCfg.StderrIsTTY, ioCfg.Env, ioCfg.Build)
 	if err != nil {
 		// Fallback to text renderer if invalid format leaked here.
-		renderer, _ = NewDiagnosticRenderer(DiagFormatText, ColorNever, false, ioCfg.Env, ioCfg.Build)
+		renderer, _ = newDiagnosticRenderer(diagFormatText, colorNever, false, ioCfg.Env, ioCfg.Build)
 	}
 
-	shouldRender := len(out.diags) > 0 || gopts.diagFormat == DiagFormatJSON || gopts.diagFormat == DiagFormatSARIF
+	shouldRender := len(out.diags) > 0 || gopts.diagFormat == diagFormatJSON || gopts.diagFormat == diagFormatSARIF
 	if shouldRender {
 		_ = renderer.Render(ioCfg.Stderr, out.diags, out.sources)
 	}
@@ -461,11 +448,11 @@ func finishOutcome(out runOutcome, ioCfg IO, gopts globalOpts) int {
 
 // classifyExitCode resolves the final exit code using strict priority
 // (Proposal 05 §2.2):
-//  1. ExitUsage (2): usage/CLI flag/local I/O errors
-//  2. ExitEnvoyFailure (4): live Envoy HTTP/ADS or validator exec failures
-//  3. ExitError (1): language/schema/compile/decompile/validation/equiv errors
-//  4. ExitMismatch (3): fmt --check unformatted or diff !Equivalent
-//  5. ExitOK (0): success
+//  1. exitUsage (2): usage/CLI flag/local I/O errors
+//  2. exitEnvoyFailure (4): live Envoy HTTP/ADS or validator exec failures
+//  3. exitError (1): language/schema/compile/decompile/validation/equiv errors
+//  4. exitMismatch (3): fmt --check unformatted or diff !Equivalent
+//  5. exitOK (0): success
 func classifyExitCode(out runOutcome) int {
 	var hasUsage bool
 	var hasEnvoyFailure bool
@@ -499,15 +486,15 @@ func classifyExitCode(out runOutcome) int {
 
 	switch {
 	case hasUsage:
-		return ExitUsage
+		return exitUsage
 	case hasEnvoyFailure:
-		return ExitEnvoyFailure
+		return exitEnvoyFailure
 	case hasError:
-		return ExitError
+		return exitError
 	case out.mismatch:
-		return ExitMismatch
+		return exitMismatch
 	default:
-		return ExitOK
+		return exitOK
 	}
 }
 
@@ -516,16 +503,13 @@ func isUsageDiagCode(code string) bool {
 		return true
 	}
 	switch code {
-	case CodeUsage,
-		CodeDuplicateStdin,
-		CodeInvalidAdminURL,
-		CodeInvalidTLSConfig,
-		CodeMissingNodeID,
-		CodeFmtWriteStdin,
-		CodeMutuallyExclusive,
-		CodeDescriptorRead,
-		CodeLocalIO,
-		CodeMergeCommentsRead:
+	case codeUsage,
+		codeDuplicateStdin,
+		codeFmtWriteStdin,
+		codeMutuallyExclusive,
+		codeDescriptorRead,
+		codeLocalIO,
+		codeMergeCommentsRead:
 		return true
 	default:
 		return false
@@ -647,30 +631,57 @@ func parseFlagsInterspersed(fs *flag.FlagSet, args []string) (positionals []stri
 	return positionals, false, nil
 }
 
-// registerCommonDiagFlags attaches --diag-format and --color to a subcommand's
-// FlagSet, defaulting to the global options already parsed before the subcommand.
-func registerCommonDiagFlags(fs *flag.FlagSet, gopts globalOpts) (diagFmt *string, colorMode *string) {
-	diagFmt = fs.String("diag-format", string(gopts.diagFormat), "diagnostic output format (text|json|sarif)")
-	colorMode = fs.String("color", string(gopts.colorMode), "ANSI color mode (auto|always|never)")
-	return diagFmt, colorMode
+// parseSubcommand registers --diag-format and --color on fs, parses args
+// interspersed with positional arguments, handles --help and parse errors, and
+// returns (positionals, resolvedOpts, exitCode, handled). When handled is true,
+// the caller should return exitCode immediately.
+func parseSubcommand(
+	fs *flag.FlagSet,
+	args []string,
+	usage func(io.Writer),
+	ioCfg IO,
+	gopts globalOpts,
+) ([]string, globalOpts, int, bool) {
+	diagFmtStr := fs.String("diag-format", string(gopts.diagFormat), "diagnostic output format (text|json|sarif)")
+	colorStr := fs.String("color", string(gopts.colorMode), "ANSI color mode (auto|always|never)")
+
+	positionals, help, err := parseFlagsInterspersed(fs, args)
+	if help {
+		usage(ioCfg.Stdout)
+		return nil, gopts, exitOK, true
+	}
+	if err != nil {
+		return nil, gopts, finishOutcome(usageErrorOutcome(err.Error(), fmt.Sprintf("run 'ell %s --help' for usage", fs.Name())), ioCfg, gopts), true
+	}
+
+	df, d := parseDiagFormat(*diagFmtStr)
+	if d != nil {
+		return nil, gopts, finishOutcome(runOutcome{diags: []diag.Diagnostic{*d}, usageErr: true}, ioCfg, gopts), true
+	}
+	cm, d := parseColorMode(*colorStr)
+	if d != nil {
+		return nil, gopts, finishOutcome(runOutcome{diags: []diag.Diagnostic{*d}, usageErr: true}, ioCfg, gopts), true
+	}
+	return positionals, globalOpts{diagFormat: df, colorMode: cm}, 0, false
 }
 
-func resolveCommonDiagFlags(diagFmtStr, colorModeStr string, gopts globalOpts) (globalOpts, *diag.Diagnostic) {
-	df, d := ParseDiagFormat(diagFmtStr)
-	if d != nil {
-		return gopts, d
+func marshalIndentedJSON(v any, label string) ([]byte, *diag.Diagnostic) {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		d := diag.Diagnostic{
+			Code:     codeLocalIO,
+			Severity: diag.SeverityError,
+			Message:  fmt.Sprintf("failed to marshal %s JSON: %v", label, err),
+		}
+		return nil, &d
 	}
-	cm, d := ParseColorMode(colorModeStr)
-	if d != nil {
-		return gopts, d
-	}
-	return globalOpts{diagFormat: df, colorMode: cm}, nil
+	return append(data, '\n'), nil
 }
 
 func usageErrorOutcome(msg, hint string) runOutcome {
 	return runOutcome{
 		diags: []diag.Diagnostic{{
-			Code:     CodeUsage,
+			Code:     codeUsage,
 			Severity: diag.SeverityError,
 			Message:  msg,
 			Hint:     hint,

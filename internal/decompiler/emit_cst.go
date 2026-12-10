@@ -3,7 +3,6 @@ package decompiler
 import (
 	"encoding/base64"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/envoy-little-lang/ell/internal/ir"
@@ -15,7 +14,6 @@ type cstEmitter struct {
 	reg               *schema.SchemaRegistry
 	preserveByteUnits bool
 	enableStringSplit bool
-	aliases           *typeAliasTable
 	comments          *yamlCommentIndex
 }
 
@@ -38,29 +36,16 @@ func emitDocumentCSTWithComments(
 	detectedFmt schema.WireFormat,
 	comments *yamlCommentIndex,
 ) (*syntax.File, int) {
-	var aliases *typeAliasTable
-	if enableTypeAliases {
-		aliases = buildTypeAliasTable(doc, reg)
-	}
 	e := &cstEmitter{
 		reg:               reg,
 		preserveByteUnits: preserveByteUnits,
 		enableStringSplit: enableStringSplit,
-		aliases:           aliases,
 		comments:          comments,
 	}
 	var items []syntax.Item
 
 	if doc.APIVersion != "" {
 		items = append(items, syntax.NewAttribute("envoy_api", syntax.NewString(doc.APIVersion)))
-	}
-
-	if e.aliases != nil && len(e.aliases.entries) > 0 {
-		aliasItems := make([]syntax.Item, len(e.aliases.entries))
-		for i, entry := range e.aliases.entries {
-			aliasItems[i] = syntax.NewAttribute(entry.Alias, syntax.NewString(entry.Prefix))
-		}
-		items = append(items, syntax.NewDirectiveBlock("%type_alias", aliasItems...))
 	}
 
 	bootstrapBase := ""
@@ -84,6 +69,9 @@ func emitDocumentCSTWithComments(
 	}
 
 	file := syntax.NewFile("", items...)
+	if enableTypeAliases {
+		applyTypeAliases(file, reg)
+	}
 	unmatchedCount := 0
 	if e.comments != nil {
 		if len(e.comments.fileHeader) > 0 {
@@ -255,17 +243,35 @@ func (e *cstEmitter) claimAllLeadingAndInline(paths ...string) (leading []string
 	return leading, inline
 }
 
-func (e *cstEmitter) attachItemComments(item syntax.Item, paths ...string) {
-	if e.comments == nil || item == nil || len(paths) == 0 {
+func firstElemClaims(listPath string, idx int) []string {
+	if idx == 0 {
+		return []string{listPath}
+	}
+	return nil
+}
+
+func concatPaths(base []string, extra ...string) []string {
+	out := make([]string, 0, len(base)+len(extra))
+	out = append(out, base...)
+	out = append(out, extra...)
+	return out
+}
+
+func (e *cstEmitter) attachNodeComments(node syntax.Node, paths ...string) {
+	if e.comments == nil || node == nil || len(paths) == 0 {
 		return
 	}
 	leading, inline := e.claimAllLeadingAndInline(paths...)
 	if len(leading) > 0 {
-		syntax.AttachLeadingComments(item, leading)
+		syntax.AttachLeadingComments(node, leading)
 	}
 	if inline != "" {
-		syntax.AttachInlineComment(item, inline)
+		syntax.AttachInlineComment(node, inline)
 	}
+}
+
+func (e *cstEmitter) attachItemComments(item syntax.Item, paths ...string) {
+	e.attachNodeComments(item, paths...)
 }
 
 func (e *cstEmitter) attachItemCommentsWithSubtree(item syntax.Item, subtreePath string, directPaths ...string) {
@@ -303,55 +309,40 @@ func (e *cstEmitter) emitAttr(key string, val syntax.Expr, paths ...string) *syn
 	return attr
 }
 
-func (e *cstEmitter) emitDottedAttr(basePath string, segs []string, leafVal ir.Value) *syntax.Attribute {
-	outerToInner, innerToOuter, leafPath := dottedPaths(basePath, segs)
-	expr := e.emitValueExpr(leafVal, leafPath)
-	attr := syntax.NewDottedAttribute(segs, expr)
-	if e.comments != nil {
-		leading := e.comments.claimLeading(outerToInner...)
-		inline := ""
-		for _, p := range innerToOuter {
-			if c := e.comments.claimInline(p); c != "" {
-				if inline == "" {
-					inline = c
-				} else {
-					leading = append(leading, c)
-				}
+func (e *cstEmitter) attachDottedComments(node syntax.Node, outerToInner, innerToOuter []string) {
+	if e.comments == nil {
+		return
+	}
+	leading := e.comments.claimLeading(outerToInner...)
+	inline := ""
+	for _, p := range innerToOuter {
+		if c := e.comments.claimInline(p); c != "" {
+			if inline == "" {
+				inline = c
+			} else {
+				leading = append(leading, c)
 			}
 		}
-		if len(leading) > 0 {
-			syntax.AttachLeadingComments(attr, leading)
-		}
-		if inline != "" {
-			syntax.AttachInlineComment(attr, inline)
-		}
 	}
+	if len(leading) > 0 {
+		syntax.AttachLeadingComments(node, leading)
+	}
+	if inline != "" {
+		syntax.AttachInlineComment(node, inline)
+	}
+}
+
+func (e *cstEmitter) emitDottedAttr(basePath string, segs []string, leafVal ir.Value) *syntax.Attribute {
+	outerToInner, innerToOuter, leafPath := dottedPaths(basePath, segs)
+	attr := syntax.NewDottedAttribute(segs, e.emitValueExpr(leafVal, leafPath))
+	e.attachDottedComments(attr, outerToInner, innerToOuter)
 	return attr
 }
 
 func (e *cstEmitter) emitDottedObjectEntry(basePath string, segs []string, leafVal ir.Value) syntax.ObjectEntry {
 	outerToInner, innerToOuter, leafPath := dottedPaths(basePath, segs)
-	expr := e.emitValueExpr(leafVal, leafPath)
-	ent := syntax.NewDottedObjectEntry(segs, expr)
-	if e.comments != nil {
-		leading := e.comments.claimLeading(outerToInner...)
-		inline := ""
-		for _, p := range innerToOuter {
-			if c := e.comments.claimInline(p); c != "" {
-				if inline == "" {
-					inline = c
-				} else {
-					leading = append(leading, c)
-				}
-			}
-		}
-		if len(leading) > 0 {
-			syntax.AttachObjectEntryLeadingComments(&ent, leading)
-		}
-		if inline != "" {
-			syntax.AttachObjectEntryInlineComment(&ent, inline)
-		}
-	}
+	ent := syntax.NewDottedObjectEntry(segs, e.emitValueExpr(leafVal, leafPath))
+	e.attachDottedComments(&ent, outerToInner, innerToOuter)
 	return ent
 }
 
@@ -370,17 +361,6 @@ func (e *cstEmitter) isSingleLineScalarValue(val ir.Value) bool {
 	default:
 		return false
 	}
-}
-
-func (e *cstEmitter) typeLabelToken(raw string, allowDomain bool) syntax.Token {
-	if e.aliases != nil {
-		if pkgPrefix, rest, ok := splitTypeLabel(raw, e.reg, allowDomain); ok {
-			if alias, found := e.aliases.prefixToAlias[pkgPrefix]; found {
-				return syntax.NewLabelQualified(alias, rest)
-			}
-		}
-	}
-	return syntax.NewLabelString(raw)
 }
 
 func appendSection(items *[]syntax.Item, item syntax.Item) {
@@ -444,6 +424,45 @@ func foldDottedPath(name string, val ir.Value) ([]string, ir.Value) {
 	return path, val
 }
 
+func (e *cstEmitter) emitFieldEntryItems(entries []ir.FieldEntry, basePath string) []syntax.Item {
+	items := make([]syntax.Item, 0, len(entries))
+	for _, fe := range entries {
+		path, leafVal := foldDottedPath(fe.Name, fe.Value)
+		items = append(items, e.emitDottedAttr(basePath, path, leafVal))
+	}
+	return items
+}
+
+func (e *cstEmitter) emitTypedChildBlock(blockName string, tm *ir.TypedMessage, blockPath string, extraClaimPaths ...string) *syntax.Block {
+	blk := syntax.NewBlock(blockName, nil, e.emitTypedMessageItems(tm, blockPath)...)
+	e.attachItemComments(blk, concatPaths(extraClaimPaths, blockPath)...)
+	return blk
+}
+
+func (e *cstEmitter) emitExtensionBlock(
+	blockType string,
+	label syntax.Token,
+	tm *ir.TypedMessage,
+	raw *ir.RawExtension,
+	pt ir.Passthrough,
+	basePath, tcPath string,
+	claimPaths ...string,
+) *syntax.Block {
+	if blk, ok := e.tryEmitFoldedExtensionWithLabel(blockType, label, tm, raw, passthroughIsEmpty(pt), tcPath, concatPaths(claimPaths, tcPath)...); ok {
+		return blk
+	}
+	var items []syntax.Item
+	if tm != nil {
+		items = append(items, e.emitTypedBlock(tm, tcPath))
+	} else if raw != nil {
+		items = append(items, e.emitRawExtensionBlock(raw, tcPath))
+	}
+	e.appendPassthrough(&items, pt, false, basePath)
+	blk := syntax.NewBlockWithLabels(blockType, []syntax.Token{label}, items...)
+	e.attachItemComments(blk, claimPaths...)
+	return blk
+}
+
 func (e *cstEmitter) tryEmitFoldedExtension(blockType, name string, tm *ir.TypedMessage, raw *ir.RawExtension, canFold bool, innerPath string, claimPaths ...string) (*syntax.Block, bool) {
 	return e.tryEmitFoldedExtensionWithLabel(blockType, syntax.NewLabelString(name), tm, raw, canFold, innerPath, claimPaths...)
 }
@@ -454,18 +473,13 @@ func (e *cstEmitter) tryEmitFoldedExtensionWithLabel(blockType string, label syn
 	}
 	var blk *syntax.Block
 	if tm != nil {
-		blk = syntax.NewFoldedBlock(blockType, "", "typed", e.typeLabelToken(tm.TypeURL, true), e.emitTypedMessageItems(tm, innerPath)...)
+		blk = syntax.NewFoldedBlock(blockType, "", "typed", syntax.NewLabelString(tm.TypeURL), e.emitTypedMessageItems(tm, innerPath)...)
 	} else if raw.Encoding == ir.EncodingWireBytes {
-		blk = syntax.NewFoldedBlock(blockType, "", "any_raw", e.typeLabelToken(raw.TypeURL, true),
+		blk = syntax.NewFoldedBlock(blockType, "", "any_raw", syntax.NewLabelString(raw.TypeURL),
 			syntax.NewAttribute("value_base64", syntax.NewString(base64.StdEncoding.EncodeToString(raw.RawBytes))),
 		)
 	} else {
-		items := make([]syntax.Item, 0, len(raw.JSONFields))
-		for _, fe := range raw.JSONFields {
-			path, leafVal := foldDottedPath(fe.Name, fe.Value)
-			items = append(items, e.emitDottedAttr(innerPath, path, leafVal))
-		}
-		blk = syntax.NewFoldedBlock(blockType, "", "any", e.typeLabelToken(raw.TypeURL, true), items...)
+		blk = syntax.NewFoldedBlock(blockType, "", "any", syntax.NewLabelString(raw.TypeURL), e.emitFieldEntryItems(raw.JSONFields, innerPath)...)
 	}
 	blk.Labels = []syntax.Token{label}
 	e.attachItemComments(blk, claimPaths...)
@@ -475,12 +489,7 @@ func (e *cstEmitter) tryEmitFoldedExtensionWithLabel(blockType string, label syn
 func (e *cstEmitter) emitExtraFieldItem(fe ir.FieldEntry, basePath string) syntax.Item {
 	fePath := childPath(basePath, fe.Name)
 	if ov, ok := fe.Value.(*ir.ObjectValue); ok && ov != nil && syntax.IsValidIdent(fe.Name) {
-		subItems := make([]syntax.Item, 0, len(ov.Entries))
-		for _, child := range ov.Entries {
-			path, leafVal := foldDottedPath(child.Name, child.Value)
-			subItems = append(subItems, e.emitDottedAttr(fePath, path, leafVal))
-		}
-		blk := syntax.NewBlock(fe.Name, nil, subItems...)
+		blk := syntax.NewBlock(fe.Name, nil, e.emitFieldEntryItems(ov.Entries, fePath)...)
 		e.attachItemComments(blk, fePath)
 		return blk
 	}
@@ -488,12 +497,7 @@ func (e *cstEmitter) emitExtraFieldItem(fe ir.FieldEntry, basePath string) synta
 }
 
 func (e *cstEmitter) emitRawBlock(entries []ir.FieldEntry, basePath string) *syntax.Block {
-	items := make([]syntax.Item, 0, len(entries))
-	for _, fe := range entries {
-		path, leafVal := foldDottedPath(fe.Name, fe.Value)
-		items = append(items, e.emitDottedAttr(basePath, path, leafVal))
-	}
-	return syntax.NewBlock("raw", nil, items...)
+	return syntax.NewBlock("raw", nil, e.emitFieldEntryItems(entries, basePath)...)
 }
 
 func (e *cstEmitter) emitUnknownFieldsBlock(ufs []ir.UnknownField) *syntax.Block {
@@ -509,7 +513,7 @@ func (e *cstEmitter) emitUnknownFieldsBlock(ufs []ir.UnknownField) *syntax.Block
 }
 
 func (e *cstEmitter) emitTypedBlock(tm *ir.TypedMessage, basePath string, claimPaths ...string) *syntax.Block {
-	blk := syntax.NewBlockWithLabels("typed", []syntax.Token{e.typeLabelToken(tm.TypeURL, true)}, e.emitTypedMessageItems(tm, basePath)...)
+	blk := syntax.NewBlockWithLabels("typed", []syntax.Token{syntax.NewLabelString(tm.TypeURL)}, e.emitTypedMessageItems(tm, basePath)...)
 	if len(claimPaths) > 0 {
 		e.attachItemComments(blk, claimPaths...)
 	} else if basePath != "" {
@@ -519,33 +523,24 @@ func (e *cstEmitter) emitTypedBlock(tm *ir.TypedMessage, basePath string, claimP
 }
 
 func (e *cstEmitter) emitTypedInlineBlock(tm *ir.TypedMessage, basePath string) *syntax.InlineBlockExpr {
-	return syntax.NewInlineBlockWithLabels("typed", []syntax.Token{e.typeLabelToken(tm.TypeURL, true)}, e.emitTypedMessageItems(tm, basePath)...)
+	return syntax.NewInlineBlockWithLabels("typed", []syntax.Token{syntax.NewLabelString(tm.TypeURL)}, e.emitTypedMessageItems(tm, basePath)...)
 }
 
 func (e *cstEmitter) emitTypedMessageItems(tm *ir.TypedMessage, basePath string) []syntax.Item {
-	var items []syntax.Item
-	for _, fe := range tm.Fields {
-		path, leafVal := foldDottedPath(fe.Name, fe.Value)
-		items = append(items, e.emitDottedAttr(basePath, path, leafVal))
-	}
+	items := e.emitFieldEntryItems(tm.Fields, basePath)
 	e.appendPassthrough(&items, tm.Passthrough, len(items) > 0, basePath)
 	return items
 }
 
 func (e *cstEmitter) emitRawExtensionBlock(ext *ir.RawExtension, basePath string, claimPaths ...string) *syntax.Block {
-	lbl := e.typeLabelToken(ext.TypeURL, true)
+	lbl := syntax.NewLabelString(ext.TypeURL)
 	var blk *syntax.Block
 	if ext.Encoding == ir.EncodingWireBytes {
 		blk = syntax.NewBlockWithLabels("any_raw", []syntax.Token{lbl},
 			syntax.NewAttribute("value_base64", syntax.NewString(base64.StdEncoding.EncodeToString(ext.RawBytes))),
 		)
 	} else {
-		items := make([]syntax.Item, 0, len(ext.JSONFields))
-		for _, fe := range ext.JSONFields {
-			path, leafVal := foldDottedPath(fe.Name, fe.Value)
-			items = append(items, e.emitDottedAttr(basePath, path, leafVal))
-		}
-		blk = syntax.NewBlockWithLabels("any", []syntax.Token{lbl}, items...)
+		blk = syntax.NewBlockWithLabels("any", []syntax.Token{lbl}, e.emitFieldEntryItems(ext.JSONFields, basePath)...)
 	}
 	if len(claimPaths) > 0 {
 		e.attachItemComments(blk, claimPaths...)
@@ -556,18 +551,13 @@ func (e *cstEmitter) emitRawExtensionBlock(ext *ir.RawExtension, basePath string
 }
 
 func (e *cstEmitter) emitRawExtensionInlineBlock(ext *ir.RawExtension, basePath string) *syntax.InlineBlockExpr {
-	lbl := e.typeLabelToken(ext.TypeURL, true)
+	lbl := syntax.NewLabelString(ext.TypeURL)
 	if ext.Encoding == ir.EncodingWireBytes {
 		return syntax.NewInlineBlockWithLabels("any_raw", []syntax.Token{lbl},
 			syntax.NewAttribute("value_base64", syntax.NewString(base64.StdEncoding.EncodeToString(ext.RawBytes))),
 		)
 	}
-	items := make([]syntax.Item, 0, len(ext.JSONFields))
-	for _, fe := range ext.JSONFields {
-		path, leafVal := foldDottedPath(fe.Name, fe.Value)
-		items = append(items, e.emitDottedAttr(basePath, path, leafVal))
-	}
-	return syntax.NewInlineBlockWithLabels("any", []syntax.Token{lbl}, items...)
+	return syntax.NewInlineBlockWithLabels("any", []syntax.Token{lbl}, e.emitFieldEntryItems(ext.JSONFields, basePath)...)
 }
 
 // --- Value & Primitive Expression Emitters ---
@@ -606,7 +596,10 @@ func (e *cstEmitter) emitValueExpr(val ir.Value, basePath string) syntax.Expr {
 	case *ir.DurationValue:
 		return syntax.NewDuration(v.Seconds, v.Nanos)
 	case *ir.ByteSizeValue:
-		return byteSizeExprFromRaw(v.Bytes, v.Raw)
+		if _, unit, err := syntax.ParseByteSize(v.Raw); err == nil {
+			return syntax.NewByteSize(v.Bytes, unit)
+		}
+		return syntax.NewUint(v.Bytes)
 	case *ir.DataSourceValue:
 		return e.emitDataSourceExpr(v.Source)
 	case *ir.SDSRefValue:
@@ -650,10 +643,10 @@ func (e *cstEmitter) emitValueExpr(val ir.Value, basePath string) syntax.Expr {
 					leading = append(leading, promotedExtraLead...)
 				}
 				if len(leading) > 0 {
-					syntax.AttachExprLeadingComments(expr, leading)
+					syntax.AttachLeadingComments(expr, leading)
 				}
 				if inline != "" {
-					syntax.AttachExprInlineComment(expr, inline)
+					syntax.AttachInlineComment(expr, inline)
 				}
 			}
 			elems[i] = expr
@@ -675,73 +668,40 @@ func (e *cstEmitter) emitValueExpr(val ir.Value, basePath string) syntax.Expr {
 	}
 }
 
-func byteSizeExprFromRaw(bytes uint64, raw string) syntax.Expr {
-	for _, unit := range []syntax.ByteUnit{
-		syntax.UnitTiB, syntax.UnitGiB, syntax.UnitMiB, syntax.UnitKiB,
-		syntax.UnitTB, syntax.UnitGB, syntax.UnitMB, syntax.UnitKB, syntax.UnitB,
-	} {
-		if strings.HasSuffix(raw, string(unit)) {
-			return syntax.NewByteSize(bytes, unit)
-		}
-	}
-	return syntax.NewUint(bytes)
-}
-
 func (e *cstEmitter) emitByteSizeOrUint(v uint64) syntax.Expr {
 	if e.preserveByteUnits {
-		if raw, ok := schema.FormatByteSizeCanonical(v); ok {
-			return byteSizeExprFromRaw(v, raw)
+		if bs := syntax.NewByteSizeCanonical(v); bs != nil {
+			return bs
 		}
 	}
 	return syntax.NewUint(v)
 }
 
 func emitEnumExpr(val string) syntax.Expr {
-	if strings.HasPrefix(val, "enum(") && strings.HasSuffix(val, ")") {
-		numStr := val[len("enum(") : len(val)-1]
-		if n, err := strconv.ParseInt(numStr, 10, 32); err == nil {
-			return syntax.NewCall("enum", syntax.NewInt(n))
-		}
+	if n, ok := ir.ParseOpenEnum(val); ok {
+		return syntax.NewCall("enum", syntax.NewInt(int64(n)))
 	}
 	return syntax.NewIdent(val)
 }
 
-func (e *cstEmitter) emitStringList(ss []string, basePath string) *syntax.ListExpr {
-	elems := make([]syntax.Expr, len(ss))
-	for i, s := range ss {
-		expr := syntax.NewString(s)
-		if e.comments != nil && basePath != "" {
-			elemPath := indexPath(basePath, i)
-			leading, inline := e.claimAllLeadingAndInline(elemPath)
-			if len(leading) > 0 {
-				syntax.AttachExprLeadingComments(expr, leading)
-			}
-			if inline != "" {
-				syntax.AttachExprInlineComment(expr, inline)
-			}
+func emitScalarList[T any](e *cstEmitter, vals []T, basePath string, elemFn func(T) syntax.Expr) *syntax.ListExpr {
+	elems := make([]syntax.Expr, len(vals))
+	for i, v := range vals {
+		expr := elemFn(v)
+		if basePath != "" {
+			e.attachNodeComments(expr, indexPath(basePath, i))
 		}
 		elems[i] = expr
 	}
 	return syntax.NewList(elems...)
 }
 
+func (e *cstEmitter) emitStringList(ss []string, basePath string) *syntax.ListExpr {
+	return emitScalarList(e, ss, basePath, func(s string) syntax.Expr { return syntax.NewString(s) })
+}
+
 func (e *cstEmitter) emitUint32List(nums []uint32, basePath string) *syntax.ListExpr {
-	elems := make([]syntax.Expr, len(nums))
-	for i, n := range nums {
-		expr := syntax.NewUint(uint64(n))
-		if e.comments != nil && basePath != "" {
-			elemPath := indexPath(basePath, i)
-			leading, inline := e.claimAllLeadingAndInline(elemPath)
-			if len(leading) > 0 {
-				syntax.AttachExprLeadingComments(expr, leading)
-			}
-			if inline != "" {
-				syntax.AttachExprInlineComment(expr, inline)
-			}
-		}
-		elems[i] = expr
-	}
-	return syntax.NewList(elems...)
+	return emitScalarList(e, nums, basePath, func(n uint32) syntax.Expr { return syntax.NewUint(uint64(n)) })
 }
 
 func (e *cstEmitter) emitDataSourceExpr(ds *ir.DataSource) syntax.Expr {
@@ -766,7 +726,7 @@ func (e *cstEmitter) emitDataSourceItem(fieldName string, ds *ir.DataSource, dsP
 	if ds == nil {
 		return nil
 	}
-	claim := append(append([]string(nil), extraClaimPaths...), dsPath)
+	claim := concatPaths(extraClaimPaths, dsPath)
 	if !ds.UseBlockForm {
 		attr := syntax.NewAttribute(fieldName, e.emitDataSourceExpr(ds))
 		e.attachItemCommentsWithSubtree(attr, dsPath, claim...)
@@ -784,10 +744,7 @@ func (e *cstEmitter) emitDataSourceItem(fieldName string, ds *ir.DataSource, dsP
 		items = append(items, e.emitAttr("environment_variable", syntax.NewString(ds.Value), childPath(dsPath, "environment_variable")))
 	}
 	if ds.WatchedDirectory != nil {
-		wdPath := childPath(dsPath, "watched_directory")
-		wdBlk := syntax.NewBlock("watched_directory", nil, e.emitTypedMessageItems(ds.WatchedDirectory, wdPath)...)
-		e.attachItemComments(wdBlk, wdPath)
-		items = append(items, wdBlk)
+		items = append(items, e.emitTypedChildBlock("watched_directory", ds.WatchedDirectory, childPath(dsPath, "watched_directory")))
 	}
 	e.appendPassthrough(&items, ds.Passthrough, false, dsPath)
 	blk := syntax.NewBlock(fieldName, nil, items...)
@@ -801,7 +758,7 @@ func (e *cstEmitter) emitAddressItem(fieldName string, addr *ir.AddressSpec, add
 	}
 	if shorthand, ok := formatAddressShorthand(addr); ok {
 		attr := syntax.NewAttribute(fieldName, syntax.NewString(shorthand))
-		claim := append(append([]string(nil), extraClaimPaths...), addrPath, childPath(addrPath, "socket_address"), childPath(addrPath, "pipe"))
+		claim := concatPaths(extraClaimPaths, addrPath, childPath(addrPath, "socket_address"), childPath(addrPath, "pipe"))
 		e.attachItemCommentsWithSubtree(attr, addrPath, claim...)
 		return attr
 	}
@@ -810,7 +767,7 @@ func (e *cstEmitter) emitAddressItem(fieldName string, addr *ir.AddressSpec, add
 
 func (e *cstEmitter) emitAddressBlock(blockName string, addr *ir.AddressSpec, addrPath string, extraClaimPaths ...string) *syntax.Block {
 	var items []syntax.Item
-	claim := append(append([]string(nil), extraClaimPaths...), addrPath)
+	claim := concatPaths(extraClaimPaths, addrPath)
 	switch addr.Kind {
 	case ir.AddressSocket:
 		saPath := childPath(addrPath, "socket_address")
@@ -884,8 +841,7 @@ func (e *cstEmitter) emitCidrRangeBlock(blockName string, cr *ir.CidrRangeSpec, 
 	}
 	e.appendPassthrough(&items, cr.Passthrough, false, crPath)
 	blk := syntax.NewBlock(blockName, nil, items...)
-	claim := append(append([]string(nil), extraClaimPaths...), crPath)
-	e.attachItemComments(blk, claim...)
+	e.attachItemComments(blk, concatPaths(extraClaimPaths, crPath)...)
 	return blk
 }
 
@@ -985,15 +941,7 @@ func (e *cstEmitter) emitTypedPerFilterConfigAttr(exts []*ir.NamedExtension, map
 			expr = e.emitRawExtensionInlineBlock(ext.Raw, extPath)
 		}
 		ent := syntax.NewObjectEntry(ext.Key, expr)
-		if e.comments != nil {
-			leading, inline := e.claimAllLeadingAndInline(extPath)
-			if len(leading) > 0 {
-				syntax.AttachObjectEntryLeadingComments(&ent, leading)
-			}
-			if inline != "" {
-				syntax.AttachObjectEntryInlineComment(&ent, inline)
-			}
-		}
+		e.attachNodeComments(&ent, extPath)
 		entries = append(entries, ent)
 	}
 	return e.emitAttr("typed_per_filter_config", syntax.NewObject(entries...), mapPath)
@@ -1014,64 +962,22 @@ func (e *cstEmitter) emitBootstrap(bn *ir.BootstrapNode, basePath string) *synta
 		appendSection(&items, e.emitDynamicResources(bn.DynamicResources, childPath(basePath, "dynamic_resources")))
 	}
 	if bn.LayeredRuntime != nil {
-		lrPath := childPath(basePath, "layered_runtime")
-		lrBlk := syntax.NewBlock("layered_runtime", nil, e.emitTypedMessageItems(bn.LayeredRuntime, lrPath)...)
-		e.attachItemComments(lrBlk, lrPath)
-		appendSection(&items, lrBlk)
+		appendSection(&items, e.emitTypedChildBlock("layered_runtime", bn.LayeredRuntime, childPath(basePath, "layered_runtime")))
 	}
 	statsSinksPath := childPath(basePath, "stats_sinks")
 	for i, sink := range bn.StatsSinks {
 		sinkPath := indexPath(statsSinksPath, i)
-		tcPath := childPath(sinkPath, "typed_config")
-		var claim []string
-		if i == 0 {
-			claim = append(claim, statsSinksPath)
-		}
-		claim = append(claim, sinkPath)
-		if blk, ok := e.tryEmitFoldedExtension("stats_sink", sink.Name, sink.Typed, sink.Raw, passthroughIsEmpty(sink.Passthrough), tcPath, append(claim, tcPath)...); ok {
-			appendSection(&items, blk)
-			continue
-		}
-		var sItems []syntax.Item
-		if sink.Typed != nil {
-			sItems = append(sItems, e.emitTypedBlock(sink.Typed, tcPath))
-		} else if sink.Raw != nil {
-			sItems = append(sItems, e.emitRawExtensionBlock(sink.Raw, tcPath))
-		}
-		e.appendPassthrough(&sItems, sink.Passthrough, false, sinkPath)
-		sBlk := syntax.NewBlock("stats_sink", []string{sink.Name}, sItems...)
-		e.attachItemComments(sBlk, claim...)
-		appendSection(&items, sBlk)
+		claim := concatPaths(firstElemClaims(statsSinksPath, i), sinkPath)
+		appendSection(&items, e.emitExtensionBlock("stats_sink", syntax.NewLabelString(sink.Name), sink.Typed, sink.Raw, sink.Passthrough, sinkPath, childPath(sinkPath, "typed_config"), claim...))
 	}
 	bootExtsPath := childPath(basePath, "bootstrap_extensions")
 	for i, ext := range bn.BootstrapExtensions {
 		extPath := indexPath(bootExtsPath, i)
-		tcPath := childPath(extPath, "typed_config")
-		var claim []string
-		if i == 0 {
-			claim = append(claim, bootExtsPath)
-		}
-		claim = append(claim, extPath)
-		if blk, ok := e.tryEmitFoldedExtension("bootstrap_extension", ext.Name, ext.Typed, ext.Raw, passthroughIsEmpty(ext.Passthrough), tcPath, append(claim, tcPath)...); ok {
-			appendSection(&items, blk)
-			continue
-		}
-		var eItems []syntax.Item
-		if ext.Typed != nil {
-			eItems = append(eItems, e.emitTypedBlock(ext.Typed, tcPath))
-		} else if ext.Raw != nil {
-			eItems = append(eItems, e.emitRawExtensionBlock(ext.Raw, tcPath))
-		}
-		e.appendPassthrough(&eItems, ext.Passthrough, false, extPath)
-		eBlk := syntax.NewBlock("bootstrap_extension", []string{ext.Name}, eItems...)
-		e.attachItemComments(eBlk, claim...)
-		appendSection(&items, eBlk)
+		claim := concatPaths(firstElemClaims(bootExtsPath, i), extPath)
+		appendSection(&items, e.emitExtensionBlock("bootstrap_extension", syntax.NewLabelString(ext.Name), ext.Typed, ext.Raw, ext.Passthrough, extPath, childPath(extPath, "typed_config"), claim...))
 	}
 	if bn.OverloadManager != nil {
-		omPath := childPath(basePath, "overload_manager")
-		omBlk := syntax.NewBlock("overload_manager", nil, e.emitTypedMessageItems(bn.OverloadManager, omPath)...)
-		e.attachItemComments(omBlk, omPath)
-		appendSection(&items, omBlk)
+		appendSection(&items, e.emitTypedChildBlock("overload_manager", bn.OverloadManager, childPath(basePath, "overload_manager")))
 	}
 	e.appendPassthrough(&items, bn.Passthrough, true, basePath)
 
@@ -1130,11 +1036,7 @@ func (e *cstEmitter) emitAdmin(a *ir.AdminSpec, basePath string) *syntax.Block {
 	}
 	alListPath := childPath(basePath, "access_log")
 	for i, al := range a.AccessLogs {
-		var extra []string
-		if i == 0 {
-			extra = []string{alListPath}
-		}
-		items = append(items, e.emitAccessLog(al, indexPath(alListPath, i), extra...))
+		items = append(items, e.emitAccessLog(al, indexPath(alListPath, i), firstElemClaims(alListPath, i)...))
 	}
 	e.appendPassthrough(&items, a.Passthrough, false, basePath)
 	blk := syntax.NewBlock("admin", nil, items...)
@@ -1145,22 +1047,13 @@ func (e *cstEmitter) emitAdmin(a *ir.AdminSpec, basePath string) *syntax.Block {
 func (e *cstEmitter) emitDynamicResources(dr *ir.DynamicResourcesSpec, basePath string) *syntax.Block {
 	var items []syntax.Item
 	if dr.LDSConfig != nil {
-		p := childPath(basePath, "lds_config")
-		blk := syntax.NewBlock("lds_config", nil, e.emitTypedMessageItems(dr.LDSConfig, p)...)
-		e.attachItemComments(blk, p)
-		items = append(items, blk)
+		items = append(items, e.emitTypedChildBlock("lds_config", dr.LDSConfig, childPath(basePath, "lds_config")))
 	}
 	if dr.CDSConfig != nil {
-		p := childPath(basePath, "cds_config")
-		blk := syntax.NewBlock("cds_config", nil, e.emitTypedMessageItems(dr.CDSConfig, p)...)
-		e.attachItemComments(blk, p)
-		items = append(items, blk)
+		items = append(items, e.emitTypedChildBlock("cds_config", dr.CDSConfig, childPath(basePath, "cds_config")))
 	}
 	if dr.ADSConfig != nil {
-		p := childPath(basePath, "ads_config")
-		blk := syntax.NewBlock("ads_config", nil, e.emitTypedMessageItems(dr.ADSConfig, p)...)
-		e.attachItemComments(blk, p)
-		items = append(items, blk)
+		items = append(items, e.emitTypedChildBlock("ads_config", dr.ADSConfig, childPath(basePath, "ads_config")))
 	}
 	e.appendPassthrough(&items, dr.Passthrough, false, basePath)
 	blk := syntax.NewBlock("dynamic_resources", nil, items...)
@@ -1212,13 +1105,7 @@ func (e *cstEmitter) emitListener(name string, l *ir.ListenerSpec, basePath stri
 	aaListPath := childPath(basePath, "additional_addresses")
 	for i, aa := range l.AdditionalAddresses {
 		aaElemPath := indexPath(aaListPath, i)
-		aaAddrPath := childPath(aaElemPath, "address")
-		var extra []string
-		if i == 0 {
-			extra = append(extra, aaListPath)
-		}
-		extra = append(extra, aaElemPath)
-		items = append(items, e.emitAddressItem("additional_address", aa, aaAddrPath, extra...))
+		items = append(items, e.emitAddressItem("additional_address", aa, childPath(aaElemPath, "address"), concatPaths(firstElemClaims(aaListPath, i), aaElemPath)...))
 	}
 	if l.PerConnectionBufferLimit != nil {
 		items = append(items, e.emitAttr("per_connection_buffer_limit", e.emitByteSizeOrUint(uint64(*l.PerConnectionBufferLimit)), childPath(basePath, "per_connection_buffer_limit_bytes")))
@@ -1248,11 +1135,7 @@ func (e *cstEmitter) emitListener(name string, l *ir.ListenerSpec, basePath stri
 	}
 	alListPath := childPath(basePath, "access_log")
 	for i, al := range l.AccessLogs {
-		var extra []string
-		if i == 0 {
-			extra = []string{alListPath}
-		}
-		blk := e.emitAccessLog(al, indexPath(alListPath, i), extra...)
+		blk := e.emitAccessLog(al, indexPath(alListPath, i), firstElemClaims(alListPath, i)...)
 		if i == 0 {
 			appendSection(&items, blk)
 		} else {
@@ -1262,11 +1145,7 @@ func (e *cstEmitter) emitListener(name string, l *ir.ListenerSpec, basePath stri
 
 	lfListPath := childPath(basePath, "listener_filters")
 	for i, lf := range l.ListenerFilters {
-		var extra []string
-		if i == 0 {
-			extra = []string{lfListPath}
-		}
-		blk := e.emitListenerFilter(lf, indexPath(lfListPath, i), extra...)
+		blk := e.emitListenerFilter(lf, indexPath(lfListPath, i), firstElemClaims(lfListPath, i)...)
 		if i == 0 {
 			appendSection(&items, blk)
 		} else {
@@ -1276,11 +1155,7 @@ func (e *cstEmitter) emitListener(name string, l *ir.ListenerSpec, basePath stri
 
 	fcListPath := childPath(basePath, "filter_chains")
 	for i, fc := range l.FilterChains {
-		var extra []string
-		if i == 0 {
-			extra = []string{fcListPath}
-		}
-		appendSection(&items, e.emitFilterChain("filter_chain", fc, indexPath(fcListPath, i), extra...))
+		appendSection(&items, e.emitFilterChain("filter_chain", fc, indexPath(fcListPath, i), firstElemClaims(fcListPath, i)...))
 	}
 
 	if l.DefaultFilterChain != nil {
@@ -1295,9 +1170,9 @@ func (e *cstEmitter) emitListener(name string, l *ir.ListenerSpec, basePath stri
 
 func (e *cstEmitter) emitListenerFilter(lf *ir.ListenerFilterSpec, lfPath string, extraClaimPaths ...string) *syntax.Block {
 	tcPath := childPath(lfPath, "typed_config")
-	claim := append(append([]string(nil), extraClaimPaths...), lfPath)
+	claim := concatPaths(extraClaimPaths, lfPath)
 	canFold := lf.ShortName == "" && lf.FilterDisabled == nil && passthroughIsEmpty(lf.Passthrough)
-	if blk, ok := e.tryEmitFoldedExtension("listener_filter", lf.FilterName, lf.Typed, lf.Raw, canFold, tcPath, append(claim, tcPath)...); ok {
+	if blk, ok := e.tryEmitFoldedExtension("listener_filter", lf.FilterName, lf.Typed, lf.Raw, canFold, tcPath, concatPaths(claim, tcPath)...); ok {
 		return blk
 	}
 	var items []syntax.Item
@@ -1319,15 +1194,12 @@ func (e *cstEmitter) emitListenerFilter(lf *ir.ListenerFilterSpec, lfPath string
 	}
 
 	if lf.FilterDisabled != nil {
-		fdPath := childPath(lfPath, "filter_disabled")
-		fdBlk := syntax.NewBlock("filter_disabled", nil, e.emitTypedMessageItems(lf.FilterDisabled, fdPath)...)
-		e.attachItemComments(fdBlk, fdPath)
-		items = append(items, fdBlk)
+		items = append(items, e.emitTypedChildBlock("filter_disabled", lf.FilterDisabled, childPath(lfPath, "filter_disabled")))
 	}
 	e.appendPassthrough(&items, lf.Passthrough, false, lfPath)
 	blk := syntax.NewBlock("listener_filter", []string{label}, items...)
 	if lf.ShortName != "" {
-		e.attachItemComments(blk, append(claim, tcPath)...)
+		e.attachItemComments(blk, concatPaths(claim, tcPath)...)
 	} else {
 		e.attachItemComments(blk, claim...)
 	}
@@ -1349,16 +1221,11 @@ func (e *cstEmitter) emitFilterChain(blockName string, fc *ir.FilterChainSpec, f
 	}
 	fListPath := childPath(fcPath, "filters")
 	for i, nf := range fc.Filters {
-		var extra []string
-		if i == 0 {
-			extra = []string{fListPath}
-		}
-		appendSection(&items, e.emitNetworkFilter(nf, indexPath(fListPath, i), extra...))
+		appendSection(&items, e.emitNetworkFilter(nf, indexPath(fListPath, i), firstElemClaims(fListPath, i)...))
 	}
 	e.appendPassthrough(&items, fc.Passthrough, true, fcPath)
 	blk := syntax.NewBlock(blockName, labels, items...)
-	claim := append(append([]string(nil), extraClaimPaths...), fcPath)
-	e.attachItemComments(blk, claim...)
+	e.attachItemComments(blk, concatPaths(extraClaimPaths, fcPath)...)
 	return blk
 }
 
@@ -1369,11 +1236,7 @@ func (e *cstEmitter) emitFilterChainMatch(m *ir.FilterChainMatchSpec, basePath s
 	}
 	prList := childPath(basePath, "prefix_ranges")
 	for i, cr := range m.PrefixRanges {
-		var extra []string
-		if i == 0 {
-			extra = []string{prList}
-		}
-		items = append(items, e.emitCidrRangeBlock("prefix_range", cr, indexPath(prList, i), extra...))
+		items = append(items, e.emitCidrRangeBlock("prefix_range", cr, indexPath(prList, i), firstElemClaims(prList, i)...))
 	}
 	if len(m.ServerNames) > 0 {
 		p := childPath(basePath, "server_names")
@@ -1388,11 +1251,7 @@ func (e *cstEmitter) emitFilterChainMatch(m *ir.FilterChainMatchSpec, basePath s
 	}
 	sprList := childPath(basePath, "source_prefix_ranges")
 	for i, cr := range m.SourcePrefixRanges {
-		var extra []string
-		if i == 0 {
-			extra = []string{sprList}
-		}
-		items = append(items, e.emitCidrRangeBlock("source_prefix_range", cr, indexPath(sprList, i), extra...))
+		items = append(items, e.emitCidrRangeBlock("source_prefix_range", cr, indexPath(sprList, i), firstElemClaims(sprList, i)...))
 	}
 	if len(m.SourcePorts) > 0 {
 		p := childPath(basePath, "source_ports")
@@ -1414,20 +1273,7 @@ func (e *cstEmitter) emitTransportSocket(ts *ir.TransportSocketSpec, tsPath stri
 	if ts.TLS != nil {
 		return e.emitTlsContext(ts.SocketName, ts.TLS, tsPath)
 	}
-	tcPath := childPath(tsPath, "typed_config")
-	if blk, ok := e.tryEmitFoldedExtension("transport_socket", ts.SocketName, ts.Typed, ts.Raw, passthroughIsEmpty(ts.Passthrough), tcPath, tsPath, tcPath); ok {
-		return blk
-	}
-	var items []syntax.Item
-	if ts.Typed != nil {
-		items = append(items, e.emitTypedBlock(ts.Typed, tcPath))
-	} else if ts.Raw != nil {
-		items = append(items, e.emitRawExtensionBlock(ts.Raw, tcPath))
-	}
-	e.appendPassthrough(&items, ts.Passthrough, false, tsPath)
-	blk := syntax.NewBlock("transport_socket", []string{ts.SocketName}, items...)
-	e.attachItemComments(blk, tsPath)
-	return blk
+	return e.emitExtensionBlock("transport_socket", syntax.NewLabelString(ts.SocketName), ts.Typed, ts.Raw, ts.Passthrough, tsPath, childPath(tsPath, "typed_config"), tsPath)
 }
 
 func (e *cstEmitter) emitTlsContext(socketNameOverride string, tc *ir.TlsContextSpec, tsPath string) *syntax.Block {
@@ -1443,11 +1289,7 @@ func (e *cstEmitter) emitTlsContext(socketNameOverride string, tc *ir.TlsContext
 	}
 	certList := childPath(ctcPath, "tls_certificates")
 	for i, cert := range tc.Certificates {
-		var extra []string
-		if i == 0 {
-			extra = []string{certList}
-		}
-		items = append(items, e.emitTlsCertificate("certificate", cert, indexPath(certList, i), extra...))
+		items = append(items, e.emitTlsCertificate("certificate", cert, indexPath(certList, i), firstElemClaims(certList, i)...))
 	}
 	sdsList := childPath(ctcPath, "tls_certificate_sds_secret_configs")
 	if len(tc.CertificateSDS) == 1 {
@@ -1459,15 +1301,7 @@ func (e *cstEmitter) emitTlsContext(socketNameOverride string, tc *ir.TlsContext
 		for i, ref := range tc.CertificateSDS {
 			sdsi := indexPath(sdsList, i)
 			expr := e.emitSDSRefExpr(ref, sdsi)
-			if e.comments != nil {
-				leading, inline := e.claimAllLeadingAndInline(sdsi, childPath(sdsi, "name"), childPath(sdsi, "sds_config"))
-				if len(leading) > 0 {
-					syntax.AttachExprLeadingComments(expr, leading)
-				}
-				if inline != "" {
-					syntax.AttachExprInlineComment(expr, inline)
-				}
-			}
+			e.attachNodeComments(expr, sdsi, childPath(sdsi, "name"), childPath(sdsi, "sds_config"))
 			elems[i] = expr
 		}
 		items = append(items, e.emitAttr("certificate_sds", syntax.NewList(elems...), sdsList))
@@ -1558,8 +1392,7 @@ func (e *cstEmitter) emitTlsCertificate(blockName string, c *ir.TlsCertificateSp
 	}
 	e.appendPassthrough(&items, c.Passthrough, false, certPath)
 	blk := syntax.NewBlock(blockName, nil, items...)
-	claim := append(append([]string(nil), extraClaimPaths...), certPath)
-	e.attachItemComments(blk, claim...)
+	e.attachItemComments(blk, concatPaths(extraClaimPaths, certPath)...)
 	return blk
 }
 
@@ -1573,14 +1406,7 @@ func (e *cstEmitter) emitValidationContext(blockName string, vc *ir.ValidationCo
 	}
 	sanList := childPath(vcPath, "match_typed_subject_alt_names")
 	for i, san := range vc.MatchTypedSubjectAltNames {
-		sanPath := indexPath(sanList, i)
-		sanBlk := syntax.NewBlock("match_typed_subject_alt_name", nil, e.emitTypedMessageItems(san, sanPath)...)
-		if i == 0 {
-			e.attachItemComments(sanBlk, sanList, sanPath)
-		} else {
-			e.attachItemComments(sanBlk, sanPath)
-		}
-		items = append(items, sanBlk)
+		items = append(items, e.emitTypedChildBlock("match_typed_subject_alt_name", san, indexPath(sanList, i), firstElemClaims(sanList, i)...))
 	}
 	if vc.OnlyVerifyLeafCertCRL {
 		items = append(items, e.emitAttr("only_verify_leaf_cert_crl", syntax.NewBool(true), childPath(vcPath, "only_verify_leaf_cert_crl")))
@@ -1596,7 +1422,7 @@ func (e *cstEmitter) emitValidationContext(blockName string, vc *ir.ValidationCo
 
 func (e *cstEmitter) emitNetworkFilter(nf *ir.NetworkFilterSpec, nfPath string, extraClaimPaths ...string) *syntax.Block {
 	tcPath := childPath(nfPath, "typed_config")
-	claim := append(append([]string(nil), extraClaimPaths...), nfPath)
+	claim := concatPaths(extraClaimPaths, nfPath)
 	switch nf.Kind {
 	case ir.NetworkFilterHCM:
 		if nf.HCM != nil {
@@ -1607,19 +1433,7 @@ func (e *cstEmitter) emitNetworkFilter(nf *ir.NetworkFilterSpec, nfPath string, 
 			return e.emitTcpProxy(nf.TcpProxy, nfPath, tcPath, claim...)
 		}
 	}
-	if blk, ok := e.tryEmitFoldedExtension("network_filter", nf.FilterName, nf.Typed, nf.Raw, passthroughIsEmpty(nf.Passthrough), tcPath, append(claim, tcPath)...); ok {
-		return blk
-	}
-	var items []syntax.Item
-	if nf.Typed != nil {
-		items = append(items, e.emitTypedBlock(nf.Typed, tcPath))
-	} else if nf.Raw != nil {
-		items = append(items, e.emitRawExtensionBlock(nf.Raw, tcPath))
-	}
-	e.appendPassthrough(&items, nf.Passthrough, false, nfPath)
-	blk := syntax.NewBlock("network_filter", []string{nf.FilterName}, items...)
-	e.attachItemComments(blk, claim...)
-	return blk
+	return e.emitExtensionBlock("network_filter", syntax.NewLabelString(nf.FilterName), nf.Typed, nf.Raw, nf.Passthrough, nfPath, tcPath, claim...)
 }
 
 // --- HCM, AccessLog, HTTP Filters, TcpProxy ---
@@ -1666,11 +1480,7 @@ func (e *cstEmitter) emitHCM(hcm *ir.HttpConnectionManagerSpec, nfPath, tcPath s
 
 	alListPath := childPath(tcPath, "access_log")
 	for i, al := range hcm.AccessLogs {
-		var extra []string
-		if i == 0 {
-			extra = []string{alListPath}
-		}
-		blk := e.emitAccessLog(al, indexPath(alListPath, i), extra...)
+		blk := e.emitAccessLog(al, indexPath(alListPath, i), firstElemClaims(alListPath, i)...)
 		if i == 0 {
 			appendSection(&items, blk)
 		} else {
@@ -1692,18 +1502,11 @@ func (e *cstEmitter) emitHCM(hcm *ir.HttpConnectionManagerSpec, nfPath, tcPath s
 
 	ucListPath := childPath(tcPath, "upgrade_configs")
 	for i, uc := range hcm.UpgradeConfigs {
-		var extra []string
-		if i == 0 {
-			extra = []string{ucListPath}
-		}
-		appendSection(&items, e.emitUpgradeConfig(uc, indexPath(ucListPath, i), extra...))
+		appendSection(&items, e.emitUpgradeConfig(uc, indexPath(ucListPath, i), firstElemClaims(ucListPath, i)...))
 	}
 
 	if hcm.CommonHttpProtocolOptions != nil {
-		chpoPath := childPath(tcPath, "common_http_protocol_options")
-		chpoBlk := syntax.NewBlock("common_http_protocol_options", nil, e.emitTypedMessageItems(hcm.CommonHttpProtocolOptions, chpoPath)...)
-		e.attachItemComments(chpoBlk, chpoPath)
-		appendSection(&items, chpoBlk)
+		appendSection(&items, e.emitTypedChildBlock("common_http_protocol_options", hcm.CommonHttpProtocolOptions, childPath(tcPath, "common_http_protocol_options")))
 	}
 	if hcm.Http2 != nil {
 		appendSection(&items, e.emitHttp2Options("http2_protocol_options", hcm.Http2, childPath(tcPath, "http2_protocol_options")))
@@ -1714,8 +1517,7 @@ func (e *cstEmitter) emitHCM(hcm *ir.HttpConnectionManagerSpec, nfPath, tcPath s
 
 	e.appendPassthrough(&items, hcm.Passthrough, true, tcPath)
 	blk := syntax.NewBlock("http_connection_manager", nil, items...)
-	claim := append(append([]string(nil), extraClaimPaths...), tcPath)
-	e.attachItemComments(blk, claim...)
+	e.attachItemComments(blk, concatPaths(extraClaimPaths, tcPath)...)
 	return blk
 }
 
@@ -1729,21 +1531,7 @@ func (e *cstEmitter) emitTracing(tr *ir.TracingSpec, trPath string) *syntax.Bloc
 	}
 	if tr.Provider != nil {
 		pPath := childPath(trPath, "provider")
-		ptcPath := childPath(pPath, "typed_config")
-		if blk, ok := e.tryEmitFoldedExtension("provider", tr.Provider.Name, tr.Provider.Typed, tr.Provider.Raw, passthroughIsEmpty(tr.Provider.Passthrough), ptcPath, pPath, ptcPath); ok {
-			items = append(items, blk)
-		} else {
-			var pItems []syntax.Item
-			if tr.Provider.Typed != nil {
-				pItems = append(pItems, e.emitTypedBlock(tr.Provider.Typed, ptcPath))
-			} else if tr.Provider.Raw != nil {
-				pItems = append(pItems, e.emitRawExtensionBlock(tr.Provider.Raw, ptcPath))
-			}
-			e.appendPassthrough(&pItems, tr.Provider.Passthrough, false, pPath)
-			pBlk := syntax.NewBlock("provider", []string{tr.Provider.Name}, pItems...)
-			e.attachItemComments(pBlk, pPath)
-			items = append(items, pBlk)
-		}
+		items = append(items, e.emitExtensionBlock("provider", syntax.NewLabelString(tr.Provider.Name), tr.Provider.Typed, tr.Provider.Raw, tr.Provider.Passthrough, pPath, childPath(pPath, "typed_config"), pPath))
 	}
 	e.appendPassthrough(&items, tr.Passthrough, false, trPath)
 	blk := syntax.NewBlock("tracing", nil, items...)
@@ -1757,10 +1545,7 @@ func (e *cstEmitter) emitRds(rds *ir.RdsSpec, rdsPath string) *syntax.Block {
 		items = append(items, e.emitAttr("route_config_name", syntax.NewString(rds.RouteConfigName), childPath(rdsPath, "route_config_name")))
 	}
 	if rds.ConfigSource != nil {
-		csPath := childPath(rdsPath, "config_source")
-		csBlk := syntax.NewBlock("config_source", nil, e.emitTypedMessageItems(rds.ConfigSource, csPath)...)
-		e.attachItemComments(csBlk, csPath)
-		items = append(items, csBlk)
+		items = append(items, e.emitTypedChildBlock("config_source", rds.ConfigSource, childPath(rdsPath, "config_source")))
 	}
 	e.appendPassthrough(&items, rds.Passthrough, false, rdsPath)
 	blk := syntax.NewBlock("rds", nil, items...)
@@ -1770,9 +1555,9 @@ func (e *cstEmitter) emitRds(rds *ir.RdsSpec, rdsPath string) *syntax.Block {
 
 func (e *cstEmitter) emitAccessLog(al *ir.AccessLogSpec, alPath string, extraClaimPaths ...string) *syntax.Block {
 	tcPath := childPath(alPath, "typed_config")
-	claim := append(append([]string(nil), extraClaimPaths...), alPath)
+	claim := concatPaths(extraClaimPaths, alPath)
 	canFold := al.ShortName == "" && al.Path == "" && al.LogFormat == nil && al.Filter == nil && passthroughIsEmpty(al.Passthrough)
-	if blk, ok := e.tryEmitFoldedExtension("access_log", al.Name, al.Typed, al.Raw, canFold, tcPath, append(claim, tcPath)...); ok {
+	if blk, ok := e.tryEmitFoldedExtension("access_log", al.Name, al.Typed, al.Raw, canFold, tcPath, concatPaths(claim, tcPath)...); ok {
 		return blk
 	}
 	var items []syntax.Item
@@ -1786,10 +1571,7 @@ func (e *cstEmitter) emitAccessLog(al *ir.AccessLogSpec, alPath string, extraCla
 		items = append(items, e.emitAttr("path", syntax.NewString(al.Path), childPath(tcPath, "path")))
 	}
 	if al.LogFormat != nil {
-		lfPath := childPath(tcPath, "log_format")
-		lfBlk := syntax.NewBlock("log_format", nil, e.emitTypedMessageItems(al.LogFormat, lfPath)...)
-		e.attachItemComments(lfBlk, lfPath)
-		items = append(items, lfBlk)
+		items = append(items, e.emitTypedChildBlock("log_format", al.LogFormat, childPath(tcPath, "log_format")))
 	}
 	if al.Typed != nil {
 		items = append(items, e.emitTypedBlock(al.Typed, tcPath))
@@ -1797,15 +1579,12 @@ func (e *cstEmitter) emitAccessLog(al *ir.AccessLogSpec, alPath string, extraCla
 		items = append(items, e.emitRawExtensionBlock(al.Raw, tcPath))
 	}
 	if al.Filter != nil {
-		fPath := childPath(alPath, "filter")
-		fBlk := syntax.NewBlock("filter", nil, e.emitTypedMessageItems(al.Filter, fPath)...)
-		e.attachItemComments(fBlk, fPath)
-		items = append(items, fBlk)
+		items = append(items, e.emitTypedChildBlock("filter", al.Filter, childPath(alPath, "filter")))
 	}
 	e.appendPassthrough(&items, al.Passthrough, false, alPath)
 	blk := syntax.NewBlock("access_log", []string{label}, items...)
 	if al.ShortName != "" {
-		e.attachItemComments(blk, append(claim, tcPath)...)
+		e.attachItemComments(blk, concatPaths(claim, tcPath)...)
 	} else {
 		e.attachItemComments(blk, claim...)
 	}
@@ -1878,9 +1657,19 @@ func (e *cstEmitter) emitUpgradeConfig(uc *ir.UpgradeConfigSpec, ucPath string, 
 	}
 	e.appendPassthrough(&items, uc.Passthrough, false, ucPath)
 	blk := syntax.NewBlock("upgrade_config", nil, items...)
-	claim := append(append([]string(nil), extraClaimPaths...), ucPath)
-	e.attachItemComments(blk, claim...)
+	e.attachItemComments(blk, concatPaths(extraClaimPaths, ucPath)...)
 	return blk
+}
+
+func (e *cstEmitter) emitWeightedClustersBlock(wcs []*ir.WeightedClusterSpec, wcPath string) *syntax.Block {
+	wcList := childPath(wcPath, "clusters")
+	wcItems := make([]syntax.Item, 0, len(wcs))
+	for i, wc := range wcs {
+		wcItems = append(wcItems, e.emitWeightedCluster(wc, indexPath(wcList, i), firstElemClaims(wcList, i)...))
+	}
+	wcBlk := syntax.NewBlock("weighted_clusters", nil, wcItems...)
+	e.attachItemComments(wcBlk, wcPath)
+	return wcBlk
 }
 
 func (e *cstEmitter) emitTcpProxy(tp *ir.TcpProxySpec, nfPath, tcPath string, extraClaimPaths ...string) *syntax.Block {
@@ -1901,27 +1690,11 @@ func (e *cstEmitter) emitTcpProxy(tp *ir.TcpProxySpec, nfPath, tcPath string, ex
 		items = append(items, e.emitAttr("max_connect_attempts", syntax.NewUint(uint64(*tp.MaxConnectAttempts)), childPath(tcPath, "max_connect_attempts")))
 	}
 	if len(tp.WeightedClusters) > 0 {
-		wcPath := childPath(tcPath, "weighted_clusters")
-		wcList := childPath(wcPath, "clusters")
-		var wcItems []syntax.Item
-		for i, wc := range tp.WeightedClusters {
-			var extra []string
-			if i == 0 {
-				extra = []string{wcList}
-			}
-			wcItems = append(wcItems, e.emitWeightedCluster(wc, indexPath(wcList, i), extra...))
-		}
-		wcBlk := syntax.NewBlock("weighted_clusters", nil, wcItems...)
-		e.attachItemComments(wcBlk, wcPath)
-		appendSection(&items, wcBlk)
+		appendSection(&items, e.emitWeightedClustersBlock(tp.WeightedClusters, childPath(tcPath, "weighted_clusters")))
 	}
 	alListPath := childPath(tcPath, "access_log")
 	for i, al := range tp.AccessLogs {
-		var extra []string
-		if i == 0 {
-			extra = []string{alListPath}
-		}
-		blk := e.emitAccessLog(al, indexPath(alListPath, i), extra...)
+		blk := e.emitAccessLog(al, indexPath(alListPath, i), firstElemClaims(alListPath, i)...)
 		if i == 0 {
 			appendSection(&items, blk)
 		} else {
@@ -1933,8 +1706,7 @@ func (e *cstEmitter) emitTcpProxy(tp *ir.TcpProxySpec, nfPath, tcPath string, ex
 	}
 	e.appendPassthrough(&items, tp.Passthrough, true, tcPath)
 	blk := syntax.NewBlock("tcp_proxy", nil, items...)
-	claim := append(append([]string(nil), extraClaimPaths...), tcPath)
-	e.attachItemComments(blk, claim...)
+	e.attachItemComments(blk, concatPaths(extraClaimPaths, tcPath)...)
 	return blk
 }
 
@@ -1974,11 +1746,7 @@ func (e *cstEmitter) emitRouteConfig(name string, rc *ir.RouteConfigSpec, basePa
 	}
 	vhList := childPath(basePath, "virtual_hosts")
 	for i, vh := range rc.VirtualHosts {
-		var extra []string
-		if i == 0 {
-			extra = []string{vhList}
-		}
-		appendSection(&items, e.emitVirtualHost(vh, indexPath(vhList, i), extra...))
+		appendSection(&items, e.emitVirtualHost(vh, indexPath(vhList, i), firstElemClaims(vhList, i)...))
 	}
 	if rc.RequestHeaders != nil {
 		appendSection(&items, e.emitHeaderMutationsBlock("request_headers", rc.RequestHeaders, basePath, "request_headers_to_add", "request_headers_to_remove"))
@@ -2000,11 +1768,7 @@ func (e *cstEmitter) emitVirtualHost(vh *ir.VirtualHostSpec, vhPath string, extr
 	}
 	rList := childPath(vhPath, "routes")
 	for i, r := range vh.Routes {
-		var extra []string
-		if i == 0 {
-			extra = []string{rList}
-		}
-		appendSection(&items, e.emitRoute(r, indexPath(rList, i), extra...))
+		appendSection(&items, e.emitRoute(r, indexPath(rList, i), firstElemClaims(rList, i)...))
 	}
 	if vh.RequestHeaders != nil {
 		appendSection(&items, e.emitHeaderMutationsBlock("request_headers", vh.RequestHeaders, vhPath, "request_headers_to_add", "request_headers_to_remove"))
@@ -2020,8 +1784,7 @@ func (e *cstEmitter) emitVirtualHost(vh *ir.VirtualHostSpec, vhPath string, extr
 	}
 	e.appendPassthrough(&items, vh.Passthrough, true, vhPath)
 	blk := syntax.NewBlock("virtual_host", []string{vh.Name}, items...)
-	claim := append(append([]string(nil), extraClaimPaths...), vhPath)
-	e.attachItemComments(blk, claim...)
+	e.attachItemComments(blk, concatPaths(extraClaimPaths, vhPath)...)
 	return blk
 }
 
@@ -2064,8 +1827,7 @@ func (e *cstEmitter) emitRoute(r *ir.RouteSpec, rPath string, extraClaimPaths ..
 	}
 	e.appendPassthrough(&items, r.Passthrough, false, rPath)
 	blk := syntax.NewBlock("route", labels, items...)
-	claim := append(append([]string(nil), extraClaimPaths...), rPath)
-	e.attachItemComments(blk, claim...)
+	e.attachItemComments(blk, concatPaths(extraClaimPaths, rPath)...)
 	return blk
 }
 
@@ -2098,25 +1860,11 @@ func (e *cstEmitter) emitRouteMatch(m *ir.RouteMatchSpec, mPath string) *syntax.
 	}
 	hList := childPath(mPath, "headers")
 	for i, h := range m.Headers {
-		hPath := indexPath(hList, i)
-		hBlk := syntax.NewBlock("header", nil, e.emitTypedMessageItems(h, hPath)...)
-		if i == 0 {
-			e.attachItemComments(hBlk, hList, hPath)
-		} else {
-			e.attachItemComments(hBlk, hPath)
-		}
-		items = append(items, hBlk)
+		items = append(items, e.emitTypedChildBlock("header", h, indexPath(hList, i), firstElemClaims(hList, i)...))
 	}
 	qpList := childPath(mPath, "query_parameters")
 	for i, qp := range m.QueryParams {
-		qpPath := indexPath(qpList, i)
-		qpBlk := syntax.NewBlock("query_parameter", nil, e.emitTypedMessageItems(qp, qpPath)...)
-		if i == 0 {
-			e.attachItemComments(qpBlk, qpList, qpPath)
-		} else {
-			e.attachItemComments(qpBlk, qpPath)
-		}
-		items = append(items, qpBlk)
+		items = append(items, e.emitTypedChildBlock("query_parameter", qp, indexPath(qpList, i), firstElemClaims(qpList, i)...))
 	}
 	if m.Grpc != nil {
 		gPath := childPath(mPath, "grpc")
@@ -2156,30 +1904,14 @@ func (e *cstEmitter) emitForwardAction(fa *ir.ForwardActionSpec, faPath string) 
 		items = append(items, e.emitAttr("priority", emitEnumExpr(fa.Priority), childPath(faPath, "priority")))
 	}
 	if len(fa.WeightedClusters) > 0 {
-		wcPath := childPath(faPath, "weighted_clusters")
-		wcList := childPath(wcPath, "clusters")
-		var wcItems []syntax.Item
-		for i, wc := range fa.WeightedClusters {
-			var extra []string
-			if i == 0 {
-				extra = []string{wcList}
-			}
-			wcItems = append(wcItems, e.emitWeightedCluster(wc, indexPath(wcList, i), extra...))
-		}
-		wcBlk := syntax.NewBlock("weighted_clusters", nil, wcItems...)
-		e.attachItemComments(wcBlk, wcPath)
-		items = append(items, wcBlk)
+		items = append(items, e.emitWeightedClustersBlock(fa.WeightedClusters, childPath(faPath, "weighted_clusters")))
 	}
 	if fa.RetryPolicy != nil {
 		items = append(items, e.emitRetryPolicyBlock(fa.RetryPolicy, childPath(faPath, "retry_policy")))
 	}
 	ucList := childPath(faPath, "upgrade_configs")
 	for i, uc := range fa.UpgradeConfigs {
-		var extra []string
-		if i == 0 {
-			extra = []string{ucList}
-		}
-		items = append(items, e.emitRouteUpgradeConfig(uc, indexPath(ucList, i), extra...))
+		items = append(items, e.emitRouteUpgradeConfig(uc, indexPath(ucList, i), firstElemClaims(ucList, i)...))
 	}
 	e.appendPassthrough(&items, fa.Passthrough, false, faPath)
 	blk := syntax.NewBlock("forward", nil, items...)
@@ -2202,8 +1934,7 @@ func (e *cstEmitter) emitRouteUpgradeConfig(uc *ir.RouteUpgradeConfigSpec, ucPat
 	}
 	e.appendPassthrough(&items, uc.Passthrough, false, ucPath)
 	blk := syntax.NewBlock("upgrade_config", []string{uc.UpgradeType}, items...)
-	claim := append(append([]string(nil), extraClaimPaths...), ucPath, childPath(ucPath, "upgrade_type"))
-	e.attachItemComments(blk, claim...)
+	e.attachItemComments(blk, concatPaths(extraClaimPaths, ucPath, childPath(ucPath, "upgrade_type"))...)
 	return blk
 }
 
@@ -2223,8 +1954,7 @@ func (e *cstEmitter) emitWeightedCluster(wc *ir.WeightedClusterSpec, wcPath stri
 	}
 	e.appendPassthrough(&items, wc.Passthrough, false, wcPath)
 	blk := syntax.NewBlock("cluster", []string{wc.Name}, items...)
-	claim := append(append([]string(nil), extraClaimPaths...), wcPath, childPath(wcPath, "name"))
-	e.attachItemComments(blk, claim...)
+	e.attachItemComments(blk, concatPaths(extraClaimPaths, wcPath, childPath(wcPath, "name"))...)
 	return blk
 }
 
@@ -2298,10 +2028,7 @@ func (e *cstEmitter) emitCluster(name string, c *ir.ClusterSpec, cPath string, c
 		items = append(items, e.emitAttr("respect_dns_ttl", syntax.NewBool(true), childPath(cPath, "respect_dns_ttl")))
 	}
 	if c.CustomClusterType != nil {
-		ctPath := childPath(cPath, "cluster_type")
-		ctBlk := syntax.NewBlock("cluster_type", nil, e.emitTypedMessageItems(c.CustomClusterType, ctPath)...)
-		e.attachItemComments(ctBlk, ctPath)
-		appendSection(&items, ctBlk)
+		appendSection(&items, e.emitTypedChildBlock("cluster_type", c.CustomClusterType, childPath(cPath, "cluster_type")))
 	}
 	if c.CircuitBreakers != nil {
 		appendSection(&items, e.emitCircuitBreakers(c.CircuitBreakers, childPath(cPath, "circuit_breakers")))
@@ -2311,11 +2038,7 @@ func (e *cstEmitter) emitCluster(name string, c *ir.ClusterSpec, cPath string, c
 	}
 	hcList := childPath(cPath, "health_checks")
 	for i, hc := range c.HealthChecks {
-		var extra []string
-		if i == 0 {
-			extra = []string{hcList}
-		}
-		appendSection(&items, e.emitHealthCheck(hc, indexPath(hcList, i), extra...))
+		appendSection(&items, e.emitHealthCheck(hc, indexPath(hcList, i), firstElemClaims(hcList, i)...))
 	}
 	if c.TransportSocket != nil {
 		appendSection(&items, e.emitTransportSocket(c.TransportSocket, childPath(cPath, "transport_socket")))
@@ -2330,36 +2053,15 @@ func (e *cstEmitter) emitCluster(name string, c *ir.ClusterSpec, cPath string, c
 	if c.Http2 != nil {
 		appendSection(&items, e.emitHttp2Options("http2", c.Http2, childPath(cPath, "http2_protocol_options")))
 	}
+	tepoMap := childPath(cPath, "typed_extension_protocol_options")
 	if c.UpstreamProtocolOptions != nil {
 		const httpProtoKey = "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
-		tepoMap := childPath(cPath, "typed_extension_protocol_options")
-		upoPath := childPath(tepoMap, httpProtoKey)
-		upoBlk := syntax.NewBlock("upstream_protocol_options", nil, e.emitTypedMessageItems(c.UpstreamProtocolOptions, upoPath)...)
-		e.attachItemComments(upoBlk, tepoMap, upoPath)
-		appendSection(&items, upoBlk)
+		appendSection(&items, e.emitTypedChildBlock("upstream_protocol_options", c.UpstreamProtocolOptions, childPath(tepoMap, httpProtoKey), tepoMap))
 	}
-	tepoMap := childPath(cPath, "typed_extension_protocol_options")
 	for i, po := range c.ProtocolOptions {
 		poPath := childPath(tepoMap, po.Key)
-		var claim []string
-		if i == 0 {
-			claim = append(claim, tepoMap)
-		}
-		claim = append(claim, poPath)
-		keyTok := e.typeLabelToken(po.Key, false)
-		if blk, ok := e.tryEmitFoldedExtensionWithLabel("protocol_option", keyTok, po.Typed, po.Raw, true, poPath, claim...); ok {
-			appendSection(&items, blk)
-			continue
-		}
-		var pItems []syntax.Item
-		if po.Typed != nil {
-			pItems = append(pItems, e.emitTypedBlock(po.Typed, poPath))
-		} else if po.Raw != nil {
-			pItems = append(pItems, e.emitRawExtensionBlock(po.Raw, poPath))
-		}
-		pBlk := syntax.NewBlockWithLabels("protocol_option", []syntax.Token{keyTok}, pItems...)
-		e.attachItemComments(pBlk, claim...)
-		appendSection(&items, pBlk)
+		claim := concatPaths(firstElemClaims(tepoMap, i), poPath)
+		appendSection(&items, e.emitExtensionBlock("protocol_option", syntax.NewLabelString(po.Key), po.Typed, po.Raw, ir.Passthrough{}, poPath, poPath, claim...))
 	}
 
 	e.appendPassthrough(&items, c.Passthrough, true, cPath)
@@ -2401,11 +2103,7 @@ func (e *cstEmitter) emitCircuitBreakers(cb *ir.CircuitBreakersSpec, cbPath stri
 		}
 		e.appendPassthrough(&thItems, th.Passthrough, false, thPath)
 		thBlk := syntax.NewBlock(blockType, nil, thItems...)
-		var claim []string
-		if i == 0 {
-			claim = append(claim, thList)
-		}
-		claim = append(claim, thPath)
+		claim := concatPaths(firstElemClaims(thList, i), thPath)
 		if blockType != "threshold" {
 			claim = append(claim, childPath(thPath, "priority"))
 		}
@@ -2490,17 +2188,13 @@ func (e *cstEmitter) emitHealthCheck(hc *ir.HealthCheckSpec, hcPath string, extr
 		}
 	case ir.HealthCheckCustom:
 		if hc.Custom != nil {
-			cPath := childPath(hcPath, "custom_health_check")
-			cBlk := syntax.NewBlock("custom", nil, e.emitTypedMessageItems(hc.Custom, cPath)...)
-			e.attachItemComments(cBlk, cPath)
-			items = append(items, cBlk)
+			items = append(items, e.emitTypedChildBlock("custom", hc.Custom, childPath(hcPath, "custom_health_check")))
 		}
 	}
 
 	e.appendPassthrough(&items, hc.Passthrough, false, hcPath)
 	blk := syntax.NewBlock("health_check", nil, items...)
-	claim := append(append([]string(nil), extraClaimPaths...), hcPath)
-	e.attachItemComments(blk, claim...)
+	e.attachItemComments(blk, concatPaths(extraClaimPaths, hcPath)...)
 	return blk
 }
 
@@ -2526,11 +2220,7 @@ func (e *cstEmitter) emitHttpHealthCheck(h *ir.HttpHealthCheckSpec, hPath string
 		rItems = append(rItems, e.emitAttr("end", syntax.NewInt(r.End), childPath(rPath, "end")))
 		e.appendPassthrough(&rItems, r.Passthrough, false, rPath)
 		rBlk := syntax.NewBlock("expected_status", nil, rItems...)
-		if i == 0 {
-			e.attachItemComments(rBlk, esList, rPath)
-		} else {
-			e.attachItemComments(rBlk, rPath)
-		}
+		e.attachItemComments(rBlk, concatPaths(firstElemClaims(esList, i), rPath)...)
 		items = append(items, rBlk)
 	}
 	e.appendPassthrough(&items, h.Passthrough, false, hPath)
@@ -2546,11 +2236,7 @@ func (e *cstEmitter) emitTcpHealthCheck(t *ir.TcpHealthCheckSpec, tPath string) 
 	}
 	recList := childPath(tPath, "receive")
 	for i, r := range t.Receive {
-		var extra []string
-		if i == 0 {
-			extra = []string{recList}
-		}
-		items = append(items, e.emitHealthCheckPayload("receive", r, indexPath(recList, i), extra...))
+		items = append(items, e.emitHealthCheckPayload("receive", r, indexPath(recList, i), firstElemClaims(recList, i)...))
 	}
 	e.appendPassthrough(&items, t.Passthrough, false, tPath)
 	blk := syntax.NewBlock("tcp", nil, items...)
@@ -2568,8 +2254,7 @@ func (e *cstEmitter) emitHealthCheckPayload(blockName string, p *ir.HealthCheckP
 	}
 	e.appendPassthrough(&items, p.Passthrough, false, pPath)
 	blk := syntax.NewBlock(blockName, nil, items...)
-	claim := append(append([]string(nil), extraClaimPaths...), pPath)
-	e.attachItemComments(blk, claim...)
+	e.attachItemComments(blk, concatPaths(extraClaimPaths, pPath)...)
 	return blk
 }
 
@@ -2593,10 +2278,7 @@ func (e *cstEmitter) emitEds(eds *ir.EdsSpec, edsPath string) *syntax.Block {
 		items = append(items, e.emitAttr("service_name", syntax.NewString(eds.ServiceName), childPath(edsPath, "service_name")))
 	}
 	if eds.EDSConfig != nil {
-		cfgPath := childPath(edsPath, "eds_config")
-		cfgBlk := syntax.NewBlock("eds_config", nil, e.emitTypedMessageItems(eds.EDSConfig, cfgPath)...)
-		e.attachItemComments(cfgBlk, cfgPath)
-		items = append(items, cfgBlk)
+		items = append(items, e.emitTypedChildBlock("eds_config", eds.EDSConfig, childPath(edsPath, "eds_config")))
 	}
 	e.appendPassthrough(&items, eds.Passthrough, false, edsPath)
 	blk := syntax.NewBlock("eds", nil, items...)
@@ -2638,11 +2320,7 @@ func (e *cstEmitter) emitEndpoints(parentName string, ep *ir.EndpointsSpec, inli
 
 	locList := childPath(basePath, "endpoints")
 	for i, loc := range ep.Localities {
-		var extra []string
-		if i == 0 {
-			extra = []string{locList}
-		}
-		blk := e.emitLocalityEndpoints(loc, indexPath(locList, i), extra...)
+		blk := e.emitLocalityEndpoints(loc, indexPath(locList, i), firstElemClaims(locList, i)...)
 		if i > 0 || len(items) > 0 {
 			appendSection(&items, blk)
 		} else {
@@ -2651,16 +2329,12 @@ func (e *cstEmitter) emitEndpoints(parentName string, ep *ir.EndpointsSpec, inli
 	}
 
 	if ep.Policy != nil {
-		pPath := childPath(basePath, "policy")
-		pBlk := syntax.NewBlock("policy", nil, e.emitTypedMessageItems(ep.Policy, pPath)...)
-		e.attachItemComments(pBlk, pPath)
-		appendSection(&items, pBlk)
+		appendSection(&items, e.emitTypedChildBlock("policy", ep.Policy, childPath(basePath, "policy")))
 	}
 
 	e.appendPassthrough(&items, ep.Passthrough, true, basePath)
 	blk := syntax.NewBlock("endpoints", labels, items...)
-	claim := append(append([]string(nil), claimPaths...), childPath(basePath, "cluster_name"))
-	e.attachItemComments(blk, claim...)
+	e.attachItemComments(blk, concatPaths(claimPaths, childPath(basePath, "cluster_name"))...)
 	return blk
 }
 
@@ -2685,11 +2359,7 @@ func (e *cstEmitter) emitLocalityEndpoints(loc *ir.LocalityEndpointsSpec, locPat
 
 	epList := childPath(locPath, "lb_endpoints")
 	for i, ep := range loc.Endpoints {
-		var extra []string
-		if i == 0 {
-			extra = []string{epList}
-		}
-		blk := e.emitEndpoint(ep, indexPath(epList, i), extra...)
+		blk := e.emitEndpoint(ep, indexPath(epList, i), firstElemClaims(epList, i)...)
 		if i == 0 && len(items) > 0 {
 			appendSection(&items, blk)
 		} else {
@@ -2699,8 +2369,7 @@ func (e *cstEmitter) emitLocalityEndpoints(loc *ir.LocalityEndpointsSpec, locPat
 
 	e.appendPassthrough(&items, loc.Passthrough, len(items) > 0, locPath)
 	blk := syntax.NewBlock("locality", nil, items...)
-	claim := append(append([]string(nil), extraClaimPaths...), locPath, lclSub)
-	e.attachItemComments(blk, claim...)
+	e.attachItemComments(blk, concatPaths(extraClaimPaths, locPath, lclSub)...)
 	return blk
 }
 
@@ -2735,7 +2404,7 @@ func (e *cstEmitter) emitEndpoint(ep *ir.EndpointSpec, lbPath string, extraClaim
 	}
 	e.appendPassthrough(&items, ep.Passthrough, false, lbPath)
 	blk := syntax.NewBlock("endpoint", labels, items...)
-	claim := append(append([]string(nil), extraClaimPaths...), lbPath, epSub)
+	claim := concatPaths(extraClaimPaths, lbPath, epSub)
 	if addressShorthand {
 		claim = append(claim, addrPath, childPath(addrPath, "socket_address"), childPath(addrPath, "pipe"))
 		e.attachItemCommentsWithSubtree(blk, addrPath, claim...)
@@ -2763,11 +2432,7 @@ func (e *cstEmitter) emitSecret(name string, s *ir.SecretSpec, sPath string, cla
 		keysList := childPath(stkPath, "keys")
 		var stkItems []syntax.Item
 		for i, k := range s.SessionTicketKeys {
-			var extra []string
-			if i == 0 {
-				extra = []string{keysList}
-			}
-			stkItems = append(stkItems, e.emitDataSourceItem("key", k, indexPath(keysList, i), extra...))
+			stkItems = append(stkItems, e.emitDataSourceItem("key", k, indexPath(keysList, i), firstElemClaims(keysList, i)...))
 		}
 		stkBlk := syntax.NewBlock("session_ticket_keys", nil, stkItems...)
 		e.attachItemComments(stkBlk, stkPath)

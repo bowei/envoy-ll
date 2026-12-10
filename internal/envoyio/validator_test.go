@@ -90,7 +90,7 @@ func newHelperValidator(t *testing.T, mode, logicalName string, timeout time.Dur
 		EnvoyBin:    os.Args[0],
 		Timeout:     timeout,
 		LogicalName: logicalName,
-		ExtraArgs:   []string{"-test.run=^TestHelperProcess$", "--"},
+		extraArgs:   []string{"-test.run=^TestHelperProcess$", "--"},
 	}), trackPath
 }
 
@@ -124,8 +124,8 @@ func TestEnvoyValidatorFormatGuardE5201(t *testing.T) {
 			if len(diags) != 1 || diags[0].Code != CodeValidatorFormatError {
 				t.Fatalf("expected E5201 for format %q, got %v", fmtKind, diags)
 			}
-			if ClassifyDiagnostics(diags) != CategoryUsage {
-				t.Fatalf("expected CategoryUsage (exit 2) for E5201")
+			if !IsUsageCode(diags[0].Code) {
+				t.Fatalf("expected usage code (exit 2) for E5201")
 			}
 		})
 	}
@@ -139,8 +139,8 @@ func TestEnvoyValidatorMissingBinaryE5202(t *testing.T) {
 	if len(diags) != 1 || diags[0].Code != CodeValidatorBinNotFound {
 		t.Fatalf("expected E5202, got %v", diags)
 	}
-	if ClassifyDiagnostics(diags) != CategoryEnvoyFailure {
-		t.Fatalf("expected CategoryEnvoyFailure (exit 4) for E5202")
+	if !IsEnvoyFailureCode(diags[0].Code) {
+		t.Fatalf("expected envoy failure code (exit 4) for E5202")
 	}
 
 	// Missing via ELL_ENVOY_BIN env var.
@@ -230,8 +230,8 @@ func TestEnvoyValidatorRejectionPGVProtoPathE5203(t *testing.T) {
 	if d.Code != CodeValidatorRejected || d.Severity != diag.SeverityError {
 		t.Fatalf("expected E5203 error, got %+v", d)
 	}
-	if ClassifyDiagnostics(diags) != CategoryConfigRejection {
-		t.Fatalf("expected CategoryConfigRejection (exit 1) for E5203")
+	if IsUsageCode(diags[0].Code) || IsEnvoyFailureCode(diags[0].Code) {
+		t.Fatalf("expected config rejection (exit 1) for E5203")
 	}
 	if d.ProtoPath != "static_resources.clusters[0].connect_timeout" {
 		t.Fatalf("ProtoPath = %q, want static_resources.clusters[0].connect_timeout", d.ProtoPath)
@@ -288,8 +288,8 @@ func TestEnvoyValidatorTimeoutE5204(t *testing.T) {
 	if len(diags) != 1 || diags[0].Code != CodeValidatorTimeout {
 		t.Fatalf("expected E5204 timeout, got %v", diags)
 	}
-	if ClassifyDiagnostics(diags) != CategoryEnvoyFailure {
-		t.Fatalf("expected CategoryEnvoyFailure (exit 4) for E5204")
+	if !IsEnvoyFailureCode(diags[0].Code) {
+		t.Fatalf("expected envoy failure code (exit 4) for E5204")
 	}
 
 	entries, err := os.ReadDir(tmpDir)
@@ -310,8 +310,8 @@ func TestEnvoyValidatorSignalCrashE5205(t *testing.T) {
 	if len(diags) != 1 || diags[0].Code != CodeValidatorExecError {
 		t.Fatalf("expected E5205 signal crash, got %v", diags)
 	}
-	if ClassifyDiagnostics(diags) != CategoryEnvoyFailure {
-		t.Fatalf("expected CategoryEnvoyFailure (exit 4) for E5205")
+	if !IsEnvoyFailureCode(diags[0].Code) {
+		t.Fatalf("expected envoy failure code (exit 4) for E5205")
 	}
 	if !strings.Contains(diags[0].Message, "signal") {
 		t.Fatalf("expected signal mention in E5205 message, got %q", diags[0].Message)

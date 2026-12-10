@@ -1,8 +1,10 @@
-package cli
+package htmlview
 
 import (
 	"encoding/json"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -11,6 +13,34 @@ import (
 	"github.com/envoy-little-lang/ell/internal/protodocs"
 	"github.com/envoy-little-lang/ell/internal/syntax"
 )
+
+func loadDOMHarnessPrefix(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "dom_harness.js"))
+	if err != nil {
+		t.Fatalf("read testdata/dom_harness.js: %v", err)
+	}
+	return string(raw)
+}
+
+func extractProtoDocsPayload(t *testing.T, htmlDoc string) *DocsPayload {
+	t.Helper()
+	const openTag = `<script id="ell-protodocs" type="application/json">`
+	s := strings.Index(htmlDoc, openTag)
+	if s < 0 {
+		t.Fatal("HTML missing #ell-protodocs JSON script block")
+	}
+	s += len(openTag)
+	e := strings.Index(htmlDoc[s:], `</script>`)
+	if e < 0 {
+		t.Fatal("HTML missing closing </script> for #ell-protodocs")
+	}
+	payload, err := UnmarshalDocsPayload([]byte(htmlDoc[s : s+e]))
+	if err != nil {
+		t.Fatalf("invalid #ell-protodocs JSON: %v", err)
+	}
+	return payload
+}
 
 // =============================================================================
 // Strict HTML5 Structure, Balance, Unique-ID & Referential Integrity Validator
@@ -95,7 +125,7 @@ func validateDiffHTMLDocument(t *testing.T, htmlDoc string) parsedHTMLStats {
 					t.Fatalf("invalid #ell-backrefs JSON: %v\nbody: %s", err, body)
 				}
 			} else if strings.Contains(openTag, `id="ell-protodocs"`) {
-				if _, err := protodocs.UnmarshalJSON([]byte(body)); err != nil {
+				if _, err := UnmarshalDocsPayload([]byte(body)); err != nil {
 					t.Fatalf("invalid #ell-protodocs JSON: %v", err)
 				}
 			} else if strings.Contains(openTag, `id="ell-dataflow"`) {
@@ -320,7 +350,7 @@ cluster "backend" {
 
 	// Quadrant 1: XDSReportEquivalent=true, HasChanges=false
 	t.Run("equiv_no_changes", func(t *testing.T) {
-		out := renderHTMLDiff(noChangeDiff, diffHTMLOptions{
+		out := RenderDiff(noChangeDiff, DiffOptions{
 			LeftTitle:           "left.ell",
 			RightTitle:          "right.ell",
 			ThemeName:           "dark",
@@ -344,7 +374,7 @@ cluster "backend" {
 
 	// Quadrant 2: XDSReportEquivalent=true, HasChanges=true
 	t.Run("equiv_with_changes", func(t *testing.T) {
-		out := renderHTMLDiff(hasChangeDiff, diffHTMLOptions{
+		out := RenderDiff(hasChangeDiff, DiffOptions{
 			LeftTitle:           "left.ell",
 			RightTitle:          "right.ell",
 			ThemeName:           "dark",
@@ -362,7 +392,7 @@ cluster "backend" {
 
 	// Quadrant 3: XDSReportEquivalent=false, HasChanges=true
 	t.Run("differs_with_changes", func(t *testing.T) {
-		out := renderHTMLDiff(hasChangeDiff, diffHTMLOptions{
+		out := RenderDiff(hasChangeDiff, DiffOptions{
 			LeftTitle:           "left.ell",
 			RightTitle:          "right.ell",
 			ThemeName:           "dark",
@@ -384,7 +414,7 @@ cluster "backend" {
 
 	// Quadrant 4: XDSReportEquivalent=false, HasChanges=false
 	t.Run("differs_no_structural_changes", func(t *testing.T) {
-		out := renderHTMLDiff(noChangeDiff, diffHTMLOptions{
+		out := RenderDiff(noChangeDiff, DiffOptions{
 			LeftTitle:           "left.ell",
 			RightTitle:          "right.ell",
 			ThemeName:           "dark",
@@ -407,7 +437,7 @@ cluster "backend" {
 
 	// Nil DocumentDiff safety
 	t.Run("nil_diff", func(t *testing.T) {
-		out := renderHTMLDiff(nil, diffHTMLOptions{XDSReportEquivalent: true})
+		out := RenderDiff(nil, DiffOptions{XDSReportEquivalent: true})
 		validateDiffHTMLDocument(t, out)
 	})
 }
@@ -415,9 +445,9 @@ cluster "backend" {
 func TestDiffHTMLRenderAllSixThemesAndJSValidation(t *testing.T) {
 	diff := parseAndDiff(t, `cluster "a" { type = STATIC }`, `cluster "a" { type = STRICT_DNS }`)
 
-	for _, theme := range viewThemeOrder {
+	for _, theme := range ThemeNames {
 		t.Run(theme, func(t *testing.T) {
-			out := renderHTMLDiff(diff, diffHTMLOptions{
+			out := RenderDiff(diff, DiffOptions{
 				LeftTitle:       "a.ell",
 				RightTitle:      "b.ell",
 				ThemeName:       theme,
@@ -431,8 +461,8 @@ func TestDiffHTMLRenderAllSixThemesAndJSValidation(t *testing.T) {
 				t.Errorf("missing selected theme option for %q", theme)
 			}
 			for _, cssVar := range []string{"--diff-add-bg:", "--diff-del-bg:", "--diff-mod-bg:", "--diff-add-border:", "--diff-del-border:"} {
-				if strings.Count(out, cssVar) < len(viewThemeOrder) {
-					t.Errorf("expected CSS var %s defined in all %d themes, found %d", cssVar, len(viewThemeOrder), strings.Count(out, cssVar))
+				if strings.Count(out, cssVar) < len(ThemeNames) {
+					t.Errorf("expected CSS var %s defined in all %d themes, found %d", cssVar, len(ThemeNames), strings.Count(out, cssVar))
 				}
 			}
 			// Verify JS syntax with Node.js on the first theme if node is installed.
@@ -449,7 +479,7 @@ func TestDiffHTMLRenderAllSixThemesAndJSValidation(t *testing.T) {
 	}
 
 	// Unknown theme falls back to dark and ShowLineNumbers=false adds hide-ln.
-	out := renderHTMLDiff(diff, diffHTMLOptions{ThemeName: "nonexistent", ShowLineNumbers: false})
+	out := RenderDiff(diff, DiffOptions{ThemeName: "nonexistent", ShowLineNumbers: false})
 	validateDiffHTMLDocument(t, out)
 	if !strings.Contains(out, `data-theme="dark"`) {
 		t.Errorf("unknown theme should fall back to dark")
@@ -499,7 +529,7 @@ cluster "c1" {
 }
 `
 	diff := parseAndDiff(t, left, right)
-	out := renderHTMLDiff(diff, diffHTMLOptions{LeftTitle: "a.ell", RightTitle: "b.ell", ShowLineNumbers: true})
+	out := RenderDiff(diff, DiffOptions{LeftTitle: "a.ell", RightTitle: "b.ell", ShowLineNumbers: true})
 	stats := validateDiffHTMLDocument(t, out)
 
 	// Both filter_chain "default" definitions must exist with distinct IDs.
@@ -726,7 +756,7 @@ secret "tls_cert" {
 }
 `
 	diff := parseAndDiff(t, left, right)
-	out := renderHTMLDiff(diff, diffHTMLOptions{LeftTitle: "a.ell", RightTitle: "b.ell", ShowLineNumbers: true})
+	out := RenderDiff(diff, DiffOptions{LeftTitle: "a.ell", RightTitle: "b.ell", ShowLineNumbers: true})
 	stats := validateDiffHTMLDocument(t, out)
 
 	// Verify all expected definition targets received backreferences:
@@ -807,7 +837,7 @@ cluster "c" {
 }
 `
 	diff := parseAndDiff(t, left, right)
-	out := renderHTMLDiff(diff, diffHTMLOptions{LeftTitle: "a.ell", RightTitle: "b.ell", ShowLineNumbers: true})
+	out := RenderDiff(diff, DiffOptions{LeftTitle: "a.ell", RightTitle: "b.ell", ShowLineNumbers: true})
 	validateDiffHTMLDocument(t, out)
 
 	// Modified scalar %let $timeout: id="def-let-timeout" on enclosing .diff-node.diff-modified,
@@ -923,7 +953,7 @@ cluster "added_block" {
 }
 `
 	diff := parseAndDiff(t, left, right)
-	out := renderHTMLDiff(diff, diffHTMLOptions{
+	out := RenderDiff(diff, DiffOptions{
 		LeftTitle:        `a"><script>alert(1)</script>.ell`,
 		RightTitle:       `b</script><img src=x onerror=alert(1)>.ell`,
 		ThemeName:        "dark",
@@ -1064,7 +1094,7 @@ listener "fc_mod" {
 cluster "c1" { type = STATIC }
 `
 	diff := parseAndDiff(t, left, right)
-	out := renderHTMLDiff(diff, diffHTMLOptions{LeftTitle: "a.ell", RightTitle: "b.ell", ShowLineNumbers: true})
+	out := RenderDiff(diff, DiffOptions{LeftTitle: "a.ell", RightTitle: "b.ell", ShowLineNumbers: true})
 	stats := validateDiffHTMLDocument(t, out)
 
 	// Listener BodyRef transition: fc_new inside the Added Right body of listener "edge" is indexed & uniquely emitted!
@@ -1159,7 +1189,7 @@ cluster "backend" {
 }
 `
 	diff := parseAndDiff(t, left, right)
-	out := renderHTMLDiff(diff, diffHTMLOptions{
+	out := RenderDiff(diff, DiffOptions{
 		LeftTitle:       "a.ell",
 		RightTitle:      "b.ell",
 		ThemeName:       "dark",
@@ -1266,7 +1296,7 @@ cluster "added_whole" {
 }
 `
 	diff := parseAndDiff(t, left, right)
-	out := renderHTMLDiff(diff, diffHTMLOptions{
+	out := RenderDiff(diff, DiffOptions{
 		LeftTitle:       "a.ell",
 		RightTitle:      "b.ell",
 		ThemeName:       "dark",
@@ -1401,7 +1431,7 @@ cluster "backend" {
 }
 `
 	diff := parseAndDiff(t, left, right)
-	out := renderHTMLDiff(diff, diffHTMLOptions{
+	out := RenderDiff(diff, DiffOptions{
 		LeftTitle:       "a.ell",
 		RightTitle:      "b.ell",
 		ThemeName:       "dark",

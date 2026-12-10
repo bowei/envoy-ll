@@ -42,48 +42,62 @@ Flags:
 `)
 }
 
+type decompileFlags struct {
+	outPath           string
+	descriptorSets    stringSliceFlag
+	noSugar           bool
+	noAliases         bool
+	noLet             bool
+	noStringSplit     bool
+	noComments        bool
+	includeStatic     bool
+	includeDynamic    bool
+	mergeCommentsPath string
+	showStats         bool
+}
+
+func (f *decompileFlags) register(fs *flag.FlagSet, withNoComments bool) {
+	fs.StringVar(&f.outPath, "o", "", "output file path")
+	fs.Var(&f.descriptorSets, "descriptor-set", "protobuf FileDescriptorSet path")
+	fs.BoolVar(&f.noSugar, "no-sugar", false, "emit Tier-2 typed blocks instead of Tier-1 sugar")
+	fs.BoolVar(&f.noAliases, "no-aliases", false, "disable automatic %type_alias shortening")
+	fs.BoolVar(&f.noLet, "no-let", false, "disable automatic %let deduplication")
+	fs.BoolVar(&f.noStringSplit, "no-string-split", false, "disable automatic long-string splitting")
+	if withNoComments {
+		fs.BoolVar(&f.noComments, "no-comments", false, "disable preserving comments from input YAML")
+	}
+	fs.BoolVar(&f.includeStatic, "include-static", true, "include static resources from config-dump")
+	fs.BoolVar(&f.includeDynamic, "include-dynamic", true, "include dynamic active resources from config-dump")
+	fs.StringVar(&f.mergeCommentsPath, "merge-comments", "", "existing .ell file whose comments should be preserved")
+	fs.BoolVar(&f.showStats, "stats", false, "print decompilation tier stats to stderr")
+}
+
+func (f *decompileFlags) toOptions(reg *schema.SchemaRegistry) decompiler.DecompileOptions {
+	opts := decompiler.DefaultDecompileOptions()
+	opts.Registry = reg
+	opts.NoSugar = f.noSugar
+	opts.DisableTypeAliases = f.noAliases
+	opts.DisableLetExtraction = f.noLet
+	opts.DisableStringSplit = f.noStringSplit
+	opts.DisableYAMLComments = f.noComments || f.mergeCommentsPath != ""
+	opts.IncludeStatic = f.includeStatic
+	opts.IncludeDynamic = f.includeDynamic
+	opts.PreserveByteUnits = true
+	return opts
+}
+
 func runDecompile(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) int {
 	fs := flag.NewFlagSet("decompile", flag.ContinueOnError)
 	var (
-		outPath           string
-		fromStr           string
-		descriptorSets    stringSliceFlag
-		noSugar           bool
-		noAliases         bool
-		noLet             bool
-		noStringSplit     bool
-		noComments        bool
-		includeStatic     bool
-		includeDynamic    bool
-		mergeCommentsPath string
-		showStats         bool
+		fromStr string
+		dflags  decompileFlags
 	)
-	fs.StringVar(&outPath, "o", "", "output file path")
 	fs.StringVar(&fromStr, "from", string(schema.FormatAuto), "input wire format")
-	fs.Var(&descriptorSets, "descriptor-set", "protobuf FileDescriptorSet path")
-	fs.BoolVar(&noSugar, "no-sugar", false, "emit Tier-2 typed blocks instead of Tier-1 sugar")
-	fs.BoolVar(&noAliases, "no-aliases", false, "disable automatic %type_alias shortening")
-	fs.BoolVar(&noLet, "no-let", false, "disable automatic %let deduplication")
-	fs.BoolVar(&noStringSplit, "no-string-split", false, "disable automatic long-string splitting")
-	fs.BoolVar(&noComments, "no-comments", false, "disable preserving comments from input YAML")
-	fs.BoolVar(&includeStatic, "include-static", true, "include static resources from config-dump")
-	fs.BoolVar(&includeDynamic, "include-dynamic", true, "include dynamic active resources from config-dump")
-	fs.StringVar(&mergeCommentsPath, "merge-comments", "", "existing .ell file whose comments should be preserved")
-	fs.BoolVar(&showStats, "stats", false, "print decompilation tier stats to stderr")
-	diagFmtStr, colorStr := registerCommonDiagFlags(fs, gopts)
+	dflags.register(fs, true)
 
-	positionals, help, err := parseFlagsInterspersed(fs, args)
-	if help {
-		printDecompileUsage(ioCfg.Stdout)
-		return ExitOK
-	}
-	if err != nil {
-		return finishOutcome(usageErrorOutcome(err.Error(), "run 'ell decompile --help' for usage"), ioCfg, gopts)
-	}
-
-	gopts, diagErr := resolveCommonDiagFlags(*diagFmtStr, *colorStr, gopts)
-	if diagErr != nil {
-		return finishOutcome(runOutcome{diags: []diag.Diagnostic{*diagErr}, usageErr: true}, ioCfg, gopts)
+	positionals, gopts, exitCode, done := parseSubcommand(fs, args, printDecompileUsage, ioCfg, gopts)
+	if done {
+		return exitCode
 	}
 
 	if len(positionals) > 1 {
@@ -101,7 +115,7 @@ func runDecompile(ctx context.Context, args []string, ioCfg IO, gopts globalOpts
 		), ioCfg, gopts)
 	}
 
-	reg, regDiags := loadRegistry(descriptorSets)
+	reg, regDiags := loadRegistry(dflags.descriptorSets)
 	if len(regDiags) > 0 {
 		return finishOutcome(runOutcome{diags: regDiags}, ioCfg, gopts)
 	}
@@ -117,20 +131,11 @@ func runDecompile(ctx context.Context, args []string, ioCfg IO, gopts globalOpts
 
 	sources := map[string][]byte{in.name: in.data}
 
-	opts := decompiler.DefaultDecompileOptions()
-	opts.Registry = reg
+	opts := dflags.toOptions(reg)
 	opts.Format = fromFmt
-	opts.NoSugar = noSugar
-	opts.DisableTypeAliases = noAliases
-	opts.DisableLetExtraction = noLet
-	opts.DisableStringSplit = noStringSplit
-	opts.DisableYAMLComments = noComments || mergeCommentsPath != ""
-	opts.IncludeStatic = includeStatic
-	opts.IncludeDynamic = includeDynamic
-	opts.PreserveByteUnits = true
 
 	res, decompDiags := decompiler.Decompile(ctx, in.data, opts)
-	return finalizeDecompileOutput(res, decompDiags, sources, mergeCommentsPath, showStats, outPath, ioCfg, gopts)
+	return finalizeDecompileOutput(res, decompDiags, sources, dflags.mergeCommentsPath, dflags.showStats, dflags.outPath, ioCfg, gopts)
 }
 
 func finalizeDecompileOutput(
@@ -163,7 +168,7 @@ func finalizeDecompileOutput(
 		return finishOutcome(runOutcome{diags: allDiags, sources: sources, usageErr: true}, ioCfg, gopts)
 	}
 
-	if showStats && gopts.diagFormat == DiagFormatText {
+	if showStats && gopts.diagFormat == diagFormatText {
 		writeDecompileStats(ioCfg.Stderr, res)
 	}
 
@@ -191,7 +196,7 @@ func applyMergeComments(existingPath string, targetCST *syntax.File, sources map
 	raw, err := os.ReadFile(existingPath)
 	if err != nil {
 		return nil, []diag.Diagnostic{{
-			Code:     CodeMergeCommentsRead,
+			Code:     codeMergeCommentsRead,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("failed to read --merge-comments file %q: %v", existingPath, err),
 			Hint:     "verify that the existing .ell file exists and is readable",
@@ -205,7 +210,7 @@ func applyMergeComments(existingPath string, targetCST *syntax.File, sources map
 	if diag.HasErrors(parseDiags) {
 		diags := append([]diag.Diagnostic(nil), parseDiags...)
 		diags = append(diags, diag.Diagnostic{
-			Code:     CodeMergeCommentsParse,
+			Code:     codeMergeCommentsParse,
 			Severity: diag.SeverityError,
 			Message:  fmt.Sprintf("cannot merge comments from invalid ELL file %q", existingPath),
 			Span:     diag.Span{File: existingPath},
@@ -219,7 +224,7 @@ func applyMergeComments(existingPath string, targetCST *syntax.File, sources map
 
 	if unmatched := countUnmatchedComments(mergedCST); unmatched > 0 {
 		diags = append(diags, diag.Diagnostic{
-			Code:     CodeWarnUnmatchedComments,
+			Code:     codeWarnUnmatchedComments,
 			Severity: diag.SeverityWarning,
 			Message: fmt.Sprintf(
 				"%d comment(s) from %s had no matching block/attribute in the decompiled config and were preserved at end of file under %s",

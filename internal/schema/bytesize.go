@@ -30,6 +30,28 @@ var intWrapperFullNames = map[protoreflect.FullName]struct{}{
 	"google.protobuf.Int64Value":  {},
 }
 
+func hasExcludedByteUnitSuffix(name string) bool {
+	return strings.HasSuffix(name, "_kb") ||
+		strings.HasSuffix(name, "_mb") ||
+		strings.HasSuffix(name, "_gb") ||
+		strings.HasSuffix(name, "_kib") ||
+		strings.HasSuffix(name, "_mib") ||
+		strings.HasSuffix(name, "_gib")
+}
+
+func isIntFieldTypeMeta(protoType, typeRef string) bool {
+	if strings.HasPrefix(protoType, "repeated ") || strings.HasPrefix(protoType, "map<") {
+		return false
+	}
+	switch protoType {
+	case "int32", "int64", "uint32", "uint64",
+		"sint32", "sint64", "fixed32", "fixed64", "sfixed32", "sfixed64":
+		return true
+	}
+	_, ok := intWrapperFullNames[protoreflect.FullName(typeRef)]
+	return ok
+}
+
 // IsByteSizeField reports whether fd represents a raw byte count eligible for
 // canonical binary byte-size unit formatting (KiB/MiB/GiB) per ADR-004 & §2.3.4.
 func (r *SchemaRegistry) IsByteSizeField(fd protoreflect.FieldDescriptor) bool {
@@ -58,12 +80,7 @@ func (r *SchemaRegistry) IsByteSizeField(fd protoreflect.FieldDescriptor) bool {
 
 	// 2. Unit Exclusion Gate: fields whose unit is already KB/MB/GB/KiB/MiB/GiB.
 	name := string(fd.Name())
-	if strings.HasSuffix(name, "_kb") ||
-		strings.HasSuffix(name, "_mb") ||
-		strings.HasSuffix(name, "_gb") ||
-		strings.HasSuffix(name, "_kib") ||
-		strings.HasSuffix(name, "_mib") ||
-		strings.HasSuffix(name, "_gib") {
+	if hasExcludedByteUnitSuffix(name) {
 		return false
 	}
 
@@ -75,6 +92,40 @@ func (r *SchemaRegistry) IsByteSizeField(fd protoreflect.FieldDescriptor) bool {
 	// 4. Curated Envoy v3 table.
 	_, ok := byteSizeCuratedFields[fd.FullName()]
 	return ok
+}
+
+// IsByteSizeFieldMeta reports whether a protobuf field described by string
+// metadata (e.g. from protodocs.FieldDoc) represents a raw byte count under the
+// same rules as SchemaRegistry.IsByteSizeField.
+func IsByteSizeFieldMeta(msgFullName, fieldName, protoType, typeRef string) bool {
+	if fieldName == "" || !isIntFieldTypeMeta(protoType, typeRef) || hasExcludedByteUnitSuffix(fieldName) {
+		return false
+	}
+	if strings.HasSuffix(fieldName, "_bytes") || strings.HasSuffix(fieldName, "_byte_size") {
+		return true
+	}
+	_, ok := byteSizeCuratedFields[protoreflect.FullName(msgFullName+"."+fieldName)]
+	return ok
+}
+
+// IsByteSizeCandidateMeta reports whether an added integer field might
+// represent a raw byte count not already handled by suffix rules or curation.
+func IsByteSizeCandidateMeta(msgFullName, fieldName, protoType, typeRef string) bool {
+	if fieldName == "" || !isIntFieldTypeMeta(protoType, typeRef) || hasExcludedByteUnitSuffix(fieldName) {
+		return false
+	}
+	if strings.HasSuffix(fieldName, "_bytes") || strings.HasSuffix(fieldName, "_byte_size") {
+		return false
+	}
+	if _, ok := byteSizeCuratedFields[protoreflect.FullName(msgFullName+"."+fieldName)]; ok {
+		return false
+	}
+	for _, kw := range []string{"size", "length", "limit", "buffer", "window"} {
+		if strings.Contains(fieldName, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 const (

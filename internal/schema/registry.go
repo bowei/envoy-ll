@@ -3,6 +3,7 @@ package schema
 import (
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -58,7 +59,44 @@ type baseSnapshot struct {
 var (
 	baseSnapOnce sync.Once
 	baseSnap     *baseSnapshot
+
+	defaultRegOnce sync.Once
+	defaultReg     *SchemaRegistry
+	defaultRegErr  error
 )
+
+// DefaultRegistry returns a process-wide cached read-only SchemaRegistry backed
+// solely by the bundled Envoy v3 descriptors. Callers requiring dynamic
+// descriptor sets must construct an isolated registry via NewRegistry.
+func DefaultRegistry() (*SchemaRegistry, error) {
+	defaultRegOnce.Do(func() {
+		defaultReg, defaultRegErr = NewRegistry(RegistryOptions{})
+	})
+	return defaultReg, defaultRegErr
+}
+
+func buildTypeInfo(md protoreflect.MessageDescriptor) TypeInfo {
+	fullName := string(md.FullName())
+	tier := Tier2SchemaDriven
+	if _, ok := tier1FullNames[fullName]; ok {
+		tier = Tier1Sugared
+	}
+	var filePath string
+	if pf := md.ParentFile(); pf != nil {
+		filePath = pf.Path()
+	}
+	var shorts []string
+	if s, ok := fullNameToShortNames[fullName]; ok {
+		shorts = slices.Clone(s)
+	}
+	return TypeInfo{
+		FullName:   fullName,
+		TypeURL:    typeURLPrefix + fullName,
+		Tier:       tier,
+		ShortNames: shorts,
+		FilePath:   filePath,
+	}
+}
 
 func getBaseSnapshot() *baseSnapshot {
 	baseSnapOnce.Do(func() {
@@ -73,27 +111,8 @@ func getBaseSnapshot() *baseSnapshot {
 
 		protoregistry.GlobalTypes.RangeMessages(func(mt protoreflect.MessageType) bool {
 			_ = types.RegisterMessage(mt)
-			md := mt.Descriptor()
-			fullName := string(md.FullName())
-			tier := Tier2SchemaDriven
-			if _, ok := tier1FullNames[fullName]; ok {
-				tier = Tier1Sugared
-			}
-			var filePath string
-			if pf := md.ParentFile(); pf != nil {
-				filePath = pf.Path()
-			}
-			var shorts []string
-			if s, ok := fullNameToShortNames[fullName]; ok {
-				shorts = append([]string(nil), s...)
-			}
-			typeIndex[fullName] = TypeInfo{
-				FullName:   fullName,
-				TypeURL:    typeURLPrefix + fullName,
-				Tier:       tier,
-				ShortNames: shorts,
-				FilePath:   filePath,
-			}
+			ti := buildTypeInfo(mt.Descriptor())
+			typeIndex[ti.FullName] = ti
 			return true
 		})
 
@@ -354,26 +373,8 @@ func (r *SchemaRegistry) LoadDescriptorSet(fds *descriptorpb.FileDescriptorSet) 
 				Cause:      err,
 			}
 		}
-		fullName := string(md.FullName())
-		tier := Tier2SchemaDriven
-		if _, ok := tier1FullNames[fullName]; ok {
-			tier = Tier1Sugared
-		}
-		var filePath string
-		if pf := md.ParentFile(); pf != nil {
-			filePath = pf.Path()
-		}
-		var shorts []string
-		if s, ok := fullNameToShortNames[fullName]; ok {
-			shorts = append([]string(nil), s...)
-		}
-		r.localTypeIndex[fullName] = TypeInfo{
-			FullName:   fullName,
-			TypeURL:    typeURLPrefix + fullName,
-			Tier:       tier,
-			ShortNames: shorts,
-			FilePath:   filePath,
-		}
+		ti := buildTypeInfo(md)
+		r.localTypeIndex[ti.FullName] = ti
 	}
 	for _, ed := range stagedEnums {
 		_ = r.localTypes.RegisterEnum(dynamicpb.NewEnumType(ed))
@@ -467,6 +468,23 @@ func (l *layeredFileResolver) FindDescriptorByName(name protoreflect.FullName) (
 	return nil, protoregistry.NotFound
 }
 
+func slicesCompatibleByKey[T any, K comparable](a, b []T, key func(T) K, eq func(T, T) bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	byKey := make(map[K]T, len(a))
+	for _, x := range a {
+		byKey[key(x)] = x
+	}
+	for _, y := range b {
+		x, ok := byKey[key(y)]
+		if !ok || !eq(x, y) {
+			return false
+		}
+	}
+	return true
+}
+
 // fileDescriptorsCompatible compares an already-registered FileDescriptor with
 // a candidate FileDescriptorProto for structural compatibility (package,
 // message/enum/extension names, field numbers/names/types).
@@ -475,89 +493,16 @@ func fileDescriptorsCompatible(existing protoreflect.FileDescriptor, candidate *
 		return false
 	}
 	existingProto := protodesc.ToFileDescriptorProto(existing)
-	if len(existingProto.MessageType) != len(candidate.MessageType) {
-		return false
-	}
-	if len(existingProto.EnumType) != len(candidate.EnumType) {
-		return false
-	}
-	if len(existingProto.Extension) != len(candidate.Extension) {
-		return false
-	}
-
-	eMsgs := make(map[string]*descriptorpb.DescriptorProto, len(existingProto.MessageType))
-	for _, m := range existingProto.MessageType {
-		eMsgs[m.GetName()] = m
-	}
-	for _, cm := range candidate.MessageType {
-		em, ok := eMsgs[cm.GetName()]
-		if !ok || !descriptorProtosCompatible(em, cm) {
-			return false
-		}
-	}
-
-	eEnums := make(map[string]*descriptorpb.EnumDescriptorProto, len(existingProto.EnumType))
-	for _, e := range existingProto.EnumType {
-		eEnums[e.GetName()] = e
-	}
-	for _, ce := range candidate.EnumType {
-		ee, ok := eEnums[ce.GetName()]
-		if !ok || !enumProtosCompatible(ee, ce) {
-			return false
-		}
-	}
-
-	eExts := make(map[int32]*descriptorpb.FieldDescriptorProto, len(existingProto.Extension))
-	for _, x := range existingProto.Extension {
-		eExts[x.GetNumber()] = x
-	}
-	for _, cx := range candidate.Extension {
-		ex, ok := eExts[cx.GetNumber()]
-		if !ok || !fieldProtosCompatible(ex, cx) {
-			return false
-		}
-	}
-	return true
+	return slicesCompatibleByKey(existingProto.MessageType, candidate.MessageType, (*descriptorpb.DescriptorProto).GetName, descriptorProtosCompatible) &&
+		slicesCompatibleByKey(existingProto.EnumType, candidate.EnumType, (*descriptorpb.EnumDescriptorProto).GetName, enumProtosCompatible) &&
+		slicesCompatibleByKey(existingProto.Extension, candidate.Extension, (*descriptorpb.FieldDescriptorProto).GetNumber, fieldProtosCompatible)
 }
 
 func descriptorProtosCompatible(a, b *descriptorpb.DescriptorProto) bool {
-	if a.GetName() != b.GetName() {
-		return false
-	}
-	if len(a.Field) != len(b.Field) || len(a.NestedType) != len(b.NestedType) || len(a.EnumType) != len(b.EnumType) {
-		return false
-	}
-	aFields := make(map[int32]*descriptorpb.FieldDescriptorProto, len(a.Field))
-	for _, f := range a.Field {
-		aFields[f.GetNumber()] = f
-	}
-	for _, bf := range b.Field {
-		af, ok := aFields[bf.GetNumber()]
-		if !ok || !fieldProtosCompatible(af, bf) {
-			return false
-		}
-	}
-	aNested := make(map[string]*descriptorpb.DescriptorProto, len(a.NestedType))
-	for _, m := range a.NestedType {
-		aNested[m.GetName()] = m
-	}
-	for _, bm := range b.NestedType {
-		am, ok := aNested[bm.GetName()]
-		if !ok || !descriptorProtosCompatible(am, bm) {
-			return false
-		}
-	}
-	aEnums := make(map[string]*descriptorpb.EnumDescriptorProto, len(a.EnumType))
-	for _, e := range a.EnumType {
-		aEnums[e.GetName()] = e
-	}
-	for _, be := range b.EnumType {
-		ae, ok := aEnums[be.GetName()]
-		if !ok || !enumProtosCompatible(ae, be) {
-			return false
-		}
-	}
-	return true
+	return a.GetName() == b.GetName() &&
+		slicesCompatibleByKey(a.Field, b.Field, (*descriptorpb.FieldDescriptorProto).GetNumber, fieldProtosCompatible) &&
+		slicesCompatibleByKey(a.NestedType, b.NestedType, (*descriptorpb.DescriptorProto).GetName, descriptorProtosCompatible) &&
+		slicesCompatibleByKey(a.EnumType, b.EnumType, (*descriptorpb.EnumDescriptorProto).GetName, enumProtosCompatible)
 }
 
 func effectiveFieldLabel(f *descriptorpb.FieldDescriptorProto) descriptorpb.FieldDescriptorProto_Label {
@@ -584,20 +529,10 @@ func fieldProtosCompatible(a, b *descriptorpb.FieldDescriptorProto) bool {
 }
 
 func enumProtosCompatible(a, b *descriptorpb.EnumDescriptorProto) bool {
-	if a.GetName() != b.GetName() || len(a.Value) != len(b.Value) {
-		return false
-	}
-	aVals := make(map[string]int32, len(a.Value))
-	for _, v := range a.Value {
-		aVals[v.GetName()] = v.GetNumber()
-	}
-	for _, bv := range b.Value {
-		an, ok := aVals[bv.GetName()]
-		if !ok || an != bv.GetNumber() {
-			return false
-		}
-	}
-	return true
+	return a.GetName() == b.GetName() &&
+		slicesCompatibleByKey(a.Value, b.Value, (*descriptorpb.EnumValueDescriptorProto).GetName, func(x, y *descriptorpb.EnumValueDescriptorProto) bool {
+			return x.GetNumber() == y.GetNumber()
+		})
 }
 
 // layeredTypeResolver implements both protoregistry.MessageTypeResolver and
@@ -621,7 +556,7 @@ func (l layeredTypeResolver) FindMessageByName(message protoreflect.FullName) (p
 }
 
 func (l layeredTypeResolver) FindMessageByURL(url string) (protoreflect.MessageType, error) {
-	fullName := extractFullName(url)
+	fullName := ExtractFullName(url)
 	if fullName == "" {
 		return nil, protoregistry.NotFound
 	}
@@ -654,6 +589,19 @@ func (l layeredTypeResolver) FindExtensionByNumber(message protoreflect.FullName
 	return l.reg.base.types.FindExtensionByNumber(message, field)
 }
 
+// ProtoResolver combines MessageTypeResolver and ExtensionTypeResolver as
+// expected by protojson.MarshalOptions.Resolver / UnmarshalOptions.Resolver.
+type ProtoResolver interface {
+	protoregistry.MessageTypeResolver
+	protoregistry.ExtensionTypeResolver
+}
+
+// ProtoResolver returns a concurrency-safe combined message and extension
+// resolver backed by this registry.
+func (r *SchemaRegistry) ProtoResolver() ProtoResolver {
+	return layeredTypeResolver{reg: r}
+}
+
 // Resolver returns a concurrency-safe MessageTypeResolver backed by this
 // registry (dynamic overlay first, bundled Envoy v3 base second).
 func (r *SchemaRegistry) Resolver() protoregistry.MessageTypeResolver {
@@ -672,7 +620,7 @@ func (r *SchemaRegistry) FindMessageByURL(typeURL string) (protoreflect.MessageT
 	if r == nil {
 		return nil, false
 	}
-	fullName := extractFullName(typeURL)
+	fullName := ExtractFullName(typeURL)
 	if fullName == "" {
 		return nil, false
 	}
@@ -704,7 +652,7 @@ func (r *SchemaRegistry) DescribeType(nameOrURL string) (protoreflect.MessageDes
 	if r == nil {
 		return nil, TypeInfo{}, false
 	}
-	fullName := extractFullName(nameOrURL)
+	fullName := ExtractFullName(nameOrURL)
 	if fullName == "" {
 		return nil, TypeInfo{}, false
 	}
@@ -724,32 +672,16 @@ func (r *SchemaRegistry) DescribeType(nameOrURL string) (protoreflect.MessageDes
 	}
 
 	md := mt.Descriptor()
-	var filePath string
-	if pf := md.ParentFile(); pf != nil {
-		filePath = pf.Path()
-	}
-	var shorts []string
-	if s, ok := fullNameToShortNames[fullName]; ok {
-		shorts = append([]string(nil), s...)
-	}
-	return md, TypeInfo{
-		FullName:   fullName,
-		TypeURL:    typeURLPrefix + fullName,
-		Tier:       r.ClassifyType(fullName),
-		ShortNames: shorts,
-		FilePath:   filePath,
-	}, true
+	ti = buildTypeInfo(md)
+	ti.Tier = r.ClassifyType(fullName)
+	return md, ti, true
 }
 
 // NormalizeTypeURL ensures a canonical "type.googleapis.com/<full_name>" URL.
 // Custom prefixes (e.g., "type.googleprod.com/...") and bare full names are
 // normalized cleanly to the canonical prefix.
 func (r *SchemaRegistry) NormalizeTypeURL(nameOrURL string) string {
-	fullName := extractFullName(nameOrURL)
-	if fullName == "" {
-		return ""
-	}
-	return typeURLPrefix + fullName
+	return NormalizeTypeURL(nameOrURL)
 }
 
 // ListFilePaths returns all registered .proto file paths (including enum-only
@@ -789,7 +721,7 @@ func (r *SchemaRegistry) ListTypes(filterPrefix string) []TypeInfo {
 	if r == nil {
 		return nil
 	}
-	prefix := extractFullName(filterPrefix)
+	prefix := ExtractFullName(filterPrefix)
 
 	r.mu.RLock()
 	merged := make(map[string]TypeInfo, len(r.base.typeIndex)+len(r.localTypeIndex))
@@ -816,14 +748,6 @@ func (r *SchemaRegistry) ListTypes(filterPrefix string) []TypeInfo {
 }
 
 func cloneTypeInfo(ti TypeInfo) TypeInfo {
-	if len(ti.ShortNames) > 0 {
-		shorts := make([]string, len(ti.ShortNames))
-		copy(shorts, ti.ShortNames)
-		ti.ShortNames = shorts
-	}
+	ti.ShortNames = slices.Clone(ti.ShortNames)
 	return ti
-}
-
-func protoreflectFullName(s string) protoreflect.FullName {
-	return protoreflect.FullName(s)
 }

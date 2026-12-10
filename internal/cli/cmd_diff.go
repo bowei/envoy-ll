@@ -3,7 +3,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,9 +15,11 @@ import (
 	"github.com/envoy-little-lang/ell/internal/diag"
 	"github.com/envoy-little-lang/ell/internal/elldiff"
 	"github.com/envoy-little-lang/ell/internal/equiv"
+	"github.com/envoy-little-lang/ell/internal/htmlview"
 	"github.com/envoy-little-lang/ell/internal/ir"
 	"github.com/envoy-little-lang/ell/internal/schema"
 	"github.com/envoy-little-lang/ell/internal/syntax"
+	"google.golang.org/protobuf/types/descriptorpb"
 )
 
 func printDiffUsage(w io.Writer) {
@@ -59,6 +60,14 @@ type diffJSONOutput struct {
 	Diagnostics []jsonDiagnostic  `json:"diagnostics"`
 }
 
+type loadedDiffSides struct {
+	leftEnvs, rightEnvs []*schema.XDSMessage
+	leftCST, rightCST   *syntax.File
+	leftLabel           string
+	rightLabel          string
+	diags               []diag.Diagnostic
+}
+
 func runDiff(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) int {
 	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
 	var (
@@ -77,25 +86,15 @@ func runDiff(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) int
 	fs.BoolVar(&htmlOut, "html", false, "emit standalone interactive HTML structural diff")
 	fs.StringVar(&outPath, "o", "", "output file path")
 	fs.StringVar(&themeName, "theme", "", "color theme for --html output")
-	diagFmtStr, colorStr := registerCommonDiagFlags(fs, gopts)
 
-	positionals, help, err := parseFlagsInterspersed(fs, args)
-	if help {
-		printDiffUsage(ioCfg.Stdout)
-		return ExitOK
-	}
-	if err != nil {
-		return finishOutcome(usageErrorOutcome(err.Error(), "run 'ell diff --help' for usage"), ioCfg, gopts)
-	}
-
-	gopts, diagErr := resolveCommonDiagFlags(*diagFmtStr, *colorStr, gopts)
-	if diagErr != nil {
-		return finishOutcome(runOutcome{diags: []diag.Diagnostic{*diagErr}, usageErr: true}, ioCfg, gopts)
+	positionals, gopts, exitCode, done := parseSubcommand(fs, args, printDiffUsage, ioCfg, gopts)
+	if done {
+		return exitCode
 	}
 
 	if htmlOut && jsonOut {
 		d := diag.Diagnostic{
-			Code:     CodeMutuallyExclusive,
+			Code:     codeMutuallyExclusive,
 			Severity: diag.SeverityError,
 			Message:  "--html and --json are mutually exclusive",
 			Hint:     "specify either --html or --json, not both",
@@ -111,19 +110,9 @@ func runDiff(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) int
 	})
 	var resolvedTheme viewTheme
 	if htmlOut || themeExplicit {
-		resolvedName := strings.TrimSpace(themeName)
-		if resolvedName == "" {
-			resolvedName = strings.TrimSpace(ioCfg.Env("ELL_THEME"))
-		}
-		if resolvedName == "" {
-			resolvedName = "dark"
-		}
-		t, ok := lookupViewTheme(resolvedName)
-		if !ok {
-			return finishOutcome(usageErrorOutcome(
-				fmt.Sprintf("unknown --theme %q", resolvedName),
-				"available themes: "+strings.Join(viewThemeOrder, ", "),
-			), ioCfg, gopts)
+		t, themeErr := resolveViewTheme(themeName, ioCfg.Env)
+		if themeErr != nil {
+			return finishOutcome(*themeErr, ioCfg, gopts)
 		}
 		resolvedTheme = t
 	}
@@ -137,7 +126,7 @@ func runDiff(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) int
 
 	if positionals[0] == "-" && positionals[1] == "-" {
 		d := diag.Diagnostic{
-			Code:     CodeDuplicateStdin,
+			Code:     codeDuplicateStdin,
 			Severity: diag.SeverityError,
 			Message:  "stdin ('-') cannot be used for both <left> and <right> in ell diff",
 			Hint:     "pass at least one file path alongside '-'",
@@ -146,20 +135,15 @@ func runDiff(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) int
 	}
 
 	// Validate explicit --left-format / --right-format flags before reading files.
+	const formatHint = "supported values: auto, ell, bootstrap-yaml, bootstrap-json, resource-yaml, resource-json, xds-snapshot-yaml, xds-snapshot-json, config-dump"
 	if err := validateDiffFormatFlag(leftFormatStr); err != nil {
-		return finishOutcome(usageErrorOutcome(
-			fmt.Sprintf("invalid --left-format %q", leftFormatStr),
-			"supported values: auto, ell, bootstrap-yaml, bootstrap-json, resource-yaml, resource-json, xds-snapshot-yaml, xds-snapshot-json, config-dump",
-		), ioCfg, gopts)
+		return finishOutcome(usageErrorOutcome(fmt.Sprintf("invalid --left-format %q", leftFormatStr), formatHint), ioCfg, gopts)
 	}
 	if err := validateDiffFormatFlag(rightFormatStr); err != nil {
-		return finishOutcome(usageErrorOutcome(
-			fmt.Sprintf("invalid --right-format %q", rightFormatStr),
-			"supported values: auto, ell, bootstrap-yaml, bootstrap-json, resource-yaml, resource-json, xds-snapshot-yaml, xds-snapshot-json, config-dump",
-		), ioCfg, gopts)
+		return finishOutcome(usageErrorOutcome(fmt.Sprintf("invalid --right-format %q", rightFormatStr), formatHint), ioCfg, gopts)
 	}
 
-	reg, regDiags := loadRegistry(descriptorSets)
+	reg, fdsList, regDiags := loadRegistryWithDescriptors(descriptorSets)
 	if len(regDiags) > 0 {
 		return finishOutcome(runOutcome{diags: regDiags}, ioCfg, gopts)
 	}
@@ -181,101 +165,131 @@ func runDiff(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) int
 	leftKind := resolveDiffSideKind(leftIn.path, leftFormatStr, leftIn.data)
 	rightKind := resolveDiffSideKind(rightIn.path, rightFormatStr, rightIn.data)
 
-	var allDiags []diag.Diagnostic
+	sides := loadDiffSidePair(ctx, leftIn, rightIn, leftKind, rightKind, reg)
+	if diag.HasErrors(sides.diags) {
+		return finishOutcome(runOutcome{diags: sides.diags, sources: sources}, ioCfg, gopts)
+	}
+
+	report, cmpErr := equiv.CompareEnvelopes(sides.leftEnvs, sides.rightEnvs, equiv.DefaultCompareOptions(reg))
+	if cmpErr != nil {
+		var eqErr *equiv.EquivError
+		if errors.As(cmpErr, &eqErr) {
+			sides.diags = append(sides.diags, eqErr.Diag)
+		} else {
+			sides.diags = append(sides.diags, diag.Diagnostic{
+				Code:     "E6000",
+				Severity: diag.SeverityError,
+				Message:  cmpErr.Error(),
+			})
+		}
+		return finishOutcome(runOutcome{diags: sides.diags, sources: sources}, ioCfg, gopts)
+	}
+
+	allDiags := append(sides.diags, report.Diagnostics...)
+	usageErr := emitDiffOutput(ctx, diffOutputParams{
+		leftIn:        leftIn,
+		rightIn:       rightIn,
+		leftKind:      leftKind,
+		rightKind:     rightKind,
+		sides:         sides,
+		report:        report,
+		reg:           reg,
+		fdsList:       fdsList,
+		htmlOut:       htmlOut,
+		jsonOut:       jsonOut,
+		outPath:       outPath,
+		resolvedTheme: resolvedTheme.Name,
+		ioCfg:         ioCfg,
+	}, &allDiags)
+	return finishOutcome(runOutcome{
+		diags:    allDiags,
+		sources:  sources,
+		mismatch: !report.Equivalent,
+		usageErr: usageErr,
+	}, ioCfg, gopts)
+}
+
+func loadWireAndELLPair(
+	ctx context.Context,
+	wireIn namedInput, wireKind diffSideKind,
+	ellIn namedInput,
+	reg *schema.SchemaRegistry,
+) (wireEnvs, ellEnvs []*schema.XDSMessage, wireLabel string, diags []diag.Diagnostic) {
+	var wireDet schema.WireFormat
+	wireEnvs, wireDet, diags = schema.DecodeWire(wireIn.data, wireKind.wireFormat, reg, schema.DefaultDecodeOptions())
+	if diag.HasErrors(diags) {
+		return nil, nil, "", diags
+	}
+	targetFmt := pairCompileTargetForWire(wireDet)
+	var ellDiags []diag.Diagnostic
+	ellEnvs, ellDiags = compileELLForDiff(ctx, ellIn, targetFmt, reg)
+	diags = append(diags, ellDiags...)
+	return wireEnvs, ellEnvs, string(wireDet), diags
+}
+
+func loadDiffSidePair(
+	ctx context.Context,
+	leftIn, rightIn namedInput,
+	leftKind, rightKind diffSideKind,
+	reg *schema.SchemaRegistry,
+) loadedDiffSides {
+	var out loadedDiffSides
 	if leftKind.ambiguous {
-		allDiags = append(allDiags, diag.Diagnostic{
-			Code:     CodeWarnAutoDetect,
+		out.diags = append(out.diags, diag.Diagnostic{
+			Code:     codeWarnAutoDetect,
 			Severity: diag.SeverityWarning,
 			Message:  fmt.Sprintf("inferred format %q for %s without a file extension", diffKindLabel(leftKind), leftIn.name),
 			Hint:     "pass --left-format explicitly to suppress auto-detection ambiguity",
 		})
 	}
 	if rightKind.ambiguous {
-		allDiags = append(allDiags, diag.Diagnostic{
-			Code:     CodeWarnAutoDetect,
+		out.diags = append(out.diags, diag.Diagnostic{
+			Code:     codeWarnAutoDetect,
 			Severity: diag.SeverityWarning,
 			Message:  fmt.Sprintf("inferred format %q for %s without a file extension", diffKindLabel(rightKind), rightIn.name),
 			Hint:     "pass --right-format explicitly to suppress auto-detection ambiguity",
 		})
 	}
 
-	var (
-		leftEnvs, rightEnvs []*schema.XDSMessage
-		leftCST, rightCST   *syntax.File
-		leftLabel           string
-		rightLabel          string
-	)
-
 	switch {
 	case !leftKind.isELL && !rightKind.isELL:
-		// Both sides are Envoy wire formats.
 		var leftDet, rightDet schema.WireFormat
 		var leftDiags, rightDiags []diag.Diagnostic
-		leftEnvs, leftDet, leftDiags = schema.DecodeWire(leftIn.data, leftKind.wireFormat, reg, schema.DefaultDecodeOptions())
-		allDiags = append(allDiags, leftDiags...)
-		rightEnvs, rightDet, rightDiags = schema.DecodeWire(rightIn.data, rightKind.wireFormat, reg, schema.DefaultDecodeOptions())
-		allDiags = append(allDiags, rightDiags...)
-		if diag.HasErrors(allDiags) {
-			return finishOutcome(runOutcome{diags: allDiags, sources: sources}, ioCfg, gopts)
-		}
-		leftLabel = string(leftDet)
-		rightLabel = string(rightDet)
+		out.leftEnvs, leftDet, leftDiags = schema.DecodeWire(leftIn.data, leftKind.wireFormat, reg, schema.DefaultDecodeOptions())
+		out.diags = append(out.diags, leftDiags...)
+		out.rightEnvs, rightDet, rightDiags = schema.DecodeWire(rightIn.data, rightKind.wireFormat, reg, schema.DefaultDecodeOptions())
+		out.diags = append(out.diags, rightDiags...)
+		out.leftLabel = string(leftDet)
+		out.rightLabel = string(rightDet)
 
 	case leftKind.isELL && !rightKind.isELL:
-		// Decode wire side first to select matching compile target format.
-		var rightDet schema.WireFormat
-		var wireDiags []diag.Diagnostic
-		rightEnvs, rightDet, wireDiags = schema.DecodeWire(rightIn.data, rightKind.wireFormat, reg, schema.DefaultDecodeOptions())
-		allDiags = append(allDiags, wireDiags...)
-		if diag.HasErrors(allDiags) {
-			return finishOutcome(runOutcome{diags: allDiags, sources: sources}, ioCfg, gopts)
-		}
-		targetFmt := pairCompileTargetForWire(rightDet)
-		var ellDiags []diag.Diagnostic
-		leftEnvs, ellDiags = compileELLForDiff(ctx, leftIn, targetFmt, reg)
-		allDiags = append(allDiags, ellDiags...)
-		if diag.HasErrors(allDiags) {
-			return finishOutcome(runOutcome{diags: allDiags, sources: sources}, ioCfg, gopts)
-		}
-		leftLabel = "ell"
-		rightLabel = string(rightDet)
+		var diags []diag.Diagnostic
+		out.rightEnvs, out.leftEnvs, out.rightLabel, diags = loadWireAndELLPair(ctx, rightIn, rightKind, leftIn, reg)
+		out.diags = append(out.diags, diags...)
+		out.leftLabel = "ell"
 
 	case !leftKind.isELL && rightKind.isELL:
-		// Decode wire side first to select matching compile target format.
-		var leftDet schema.WireFormat
-		var wireDiags []diag.Diagnostic
-		leftEnvs, leftDet, wireDiags = schema.DecodeWire(leftIn.data, leftKind.wireFormat, reg, schema.DefaultDecodeOptions())
-		allDiags = append(allDiags, wireDiags...)
-		if diag.HasErrors(allDiags) {
-			return finishOutcome(runOutcome{diags: allDiags, sources: sources}, ioCfg, gopts)
-		}
-		targetFmt := pairCompileTargetForWire(leftDet)
-		var ellDiags []diag.Diagnostic
-		rightEnvs, ellDiags = compileELLForDiff(ctx, rightIn, targetFmt, reg)
-		allDiags = append(allDiags, ellDiags...)
-		if diag.HasErrors(allDiags) {
-			return finishOutcome(runOutcome{diags: allDiags, sources: sources}, ioCfg, gopts)
-		}
-		leftLabel = string(leftDet)
-		rightLabel = "ell"
+		var diags []diag.Diagnostic
+		out.leftEnvs, out.rightEnvs, out.leftLabel, diags = loadWireAndELLPair(ctx, leftIn, leftKind, rightIn, reg)
+		out.diags = append(out.diags, diags...)
+		out.rightLabel = "ell"
 
 	default:
-		// Both sides are ELL.
 		var leftParseDiags, rightParseDiags []diag.Diagnostic
-		leftCST, leftParseDiags = syntax.Parse(leftIn.name, leftIn.data)
-		rightCST, rightParseDiags = syntax.Parse(rightIn.name, rightIn.data)
-		allDiags = append(allDiags, leftParseDiags...)
-		allDiags = append(allDiags, rightParseDiags...)
-		if diag.HasErrors(allDiags) {
-			return finishOutcome(runOutcome{diags: allDiags, sources: sources}, ioCfg, gopts)
+		out.leftCST, leftParseDiags = syntax.Parse(leftIn.name, leftIn.data)
+		out.rightCST, rightParseDiags = syntax.Parse(rightIn.name, rightIn.data)
+		out.diags = append(out.diags, leftParseDiags...)
+		out.diags = append(out.diags, rightParseDiags...)
+		if diag.HasErrors(out.diags) {
+			return out
 		}
 
-		leftDoc, leftLowerDiags := compiler.LowerCST([]*syntax.File{leftCST}, reg)
-		rightDoc, rightLowerDiags := compiler.LowerCST([]*syntax.File{rightCST}, reg)
-		allDiags = append(allDiags, leftLowerDiags...)
-		allDiags = append(allDiags, rightLowerDiags...)
-		if diag.HasErrors(allDiags) {
-			return finishOutcome(runOutcome{diags: allDiags, sources: sources}, ioCfg, gopts)
+		leftDoc, leftLowerDiags := compiler.LowerCST([]*syntax.File{out.leftCST}, reg)
+		rightDoc, rightLowerDiags := compiler.LowerCST([]*syntax.File{out.rightCST}, reg)
+		out.diags = append(out.diags, leftLowerDiags...)
+		out.diags = append(out.diags, rightLowerDiags...)
+		if diag.HasErrors(out.diags) {
+			return out
 		}
 
 		targetFmt := schema.FormatResourceYAML
@@ -292,122 +306,116 @@ func runDiff(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) int
 		}
 		leftRes, lDiags := compiler.CompileIR(ctx, leftDoc, opts)
 		rightRes, rDiags := compiler.CompileIR(ctx, rightDoc, opts)
-		allDiags = append(allDiags, lDiags...)
-		allDiags = append(allDiags, rDiags...)
-		if diag.HasErrors(allDiags) {
-			return finishOutcome(runOutcome{diags: allDiags, sources: sources}, ioCfg, gopts)
+		out.diags = append(out.diags, lDiags...)
+		out.diags = append(out.diags, rDiags...)
+		if diag.HasErrors(out.diags) {
+			return out
 		}
-		leftEnvs = leftRes.Envelopes
-		rightEnvs = rightRes.Envelopes
-		leftLabel = "ell"
-		rightLabel = "ell"
+		out.leftEnvs = leftRes.Envelopes
+		out.rightEnvs = rightRes.Envelopes
+		out.leftLabel = "ell"
+		out.rightLabel = "ell"
 	}
+	return out
+}
 
-	report, cmpErr := equiv.CompareEnvelopes(leftEnvs, rightEnvs, equiv.DefaultCompareOptions(reg))
-	if cmpErr != nil {
-		var eqErr *equiv.EquivError
-		if errors.As(cmpErr, &eqErr) {
-			allDiags = append(allDiags, eqErr.Diag)
-		} else {
-			allDiags = append(allDiags, diag.Diagnostic{
-				Code:     "E6000",
-				Severity: diag.SeverityError,
-				Message:  cmpErr.Error(),
-			})
-		}
-		return finishOutcome(runOutcome{diags: allDiags, sources: sources}, ioCfg, gopts)
-	}
+type diffOutputParams struct {
+	leftIn, rightIn     namedInput
+	leftKind, rightKind diffSideKind
+	sides               loadedDiffSides
+	report              *equiv.EquivalenceReport
+	reg                 *schema.SchemaRegistry
+	fdsList             []*descriptorpb.FileDescriptorSet
+	htmlOut, jsonOut    bool
+	outPath             string
+	resolvedTheme       string
+	ioCfg               IO
+}
 
-	allDiags = append(allDiags, report.Diagnostics...)
-
-	if htmlOut {
-		if !(leftKind.isELL && rightKind.isELL) {
+func emitDiffOutput(ctx context.Context, p diffOutputParams, allDiags *[]diag.Diagnostic) (usageErr bool) {
+	switch {
+	case p.htmlOut:
+		leftCST, rightCST := p.sides.leftCST, p.sides.rightCST
+		if !(p.leftKind.isELL && p.rightKind.isELL) {
 			var leftDecDiags, rightDecDiags []diag.Diagnostic
-			leftCST, leftDecDiags = decompileEnvelopesForHTMLDiff(ctx, leftIn.name, leftEnvs, reg)
-			allDiags = append(allDiags, leftDecDiags...)
-			rightCST, rightDecDiags = decompileEnvelopesForHTMLDiff(ctx, rightIn.name, rightEnvs, reg)
-			allDiags = append(allDiags, rightDecDiags...)
-			if diag.HasErrors(allDiags) {
-				return finishOutcome(runOutcome{diags: allDiags, sources: sources}, ioCfg, gopts)
+			leftCST, leftDecDiags = decompileEnvelopesForHTMLDiff(ctx, p.leftIn.name, p.sides.leftEnvs, p.reg)
+			*allDiags = append(*allDiags, leftDecDiags...)
+			rightCST, rightDecDiags = decompileEnvelopesForHTMLDiff(ctx, p.rightIn.name, p.sides.rightEnvs, p.reg)
+			*allDiags = append(*allDiags, rightDecDiags...)
+			if diag.HasErrors(*allDiags) {
+				return false
 			}
 		}
 
-		docs, docDiags := loadProtoDocs(descriptorSets)
-		if len(docDiags) > 0 {
-			allDiags = append(allDiags, docDiags...)
-			return finishOutcome(runOutcome{diags: allDiags, sources: sources, usageErr: true}, ioCfg, gopts)
+		docs, docErr := htmlview.LoadProtoDocsFromDescriptorSets(p.fdsList)
+		if docErr != nil {
+			*allDiags = append(*allDiags, diag.Errorf(codeLocalIO, diag.Span{}, "%v", docErr))
+			return true
 		}
 
 		docDiff := elldiff.CompareFiles(leftCST, rightCST)
 		xdsSummary := ""
-		if !report.Equivalent {
-			xdsSummary = report.Summary
-			if xdsSummary == "" && len(report.Differences) > 0 {
-				xdsSummary = fmt.Sprintf("%d xDS difference(s)", len(report.Differences))
+		if !p.report.Equivalent {
+			xdsSummary = p.report.Summary
+			if xdsSummary == "" && len(p.report.Differences) > 0 {
+				xdsSummary = fmt.Sprintf("%d xDS difference(s)", len(p.report.Differences))
 			}
 		}
-		rendered := renderHTMLDiff(docDiff, diffHTMLOptions{
-			LeftTitle:           leftIn.name,
-			RightTitle:          rightIn.name,
-			LeftFormat:          leftLabel,
-			RightFormat:         rightLabel,
-			ThemeName:           resolvedTheme.Name,
+		rendered := htmlview.RenderDiff(docDiff, htmlview.DiffOptions{
+			LeftTitle:           p.leftIn.name,
+			RightTitle:          p.rightIn.name,
+			LeftFormat:          p.sides.leftLabel,
+			RightFormat:         p.sides.rightLabel,
+			ThemeName:           p.resolvedTheme,
 			ShowLineNumbers:     true,
-			XDSReportEquivalent: report.Equivalent,
+			XDSReportEquivalent: p.report.Equivalent,
 			XDSReportSummary:    xdsSummary,
-			XDSDiffCount:        len(report.Differences),
+			XDSDiffCount:        len(p.report.Differences),
 			Docs:                docs,
 		})
-		if writeDiag := writeOutput(outPath, []byte(rendered), ioCfg.Stdout); writeDiag != nil {
-			allDiags = append(allDiags, *writeDiag)
-			return finishOutcome(runOutcome{diags: allDiags, sources: sources, usageErr: true}, ioCfg, gopts)
+		if writeDiag := writeOutput(p.outPath, []byte(rendered), p.ioCfg.Stdout); writeDiag != nil {
+			*allDiags = append(*allDiags, *writeDiag)
+			return true
 		}
-	} else if jsonOut {
-		diffs := report.Differences
+
+	case p.jsonOut:
+		diffs := p.report.Differences
 		if diffs == nil {
 			diffs = []equiv.DiffEntry{}
 		}
 		payload := diffJSONOutput{
-			LeftFormat:  leftLabel,
-			RightFormat: rightLabel,
-			Equivalent:  report.Equivalent,
-			Summary:     report.Summary,
+			LeftFormat:  p.sides.leftLabel,
+			RightFormat: p.sides.rightLabel,
+			Equivalent:  p.report.Equivalent,
+			Summary:     p.report.Summary,
 			Differences: diffs,
-			Diagnostics: toJSONDiagnostics(report.Diagnostics),
+			Diagnostics: toJSONDiagnostics(p.report.Diagnostics),
 		}
-		data, mErr := json.MarshalIndent(payload, "", "  ")
-		if mErr != nil {
-			allDiags = append(allDiags, diag.Diagnostic{
-				Code:     CodeLocalIO,
-				Severity: diag.SeverityError,
-				Message:  fmt.Sprintf("failed to marshal diff JSON: %v", mErr),
-			})
-			return finishOutcome(runOutcome{diags: allDiags, sources: sources, usageErr: true}, ioCfg, gopts)
+		data, jDiag := marshalIndentedJSON(payload, "diff")
+		if jDiag != nil {
+			*allDiags = append(*allDiags, *jDiag)
+			return true
 		}
-		data = append(data, '\n')
-		if writeDiag := writeOutput(outPath, data, ioCfg.Stdout); writeDiag != nil {
-			allDiags = append(allDiags, *writeDiag)
-			return finishOutcome(runOutcome{diags: allDiags, sources: sources, usageErr: true}, ioCfg, gopts)
+		if writeDiag := writeOutput(p.outPath, data, p.ioCfg.Stdout); writeDiag != nil {
+			*allDiags = append(*allDiags, *writeDiag)
+			return true
 		}
-	} else if !report.Equivalent {
+
+	case !p.report.Equivalent:
 		var buf bytes.Buffer
-		renderTextDiff(&buf, leftIn.name, leftLabel, rightIn.name, rightLabel, report)
-		if writeDiag := writeOutput(outPath, buf.Bytes(), ioCfg.Stdout); writeDiag != nil {
-			allDiags = append(allDiags, *writeDiag)
-			return finishOutcome(runOutcome{diags: allDiags, sources: sources, usageErr: true}, ioCfg, gopts)
+		renderTextDiff(&buf, p.leftIn.name, p.sides.leftLabel, p.rightIn.name, p.sides.rightLabel, p.report)
+		if writeDiag := writeOutput(p.outPath, buf.Bytes(), p.ioCfg.Stdout); writeDiag != nil {
+			*allDiags = append(*allDiags, *writeDiag)
+			return true
 		}
-	} else if outPath != "" {
-		if writeDiag := writeOutput(outPath, nil, ioCfg.Stdout); writeDiag != nil {
-			allDiags = append(allDiags, *writeDiag)
-			return finishOutcome(runOutcome{diags: allDiags, sources: sources, usageErr: true}, ioCfg, gopts)
+
+	case p.outPath != "":
+		if writeDiag := writeOutput(p.outPath, nil, p.ioCfg.Stdout); writeDiag != nil {
+			*allDiags = append(*allDiags, *writeDiag)
+			return true
 		}
 	}
-
-	return finishOutcome(runOutcome{
-		diags:    allDiags,
-		sources:  sources,
-		mismatch: !report.Equivalent,
-	}, ioCfg, gopts)
+	return false
 }
 
 func decompileEnvelopesForHTMLDiff(

@@ -7,13 +7,10 @@ import (
 	tcpv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/tcp_proxy/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	"github.com/envoy-little-lang/ell/internal/ir"
+	"github.com/envoy-little-lang/ell/internal/schema"
 )
 
-var tier1ListenerFilterShorts = map[string]string{
-	"envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector":   "tls_inspector",
-	"envoy.extensions.filters.listener.http_inspector.v3.HttpInspector": "http_inspector",
-	"envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol": "proxy_protocol",
-}
+var tier1ListenerFilterShorts = tier1FullNameToShortMap(schema.ExtListenerFilter)
 
 func (l *liftContext) liftListener(lis *listenerv3.Listener, protoPath string) *ir.ListenerSpec {
 	l.stats.Tier1Nodes++
@@ -161,17 +158,7 @@ func (l *liftContext) liftListenerFilter(lf *listenerv3.ListenerFilter, protoPat
 			if registered && ok {
 				l.stats.Tier1Nodes++
 				out.ShortName = shortName
-				canonName, _ := l.reg.CanonicalFilterName(fullName)
-				if lf.Name != canonName {
-					out.FilterName = lf.Name
-					l.addWarning(
-						CodeNonCanonicalName,
-						joinProtoPath(protoPath, "name"),
-						"canonical Envoy v3 listener filter name is "+canonName,
-						"non-canonical listener filter name %q preserved via explicit filter_name",
-						lf.Name,
-					)
-				}
+				out.FilterName = l.checkCanonicalName(lf.Name, fullName, protoPath, "listener filter", "listener filter", "filter_name")
 				if isMessageEmpty(msg.ProtoReflect()) {
 					out.HasEmptyConfig = true
 				} else {
@@ -320,17 +307,7 @@ func (l *liftContext) liftTransportSocket(ts *corev3.TransportSocket, isDownstre
 				}
 				if liftOK {
 					out.TLS = tlsSpec
-					canonName, _ := l.reg.CanonicalFilterName(fullName)
-					if ts.Name != canonName {
-						out.SocketName = ts.Name
-						l.addWarning(
-							CodeNonCanonicalName,
-							joinProtoPath(protoPath, "name"),
-							"canonical Envoy v3 TLS transport socket name is "+canonName,
-							"non-canonical transport socket name %q preserved via explicit name",
-							ts.Name,
-						)
-					}
+					out.SocketName = l.checkCanonicalName(ts.Name, fullName, protoPath, "TLS transport socket", "transport socket", "name")
 					ft.finalize(l, &out.Passthrough, protoPath)
 					return out
 				}
@@ -383,17 +360,9 @@ func (l *liftContext) liftNetworkFilter(nf *listenerv3.Filter, protoPath string)
 					if hcm, castOK := msg.(*hcmv3.HttpConnectionManager); castOK {
 						out.Kind = ir.NetworkFilterHCM
 						out.HCM = l.liftHCM(hcm, tcPath)
-						canonName, _ := l.reg.CanonicalFilterName(fullName)
-						if nf.Name != canonName {
-							out.FilterName = nf.Name
-							out.HCM.FilterName = nf.Name
-							l.addWarning(
-								CodeNonCanonicalName,
-								joinProtoPath(protoPath, "name"),
-								"canonical Envoy v3 network filter name is "+canonName,
-								"non-canonical network filter name %q preserved via explicit filter_name",
-								nf.Name,
-							)
+						if nonCanon := l.checkCanonicalName(nf.Name, fullName, protoPath, "network filter", "network filter", "filter_name"); nonCanon != "" {
+							out.FilterName = nonCanon
+							out.HCM.FilterName = nonCanon
 						}
 						ft.finalize(l, &out.Passthrough, protoPath)
 						return out
@@ -412,17 +381,9 @@ func (l *liftContext) liftNetworkFilter(nf *listenerv3.Filter, protoPath string)
 					if tp, castOK := msg.(*tcpv3.TcpProxy); castOK {
 						out.Kind = ir.NetworkFilterTcpProxy
 						out.TcpProxy = l.liftTcpProxy(tp, tcPath)
-						canonName, _ := l.reg.CanonicalFilterName(fullName)
-						if nf.Name != canonName {
-							out.FilterName = nf.Name
-							out.TcpProxy.FilterName = nf.Name
-							l.addWarning(
-								CodeNonCanonicalName,
-								joinProtoPath(protoPath, "name"),
-								"canonical Envoy v3 network filter name is "+canonName,
-								"non-canonical network filter name %q preserved via explicit filter_name",
-								nf.Name,
-							)
+						if nonCanon := l.checkCanonicalName(nf.Name, fullName, protoPath, "network filter", "network filter", "filter_name"); nonCanon != "" {
+							out.FilterName = nonCanon
+							out.TcpProxy.FilterName = nonCanon
 						}
 						ft.finalize(l, &out.Passthrough, protoPath)
 						return out

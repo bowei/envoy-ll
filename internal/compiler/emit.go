@@ -25,7 +25,7 @@ type rawAnyRef struct {
 
 type emitResult struct {
 	envelopes           []*schema.XDSMessage
-	provenances         []*ProvenanceTable // 1:1 with envelopes
+	provenances         []*provenanceTable // 1:1 with envelopes
 	unregisteredRawAnys []rawAnyRef
 }
 
@@ -34,7 +34,7 @@ type emitter struct {
 	opts                CompileOptions
 	dc                  *diagCollector
 	curEnvIdx           int
-	curProv             *ProvenanceTable
+	curProv             *provenanceTable
 	curOverlays         *[]schema.UnregisteredAnyOverlay
 	unregisteredRawAnys []rawAnyRef
 }
@@ -224,32 +224,29 @@ func runEmit(ctx context.Context, doc *ir.IRDocument, semaRes *semaResult, opts 
 	return out
 }
 
-func (e *emitter) emitBootstrapEnvelope(ctx context.Context, doc *ir.IRDocument, semaRes *semaResult) (*schema.XDSMessage, *ProvenanceTable) {
-	prov := newProvenanceTable()
+func (e *emitter) emitBootstrapMessage(doc *ir.IRDocument, semaRes *semaResult) *bootstrapv3.Bootstrap {
+	if doc.Bootstrap != nil {
+		if boot := e.emitBootstrapNode(doc.Bootstrap, ""); boot != nil {
+			return boot
+		}
+	} else if semaRes.typedBootNode != nil {
+		if tm, ok := semaRes.typedBootNode.Spec.(*ir.TypedMessage); ok && tm != nil {
+			if boot, ok := asConcreteProto(e.emitTypedMessage(tm, ""), func() *bootstrapv3.Bootstrap { return &bootstrapv3.Bootstrap{} }); ok {
+				return boot
+			}
+		}
+	}
+	return &bootstrapv3.Bootstrap{}
+}
+
+func (e *emitter) emitBootstrapEnvelope(ctx context.Context, doc *ir.IRDocument, semaRes *semaResult) (*schema.XDSMessage, *provenanceTable) {
+	prov := newprovenanceTable()
 	var overlays []schema.UnregisteredAnyOverlay
 	e.curEnvIdx = 0
 	e.curProv = prov
 	e.curOverlays = &overlays
 
-	var boot *bootstrapv3.Bootstrap
-	if doc.Bootstrap != nil {
-		boot = e.emitBootstrapNode(doc.Bootstrap, "")
-	} else if semaRes.typedBootNode != nil {
-		if tm, ok := semaRes.typedBootNode.Spec.(*ir.TypedMessage); ok && tm != nil {
-			m := e.emitTypedMessage(tm, "")
-			if b, ok := m.(*bootstrapv3.Bootstrap); ok {
-				boot = b
-			} else if m != nil {
-				boot = &bootstrapv3.Bootstrap{}
-				if raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m); err == nil {
-					_ = proto.Unmarshal(raw, boot)
-				}
-			}
-		}
-	}
-	if boot == nil {
-		boot = &bootstrapv3.Bootstrap{}
-	}
+	boot := e.emitBootstrapMessage(doc, semaRes)
 
 	ensureStatic := func() *bootstrapv3.Bootstrap_StaticResources {
 		if boot.StaticResources == nil {
@@ -268,26 +265,20 @@ func (e *emitter) emitBootstrapEnvelope(ctx context.Context, doc *ir.IRDocument,
 		switch rr.role {
 		case roleListener:
 			sr := ensureStatic()
-			idx := len(sr.Listeners)
-			p := joinProtoIndex("static_resources.listeners", idx)
-			msg := e.emitResourceProto(rr, p)
-			if lMsg, ok := asConcreteListener(msg); ok {
+			p := joinProtoIndex("static_resources.listeners", len(sr.Listeners))
+			if lMsg, ok := asConcreteProto(e.emitResourceProto(rr, p), func() *listenerv3.Listener { return &listenerv3.Listener{} }); ok {
 				sr.Listeners = append(sr.Listeners, lMsg)
 			}
 		case roleCluster:
 			sr := ensureStatic()
-			idx := len(sr.Clusters)
-			p := joinProtoIndex("static_resources.clusters", idx)
-			msg := e.emitResourceProto(rr, p)
-			if cMsg, ok := asConcreteCluster(msg); ok {
+			p := joinProtoIndex("static_resources.clusters", len(sr.Clusters))
+			if cMsg, ok := asConcreteProto(e.emitResourceProto(rr, p), func() *clusterv3.Cluster { return &clusterv3.Cluster{} }); ok {
 				sr.Clusters = append(sr.Clusters, cMsg)
 			}
 		case roleSecret:
 			sr := ensureStatic()
-			idx := len(sr.Secrets)
-			p := joinProtoIndex("static_resources.secrets", idx)
-			msg := e.emitResourceProto(rr, p)
-			if sMsg, ok := asConcreteSecret(msg); ok {
+			p := joinProtoIndex("static_resources.secrets", len(sr.Secrets))
+			if sMsg, ok := asConcreteProto(e.emitResourceProto(rr, p), func() *tlsv3.Secret { return &tlsv3.Secret{} }); ok {
 				sr.Secrets = append(sr.Secrets, sMsg)
 			}
 		}
@@ -299,27 +290,14 @@ func (e *emitter) emitBootstrapEnvelope(ctx context.Context, doc *ir.IRDocument,
 	}, prov
 }
 
-func (e *emitter) emitStandaloneBootstrap(envIdx int, doc *ir.IRDocument, semaRes *semaResult) (*schema.XDSMessage, *ProvenanceTable) {
-	prov := newProvenanceTable()
+func (e *emitter) emitStandaloneBootstrap(envIdx int, doc *ir.IRDocument, semaRes *semaResult) (*schema.XDSMessage, *provenanceTable) {
+	prov := newprovenanceTable()
 	var overlays []schema.UnregisteredAnyOverlay
 	e.curEnvIdx = envIdx
 	e.curProv = prov
 	e.curOverlays = &overlays
 
-	var boot *bootstrapv3.Bootstrap
-	if doc.Bootstrap != nil {
-		boot = e.emitBootstrapNode(doc.Bootstrap, "")
-	} else if semaRes.typedBootNode != nil {
-		if tm, ok := semaRes.typedBootNode.Spec.(*ir.TypedMessage); ok && tm != nil {
-			m := e.emitTypedMessage(tm, "")
-			if b, ok := m.(*bootstrapv3.Bootstrap); ok {
-				boot = b
-			}
-		}
-	}
-	if boot == nil {
-		boot = &bootstrapv3.Bootstrap{}
-	}
+	boot := e.emitBootstrapMessage(doc, semaRes)
 
 	// Clear static_resources.{listeners, clusters, secrets} only when standalone
 	// listener/cluster/secret resources are being emitted alongside a Tier-1 Bootstrap,
@@ -359,8 +337,8 @@ func (e *emitter) emitStandaloneBootstrap(envIdx int, doc *ir.IRDocument, semaRe
 	}, prov
 }
 
-func (e *emitter) emitStandaloneResource(envIdx int, rr resolvedResource) (*schema.XDSMessage, *ProvenanceTable) {
-	prov := newProvenanceTable()
+func (e *emitter) emitStandaloneResource(envIdx int, rr resolvedResource) (*schema.XDSMessage, *provenanceTable) {
+	prov := newprovenanceTable()
 	var overlays []schema.UnregisteredAnyOverlay
 	e.curEnvIdx = envIdx
 	e.curProv = prov
@@ -406,47 +384,18 @@ func (e *emitter) emitResourceProto(rr resolvedResource, path string) proto.Mess
 	return msg
 }
 
-func asConcreteListener(m proto.Message) (*listenerv3.Listener, bool) {
+func asConcreteProto[T proto.Message](m proto.Message, alloc func() T) (T, bool) {
+	var zero T
 	if m == nil {
-		return nil, false
+		return zero, false
 	}
-	if l, ok := m.(*listenerv3.Listener); ok {
-		return l, true
-	}
-	out := &listenerv3.Listener{}
-	raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
-	if err != nil || proto.Unmarshal(raw, out) != nil {
-		return nil, false
-	}
-	return out, true
-}
-
-func asConcreteCluster(m proto.Message) (*clusterv3.Cluster, bool) {
-	if m == nil {
-		return nil, false
-	}
-	if c, ok := m.(*clusterv3.Cluster); ok {
+	if c, ok := m.(T); ok {
 		return c, true
 	}
-	out := &clusterv3.Cluster{}
+	out := alloc()
 	raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
 	if err != nil || proto.Unmarshal(raw, out) != nil {
-		return nil, false
-	}
-	return out, true
-}
-
-func asConcreteSecret(m proto.Message) (*tlsv3.Secret, bool) {
-	if m == nil {
-		return nil, false
-	}
-	if s, ok := m.(*tlsv3.Secret); ok {
-		return s, true
-	}
-	out := &tlsv3.Secret{}
-	raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
-	if err != nil || proto.Unmarshal(raw, out) != nil {
-		return nil, false
+		return zero, false
 	}
 	return out, true
 }
@@ -500,27 +449,13 @@ func (e *emitter) addUnregisteredOverlay(ov schema.UnregisteredAnyOverlay) {
 }
 
 func isWellKnownAtomicMessage(fullName protoreflect.FullName) bool {
-	switch fullName {
-	case "google.protobuf.BoolValue",
-		"google.protobuf.Int32Value",
-		"google.protobuf.Int64Value",
-		"google.protobuf.UInt32Value",
-		"google.protobuf.UInt64Value",
-		"google.protobuf.FloatValue",
-		"google.protobuf.DoubleValue",
-		"google.protobuf.StringValue",
-		"google.protobuf.BytesValue",
-		"google.protobuf.Duration",
-		"google.protobuf.Timestamp",
-		"google.protobuf.Any",
-		"google.protobuf.Empty",
-		"google.protobuf.Struct",
-		"google.protobuf.Value",
-		"google.protobuf.ListValue":
+	if fullName == "google.protobuf.Any" {
 		return true
-	default:
+	}
+	if fullName == "google.protobuf.FieldMask" {
 		return false
 	}
+	return schema.IsOpaqueWellKnownType(fullName)
 }
 
 func fieldNamesOfDescriptor(md protoreflect.MessageDescriptor) []string {

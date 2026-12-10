@@ -40,10 +40,8 @@ func (b *commentBundle) hasComments() bool {
 
 type commentIndex struct {
 	header         []commentLine
-	headerMatched  bool
 	footer         []commentLine
 	footerBlank    bool
-	footerMatched  bool
 	priorUnmatched []commentLine
 	bundles        []*commentBundle
 	byKey          map[string]*commentBundle
@@ -239,23 +237,14 @@ func extractItemsCommentsWithCommas(idx *commentIndex, parentPath string, items 
 				extractTrailingComment(it.Equals.Trailing),
 				firstLeadingOfExpr(it.Value),
 			)
-			valTrail := trailingCommentOfExpr(it.Value)
-			var commaTrail string
-			if i < len(commas) && !commas[i].IsZero() {
-				extra = append(extra, parseLeadingTrivia(commas[i].Leading).comments...)
-				commaTrail = extractTrailingComment(commas[i].Trailing)
+			var comma Token
+			if i < len(commas) {
+				comma = commas[i]
 			}
-			inline := commaTrail
-			if valTrail != "" {
-				if inline == "" {
-					inline = valTrail
-				} else {
-					extra = append(extra, commentLine{text: valTrail})
-				}
-			}
+			leading, inline := mergeCommaAndTrailingComments(appendComments(leadComments, extra), trailingCommentOfExpr(it.Value), comma)
 			idx.addBundle(&commentBundle{
 				key:            key,
-				leading:        appendComments(leadComments, extra),
+				leading:        leading,
 				inlineTrailing: inline,
 			})
 			extractExprComments(idx, key, it.Value)
@@ -282,37 +271,15 @@ func extractItemsCommentsWithCommas(idx *commentIndex, parentPath string, items 
 
 		case *Block:
 			key := counter.blockKey(parentPath, it.Type.Raw, it.LabelValues())
-			var extra []commentLine
-			if c := extractTrailingComment(it.Type.Trailing); c != "" {
-				extra = append(extra, commentLine{text: c})
-			}
-			for _, lbl := range it.Labels {
-				extra = append(extra, parseLeadingTrivia(lbl.Leading).comments...)
-				if c := extractTrailingComment(lbl.Trailing); c != "" {
-					extra = append(extra, commentLine{text: c})
-				}
-			}
-			if !it.FoldedType.IsZero() {
-				extra = append(extra, parseLeadingTrivia(it.FoldedType.Leading).comments...)
-				if c := extractTrailingComment(it.FoldedType.Trailing); c != "" {
-					extra = append(extra, commentLine{text: c})
-				}
-				for _, lbl := range it.FoldedLabels {
-					extra = append(extra, parseLeadingTrivia(lbl.Leading).comments...)
-					if c := extractTrailingComment(lbl.Trailing); c != "" {
-						extra = append(extra, commentLine{text: c})
-					}
-				}
-			}
 			if !it.BodyRef.IsZero() {
-				extra = append(extra, parseLeadingTrivia(it.BodyRef.Leading).comments...)
+				extra := collectBlockHeaderComments(it.Type, it.Labels, it.FoldedType, it.FoldedLabels, it.BodyRef)
 				idx.addBundle(&commentBundle{
 					key:            key,
 					leading:        appendComments(leadComments, extra),
 					inlineTrailing: extractTrailingComment(it.BodyRef.Trailing),
 				})
 			} else {
-				extra = append(extra, parseLeadingTrivia(it.LBrace.Leading).comments...)
+				extra := collectBlockHeaderComments(it.Type, it.Labels, it.FoldedType, it.FoldedLabels, it.LBrace)
 				idx.addBundle(&commentBundle{
 					key:            key,
 					leading:        appendComments(leadComments, extra),
@@ -331,24 +298,14 @@ func extractExprComments(idx *commentIndex, parentPath string, expr Expr) {
 	case *InlineBlockExpr:
 		seg := inlineBlockPathSeg(e)
 		key := joinStructPath(parentPath, seg)
-		var extra []commentLine
-		if c := extractTrailingComment(e.Type.Trailing); c != "" {
-			extra = append(extra, commentLine{text: c})
-		}
-		for _, lbl := range e.Labels {
-			extra = append(extra, parseLeadingTrivia(lbl.Leading).comments...)
-			if c := extractTrailingComment(lbl.Trailing); c != "" {
-				extra = append(extra, commentLine{text: c})
-			}
-		}
 		if !e.BodyRef.IsZero() {
-			extra = append(extra, parseLeadingTrivia(e.BodyRef.Leading).comments...)
+			extra := collectBlockHeaderComments(e.Type, e.Labels, Token{}, nil, e.BodyRef)
 			idx.addBundle(&commentBundle{
 				key:     key,
 				leading: extra,
 			})
 		} else {
-			extra = append(extra, parseLeadingTrivia(e.LBrace.Leading).comments...)
+			extra := collectBlockHeaderComments(e.Type, e.Labels, Token{}, nil, e.LBrace)
 			idx.addBundle(&commentBundle{
 				key:            key,
 				leading:        extra,
@@ -463,7 +420,6 @@ func attachCommentIndex(out *File, idx *commentIndex) {
 
 	// Attach $file.header before out.Items[0] (or to EOFTrivia if target is empty).
 	if len(idx.header) > 0 {
-		idx.headerMatched = true
 		if len(out.Items) > 0 {
 			if tok := firstTokenPtrOfItem(out.Items[0]); tok != nil {
 				hdrTrivia := commentsToTrivia(idx.header, true)
@@ -476,7 +432,6 @@ func attachCommentIndex(out *File, idx *commentIndex) {
 
 	// Attach $file.footer to out.EOFTrivia.
 	if len(idx.footer) > 0 {
-		idx.footerMatched = true
 		if len(out.Items) > 0 && idx.footerBlank {
 			out.EOFTrivia = append(out.EOFTrivia, Trivia{Kind: TriviaNewline, Text: "\n"})
 		} else if len(out.EOFTrivia) > 0 {
@@ -554,6 +509,18 @@ func attachItemsComments(idx *commentIndex, parentPath string, items []Item) {
 	}
 }
 
+func attachContainerDelims(idx *commentIndex, key string, openTok, closeTok *Token) {
+	if b, ok := idx.byKey[key]; ok {
+		b.matched = true
+		if b.inlineTrailing != "" {
+			openTok.Trailing = appendInlineComment(openTok.Trailing, b.inlineTrailing)
+		}
+		if len(b.rbraceDangling) > 0 {
+			closeTok.Leading = insertLeadingCommentsAfterBlank(closeTok.Leading, b.rbraceDangling)
+		}
+	}
+}
+
 func attachExprComments(idx *commentIndex, parentPath string, expr Expr) {
 	switch e := expr.(type) {
 	case *InlineBlockExpr:
@@ -577,27 +544,11 @@ func attachExprComments(idx *commentIndex, parentPath string, expr Expr) {
 		}
 
 	case *BlockBodyExpr:
-		if b, ok := idx.byKey[parentPath+"/$body"]; ok {
-			b.matched = true
-			if b.inlineTrailing != "" {
-				e.LBrace.Trailing = appendInlineComment(e.LBrace.Trailing, b.inlineTrailing)
-			}
-			if len(b.rbraceDangling) > 0 {
-				e.RBrace.Leading = insertLeadingCommentsAfterBlank(e.RBrace.Leading, b.rbraceDangling)
-			}
-		}
+		attachContainerDelims(idx, parentPath+"/$body", &e.LBrace, &e.RBrace)
 		attachItemsComments(idx, parentPath, e.Items)
 
 	case *ObjectExpr:
-		if b, ok := idx.byKey[parentPath+"/$object"]; ok {
-			b.matched = true
-			if b.inlineTrailing != "" {
-				e.LBrace.Trailing = appendInlineComment(e.LBrace.Trailing, b.inlineTrailing)
-			}
-			if len(b.rbraceDangling) > 0 {
-				e.RBrace.Leading = insertLeadingCommentsAfterBlank(e.RBrace.Leading, b.rbraceDangling)
-			}
-		}
+		attachContainerDelims(idx, parentPath+"/$object", &e.LBrace, &e.RBrace)
 		entryCounts := make(map[string]int)
 		for i := range e.Entries {
 			ent := &e.Entries[i]
@@ -626,15 +577,7 @@ func attachExprComments(idx *commentIndex, parentPath string, expr Expr) {
 		}
 
 	case *ListExpr:
-		if b, ok := idx.byKey[parentPath+"/$list"]; ok {
-			b.matched = true
-			if b.inlineTrailing != "" {
-				e.LBracket.Trailing = appendInlineComment(e.LBracket.Trailing, b.inlineTrailing)
-			}
-			if len(b.rbraceDangling) > 0 {
-				e.RBracket.Leading = insertLeadingCommentsAfterBlank(e.RBracket.Leading, b.rbraceDangling)
-			}
-		}
+		attachContainerDelims(idx, parentPath+"/$list", &e.LBracket, &e.RBracket)
 		for i, elem := range e.Elements {
 			elemKey := joinStructPath(parentPath, fmt.Sprintf("elem#%d", i))
 			if b, ok := idx.byKey[elemKey]; ok {
@@ -656,15 +599,7 @@ func attachExprComments(idx *commentIndex, parentPath string, expr Expr) {
 		}
 
 	case *ConcatStringExpr:
-		if b, ok := idx.byKey[parentPath+"/$concat"]; ok {
-			b.matched = true
-			if b.inlineTrailing != "" {
-				e.LParen.Trailing = appendInlineComment(e.LParen.Trailing, b.inlineTrailing)
-			}
-			if len(b.rbraceDangling) > 0 {
-				e.RParen.Leading = insertLeadingCommentsAfterBlank(e.RParen.Leading, b.rbraceDangling)
-			}
-		}
+		attachContainerDelims(idx, parentPath+"/$concat", &e.LParen, &e.RParen)
 		for i := range e.Parts {
 			partKey := joinStructPath(parentPath, fmt.Sprintf("part#%d", i))
 			if b, ok := idx.byKey[partKey]; ok {
@@ -710,24 +645,7 @@ func appendUnmatchedOrphans(out *File, idx *commentIndex) {
 	for _, c := range idx.priorUnmatched {
 		addOrphan(c.text)
 	}
-	if len(orphans) == 0 {
-		return
-	}
-
-	// Separate from preceding file content or footer trivia by a blank line.
-	if len(out.Items) > 0 || len(out.EOFTrivia) > 0 {
-		out.EOFTrivia = append(out.EOFTrivia, Trivia{Kind: TriviaNewline, Text: "\n"})
-	}
-	out.EOFTrivia = append(out.EOFTrivia,
-		Trivia{Kind: TriviaComment, Text: UnmatchedCommentsSentinel},
-		Trivia{Kind: TriviaNewline, Text: "\n"},
-	)
-	for _, txt := range orphans {
-		out.EOFTrivia = append(out.EOFTrivia,
-			Trivia{Kind: TriviaComment, Text: txt},
-			Trivia{Kind: TriviaNewline, Text: "\n"},
-		)
-	}
+	AttachUnmatchedComments(out, orphans)
 }
 
 func commentsToTrivia(comments []commentLine, trailingBlank bool) []Trivia {
@@ -846,23 +764,8 @@ func appendInlineComment(existing []Trivia, comment string) []Trivia {
 
 // --- Deep cloning helpers (keeps MergeComments 100% pure / non-mutating) ---
 
-func cloneTrivia(src []Trivia) []Trivia {
-	if len(src) == 0 {
-		return nil
-	}
-	dst := make([]Trivia, len(src))
-	copy(dst, src)
-	return dst
-}
-
 func cloneToken(tok Token) Token {
-	return Token{
-		Kind:     tok.Kind,
-		Raw:      tok.Raw,
-		Leading:  cloneTrivia(tok.Leading),
-		Trailing: cloneTrivia(tok.Trailing),
-		Span:     tok.Span,
-	}
+	return CloneToken(tok)
 }
 
 func cloneTokens(src []Token) []Token {
@@ -871,7 +774,7 @@ func cloneTokens(src []Token) []Token {
 	}
 	dst := make([]Token, len(src))
 	for i, t := range src {
-		dst[i] = cloneToken(t)
+		dst[i] = CloneToken(t)
 	}
 	return dst
 }
@@ -902,7 +805,7 @@ func cloneFile(f *File) *File {
 	return &File{
 		Path:      f.Path,
 		Items:     items,
-		EOFTrivia: cloneTrivia(f.EOFTrivia),
+		EOFTrivia: CloneTrivia(f.EOFTrivia),
 		Span:      f.Span,
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/envoy-little-lang/ell/internal/envoyver"
+	"github.com/envoy-little-lang/ell/internal/envoyver/pinning"
 	"github.com/envoy-little-lang/ell/internal/protodocs"
 )
 
@@ -24,7 +25,7 @@ func TestEnvoyVersionManifestLockstep(t *testing.T) {
 
 	// 1. build/envoy-version.env must parse cleanly and match generated envoyver.Current().
 	manifestPath := filepath.Join(root, "build", "envoy-version.env")
-	fromDisk, err := envoyver.ParseEnvFile(manifestPath)
+	fromDisk, err := pinning.ParseEnvFile(manifestPath)
 	if err != nil {
 		t.Fatalf("ParseEnvFile(%s): %v", manifestPath, err)
 	}
@@ -34,7 +35,7 @@ func TestEnvoyVersionManifestLockstep(t *testing.T) {
 	}
 
 	// 2. go.mod required versions must match build/envoy-version.env exactly.
-	reqs, err := envoyver.ParseGoModRequires(filepath.Join(root, "go.mod"))
+	reqs, err := pinning.ParseGoModRequires(filepath.Join(root, "go.mod"))
 	if err != nil {
 		t.Fatalf("ParseGoModRequires: %v", err)
 	}
@@ -101,10 +102,10 @@ func TestEnvoyVersionManifestLockstep(t *testing.T) {
 }
 
 func TestParseEnvValidation(t *testing.T) {
-	if _, err := envoyver.ParseEnv(strings.NewReader("UNKNOWN_KEY=foo\n")); err == nil {
+	if _, err := pinning.ParseEnv(strings.NewReader("UNKNOWN_KEY=foo\n")); err == nil {
 		t.Fatal("expected error for unknown manifest key")
 	}
-	if _, err := envoyver.ParseEnv(strings.NewReader("ENVOY_API_VERSION=v2\n")); err == nil {
+	if _, err := pinning.ParseEnv(strings.NewReader("ENVOY_API_VERSION=v2\n")); err == nil {
 		t.Fatal("expected error for unsupported ENVOY_API_VERSION")
 	}
 	if got := envoyver.DisplayVersion(); !strings.Contains(got, envoyver.EnvoyReleaseVersion) || !strings.Contains(got, envoyver.GoControlPlaneEnvoyVersion) {

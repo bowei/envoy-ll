@@ -3,8 +3,8 @@ package equiv
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"math/big"
 	"sort"
 	"strconv"
@@ -15,8 +15,6 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/reflect/protoregistry"
-	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // overlayIndex indexes an envelope's UnregisteredAnys by canonical
@@ -128,7 +126,7 @@ func validateOverlayAgainstMessage(
 	reg *schema.SchemaRegistry,
 	displayPath string,
 ) error {
-	steps, err := parseOverlayPath(ov.ProtoPath)
+	steps, err := schema.ParseProtoPath(ov.ProtoPath)
 	if err != nil {
 		return newEquivError(
 			"E6004",
@@ -144,7 +142,7 @@ func validateOverlayAgainstMessage(
 
 func walkOverlaySteps(
 	msg protoreflect.Message,
-	steps []overlayPathStep,
+	steps []schema.ProtoPathStep,
 	ov schema.UnregisteredAnyOverlay,
 	reg *schema.SchemaRegistry,
 	displayPath string,
@@ -162,7 +160,7 @@ func walkOverlaySteps(
 	}
 	md := msg.Descriptor()
 	if md.FullName() == "google.protobuf.Any" {
-		typeURL, valBytes := readAnyFields(msg)
+		typeURL, valBytes := schema.ReadAnyFields(msg)
 		if len(steps) == 0 {
 			if typeURL == "" && ov.TypeURL != "" {
 				return newEquivError(
@@ -213,7 +211,7 @@ func walkOverlaySteps(
 		return walkOverlaySteps(child.ProtoReflect(), steps, ov, reg, displayPath, depth+1)
 	}
 
-	if len(steps) == 0 || steps[0].kind != ovStepField {
+	if len(steps) == 0 || steps[0].Kind != schema.StepField {
 		return newEquivError(
 			"E6004",
 			displayPath,
@@ -224,7 +222,7 @@ func walkOverlaySteps(
 		)
 	}
 
-	fd := md.Fields().ByName(protoreflect.Name(steps[0].field))
+	fd := md.Fields().ByName(protoreflect.Name(steps[0].Field))
 	if fd == nil {
 		return newEquivError(
 			"E6004",
@@ -232,24 +230,24 @@ func walkOverlaySteps(
 			"ensure UnregisteredAnyOverlay.ProtoPath references valid snake_case proto fields",
 			nil,
 			"orphaned UnregisteredAnyOverlay at %q: field %q does not exist on %s",
-			ov.ProtoPath, steps[0].field, md.FullName(),
+			ov.ProtoPath, steps[0].Field, md.FullName(),
 		)
 	}
 
 	switch {
 	case fd.IsList():
-		if len(steps) < 2 || steps[1].kind != ovStepListIndex || fd.Kind() != protoreflect.MessageKind {
+		if len(steps) < 2 || steps[1].Kind != schema.StepListIndex || fd.Kind() != protoreflect.MessageKind {
 			return newEquivError(
 				"E6004",
 				displayPath,
 				"ensure repeated field segment in ProtoPath includes a valid list index",
 				nil,
 				"orphaned UnregisteredAnyOverlay at %q: invalid list segment for %q",
-				ov.ProtoPath, steps[0].field,
+				ov.ProtoPath, steps[0].Field,
 			)
 		}
 		list := msg.Get(fd).List()
-		idx := steps[1].listIndex
+		idx := steps[1].ListIndex
 		if idx < 0 || idx >= list.Len() {
 			return newEquivError(
 				"E6004",
@@ -257,23 +255,23 @@ func walkOverlaySteps(
 				"ensure list index in UnregisteredAnyOverlay.ProtoPath is within bounds",
 				nil,
 				"orphaned UnregisteredAnyOverlay at %q: list index %d out of range for %q (len=%d)",
-				ov.ProtoPath, idx, steps[0].field, list.Len(),
+				ov.ProtoPath, idx, steps[0].Field, list.Len(),
 			)
 		}
 		return walkOverlaySteps(list.Get(idx).Message(), steps[2:], ov, reg, displayPath, depth+1)
 
 	case fd.IsMap():
-		if len(steps) < 2 || (steps[1].kind != ovStepMapKey && steps[1].kind != ovStepListIndex) || fd.MapValue().Kind() != protoreflect.MessageKind {
+		if len(steps) < 2 || (steps[1].Kind != schema.StepMapKey && steps[1].Kind != schema.StepListIndex) || fd.MapValue().Kind() != protoreflect.MessageKind {
 			return newEquivError(
 				"E6004",
 				displayPath,
 				"ensure map field segment in ProtoPath includes a valid map key",
 				nil,
 				"orphaned UnregisteredAnyOverlay at %q: invalid map segment for %q",
-				ov.ProtoPath, steps[0].field,
+				ov.ProtoPath, steps[0].Field,
 			)
 		}
-		mk, err := parseMapKeyFromString(fd.MapKey().Kind(), steps[1].mapKeyRaw)
+		mk, err := schema.ParseProtoMapKey(fd.MapKey().Kind(), steps[1].MapKeyRaw)
 		if err != nil {
 			return newEquivError(
 				"E6004",
@@ -281,7 +279,7 @@ func walkOverlaySteps(
 				"ensure map key in UnregisteredAnyOverlay.ProtoPath matches map key type",
 				err,
 				"orphaned UnregisteredAnyOverlay at %q: invalid map key %q for %q",
-				ov.ProtoPath, steps[1].mapKeyRaw, steps[0].field,
+				ov.ProtoPath, steps[1].MapKeyRaw, steps[0].Field,
 			)
 		}
 		m := msg.Get(fd).Map()
@@ -292,7 +290,7 @@ func walkOverlaySteps(
 				"ensure map key in UnregisteredAnyOverlay.ProtoPath exists in message",
 				nil,
 				"orphaned UnregisteredAnyOverlay at %q: map key %q not present in %q",
-				ov.ProtoPath, steps[1].mapKeyRaw, steps[0].field,
+				ov.ProtoPath, steps[1].MapKeyRaw, steps[0].Field,
 			)
 		}
 		return walkOverlaySteps(m.Get(mk).Message(), steps[2:], ov, reg, displayPath, depth+1)
@@ -305,7 +303,7 @@ func walkOverlaySteps(
 				"ensure UnregisteredAnyOverlay.ProtoPath references a populated message field",
 				nil,
 				"orphaned UnregisteredAnyOverlay at %q: field %q is unset on %s",
-				ov.ProtoPath, steps[0].field, md.FullName(),
+				ov.ProtoPath, steps[0].Field, md.FullName(),
 			)
 		}
 		return walkOverlaySteps(msg.Get(fd).Message(), steps[1:], ov, reg, displayPath, depth+1)
@@ -317,25 +315,13 @@ func walkOverlaySteps(
 			"ensure UnregisteredAnyOverlay.ProtoPath traverses message fields",
 			nil,
 			"orphaned UnregisteredAnyOverlay at %q: non-message field %q on %s",
-			ov.ProtoPath, steps[0].field, md.FullName(),
+			ov.ProtoPath, steps[0].Field, md.FullName(),
 		)
 	}
 }
 
 func readAnyFields(msg protoreflect.Message) (string, []byte) {
-	if a, ok := msg.Interface().(*anypb.Any); ok {
-		return a.GetTypeUrl(), a.GetValue()
-	}
-	fields := msg.Descriptor().Fields()
-	var typeURL string
-	var val []byte
-	if fd := fields.ByNumber(1); fd != nil {
-		typeURL = msg.Get(fd).String()
-	}
-	if fd := fields.ByNumber(2); fd != nil {
-		val = msg.Get(fd).Bytes()
-	}
-	return typeURL, val
+	return schema.ReadAnyFields(msg)
 }
 
 // --- Rule 8: Recursive google.protobuf.Any Comparison ---
@@ -495,11 +481,6 @@ func formatTypeURL(u string) string {
 	return u
 }
 
-type combinedResolver struct {
-	protoregistry.MessageTypeResolver
-	protoregistry.ExtensionTypeResolver
-}
-
 func unpackRegisteredAny(
 	mt protoreflect.MessageType,
 	valBytes []byte,
@@ -516,10 +497,7 @@ func unpackRegisteredAny(
 			raw = []byte("{}")
 		}
 		unm := protojson.UnmarshalOptions{
-			Resolver: combinedResolver{
-				MessageTypeResolver:   reg.Resolver(),
-				ExtensionTypeResolver: reg.ExtensionResolver(),
-			},
+			Resolver:       reg.ProtoResolver(),
 			DiscardUnknown: false,
 		}
 		if err := unm.Unmarshal(raw, msg); err != nil {
@@ -647,61 +625,43 @@ func parseJSONOverlay(raw json.RawMessage, displayPath, side string) (*jsonNode,
 			side,
 		)
 	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-
-	node, err := decodeJSONValue(dec, displayPath, side, 0)
+	root, err := schema.ParseJSON(trimmed, maxCompareDepth)
 	if err != nil {
-		return nil, err
-	}
-	// Ensure no trailing tokens exist.
-	if tok, err := dec.Token(); err != io.EOF {
-		if err != nil {
-			return nil, newEquivError("E6007", displayPath, "fix malformed JSON in UnregisteredAnyOverlay", err, "invalid %s UnregisteredAnyOverlay JSON: %v", side, err)
+		if errors.Is(err, schema.ErrJSONDepthExceeded) {
+			return nil, newEquivError(
+				"E6009",
+				displayPath,
+				"reduce JSON overlay nesting depth below 128",
+				err,
+				"maximum recursion depth (%d) exceeded parsing %s UnregisteredAnyOverlay JSON",
+				maxCompareDepth, side,
+			)
 		}
-		return nil, newEquivError("E6007", displayPath, "fix trailing JSON tokens in UnregisteredAnyOverlay", nil, "unexpected trailing token %v in %s UnregisteredAnyOverlay JSON", tok, side)
+		return nil, newEquivError("E6007", displayPath, "fix malformed JSON in UnregisteredAnyOverlay", err, "invalid %s UnregisteredAnyOverlay JSON: %v", side, err)
 	}
-	if node.kind != jsonObject {
+	if root.Kind() != schema.JSONObject {
 		return nil, newEquivError(
 			"E6007",
 			displayPath,
 			"UnregisteredAnyOverlay.RawJSON must be a JSON object",
 			nil,
 			"%s UnregisteredAnyOverlay RawJSON root must be a JSON object, got %s",
-			side, node.kind,
+			side, root.Kind(),
 		)
 	}
-	return node, nil
+	return convertSchemaJSONNode(root, displayPath, side)
 }
 
-func decodeJSONValue(dec *json.Decoder, displayPath, side string, depth int) (*jsonNode, error) {
-	if depth > maxCompareDepth {
-		return nil, newEquivError(
-			"E6009",
-			displayPath,
-			"reduce JSON overlay nesting depth below 128",
-			nil,
-			"maximum recursion depth (%d) exceeded parsing %s UnregisteredAnyOverlay JSON",
-			maxCompareDepth, side,
-		)
-	}
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, newEquivError("E6007", displayPath, "fix malformed JSON in UnregisteredAnyOverlay", err, "invalid %s UnregisteredAnyOverlay JSON: %v", side, err)
-	}
-	return decodeJSONToken(dec, tok, displayPath, side, depth)
-}
-
-func decodeJSONToken(dec *json.Decoder, tok json.Token, displayPath, side string, depth int) (*jsonNode, error) {
-	switch t := tok.(type) {
-	case nil:
+func convertSchemaJSONNode(n *schema.JSONNode, displayPath, side string) (*jsonNode, error) {
+	switch n.Kind() {
+	case schema.JSONNull:
 		return &jsonNode{kind: jsonNull}, nil
-	case bool:
-		return &jsonNode{kind: jsonBool, boolVal: t}, nil
-	case string:
-		return &jsonNode{kind: jsonString, strVal: t}, nil
-	case json.Number:
-		s := t.String()
+	case schema.JSONBool:
+		return &jsonNode{kind: jsonBool, boolVal: n.Bool()}, nil
+	case schema.JSONString:
+		return &jsonNode{kind: jsonString, strVal: n.String()}, nil
+	case schema.JSONNumber:
+		s := n.Number()
 		rat, ok := new(big.Rat).SetString(s)
 		if !ok {
 			return nil, newEquivError(
@@ -714,51 +674,30 @@ func decodeJSONToken(dec *json.Decoder, tok json.Token, displayPath, side string
 			)
 		}
 		return &jsonNode{kind: jsonNumber, numRaw: s, numRat: rat}, nil
-	case json.Delim:
-		switch t {
-		case '{':
-			fields := make(map[string]*jsonNode)
-			for dec.More() {
-				keyTok, err := dec.Token()
-				if err != nil {
-					return nil, newEquivError("E6007", displayPath, "fix malformed JSON object in UnregisteredAnyOverlay", err, "invalid %s JSON object key: %v", side, err)
-				}
-				keyStr, ok := keyTok.(string)
-				if !ok {
-					return nil, newEquivError("E6007", displayPath, "JSON object keys must be strings", nil, "expected string key in %s JSON object, got %T", side, keyTok)
-				}
-				val, err := decodeJSONValue(dec, displayPath, side, depth+1)
-				if err != nil {
-					return nil, err
-				}
-				fields[keyStr] = val
+	case schema.JSONObject:
+		entries := n.Entries()
+		fields := make(map[string]*jsonNode, len(entries))
+		for _, kv := range entries {
+			val, err := convertSchemaJSONNode(kv.Val, displayPath, side)
+			if err != nil {
+				return nil, err
 			}
-			endTok, err := dec.Token()
-			if err != nil || endTok != json.Delim('}') {
-				return nil, newEquivError("E6007", displayPath, "fix unterminated JSON object in UnregisteredAnyOverlay", err, "unterminated %s JSON object", side)
-			}
-			return &jsonNode{kind: jsonObject, fields: fields}, nil
-
-		case '[':
-			var elems []*jsonNode
-			for dec.More() {
-				el, err := decodeJSONValue(dec, displayPath, side, depth+1)
-				if err != nil {
-					return nil, err
-				}
-				elems = append(elems, el)
-			}
-			endTok, err := dec.Token()
-			if err != nil || endTok != json.Delim(']') {
-				return nil, newEquivError("E6007", displayPath, "fix unterminated JSON array in UnregisteredAnyOverlay", err, "unterminated %s JSON array", side)
-			}
-			return &jsonNode{kind: jsonArray, elems: elems}, nil
-
-		default:
-			return nil, newEquivError("E6007", displayPath, "fix malformed JSON delimiter in UnregisteredAnyOverlay", nil, "unexpected JSON delimiter %q in %s overlay", t, side)
+			fields[kv.Key] = val
 		}
+		return &jsonNode{kind: jsonObject, fields: fields}, nil
+	case schema.JSONArray:
+		src := n.Elems()
+		elems := make([]*jsonNode, len(src))
+		for i, el := range src {
+			val, err := convertSchemaJSONNode(el, displayPath, side)
+			if err != nil {
+				return nil, err
+			}
+			elems[i] = val
+		}
+		return &jsonNode{kind: jsonArray, elems: elems}, nil
 	default:
-		return nil, newEquivError("E6007", displayPath, "fix malformed JSON token in UnregisteredAnyOverlay", nil, "unexpected JSON token %T in %s overlay", tok, side)
+		return nil, newEquivError("E6007", displayPath, "fix malformed JSON in UnregisteredAnyOverlay", nil, "unexpected JSON kind %v in %s overlay", n.Kind(), side)
 	}
 }
 
@@ -980,53 +919,12 @@ func jsonNodesEqual(a, b *jsonNode, depth int) (bool, error) {
 }
 
 func isJSONArrayPermutation(left, right []*jsonNode, depth int) (bool, error) {
-	n := len(left)
-	lBuckets := make(map[structHash][]int, n)
-	rBuckets := make(map[structHash][]int, n)
-	for i := 0; i < n; i++ {
-		lh, err := hashJSONNode(left[i], depth)
-		if err != nil {
-			return false, err
-		}
-		lBuckets[lh] = append(lBuckets[lh], i)
-
-		rh, err := hashJSONNode(right[i], depth)
-		if err != nil {
-			return false, err
-		}
-		rBuckets[rh] = append(rBuckets[rh], i)
-	}
-	if len(lBuckets) != len(rBuckets) {
-		return false, nil
-	}
-	for h, lIdxs := range lBuckets {
-		rIdxs := rBuckets[h]
-		if len(lIdxs) != len(rIdxs) {
-			return false, nil
-		}
-		used := make([]bool, len(rIdxs))
-		for _, li := range lIdxs {
-			matched := false
-			for j, ri := range rIdxs {
-				if used[j] {
-					continue
-				}
-				eq, err := jsonNodesEqual(left[li], right[ri], depth)
-				if err != nil {
-					return false, err
-				}
-				if eq {
-					used[j] = true
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				return false, nil
-			}
-		}
-	}
-	return true, nil
+	return isPermutation(
+		len(left),
+		func(i int) (structHash, error) { return hashJSONNode(left[i], depth) },
+		func(i int) (structHash, error) { return hashJSONNode(right[i], depth) },
+		func(li, ri int) (bool, error) { return jsonNodesEqual(left[li], right[ri], depth) },
+	)
 }
 
 func formatJSONArrayOrder(elems []*jsonNode) string {

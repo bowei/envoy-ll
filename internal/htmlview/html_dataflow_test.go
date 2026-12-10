@@ -1,4 +1,4 @@
-package cli
+package htmlview
 
 import (
 	"bytes"
@@ -10,9 +10,56 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/envoy-little-lang/ell/internal/decompiler"
+	"github.com/envoy-little-lang/ell/internal/diag"
 	"github.com/envoy-little-lang/ell/internal/elldiff"
+	"github.com/envoy-little-lang/ell/internal/schema"
 	"github.com/envoy-little-lang/ell/internal/syntax"
 )
+
+func parseFileFromDisk(t *testing.T, path string) *syntax.File {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	f, diags := syntax.Parse(path, raw)
+	if diag.HasErrors(diags) {
+		t.Fatalf("parse %s: %v", path, diags)
+	}
+	return f
+}
+
+func decompileWireFileToELL(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	reg, err := schema.DefaultRegistry()
+	if err != nil {
+		t.Fatalf("DefaultRegistry: %v", err)
+	}
+	opts := decompiler.DefaultDecompileOptions()
+	opts.Registry = reg
+	res, diags := decompiler.Decompile(context.Background(), raw, opts)
+	if diag.HasErrors(diags) || res == nil {
+		t.Fatalf("decompile %s failed: %v", path, diags)
+	}
+	return res.Source
+}
+
+func renderDiffFromPaths(t *testing.T, leftPath, rightPath string) string {
+	t.Helper()
+	fL := parseFileFromDisk(t, leftPath)
+	fR := parseFileFromDisk(t, rightPath)
+	return RenderDiff(elldiff.CompareFiles(fL, fR), DiffOptions{
+		LeftTitle:       leftPath,
+		RightTitle:      rightPath,
+		ThemeName:       "dark",
+		ShowLineNumbers: true,
+	})
+}
 
 func TestDataflowAssetsSyntax(t *testing.T) {
 	if strings.TrimSpace(dataflowGraphCSS) == "" {
@@ -91,15 +138,7 @@ func TestDataflowExamplesDiffRedGreenPurpleAndIntegrity(t *testing.T) {
 	beforePath := filepath.Join("..", "..", "examples", "diff", "before.ell")
 	afterPath := filepath.Join("..", "..", "examples", "diff", "after.ell")
 
-	var out, errBuf bytes.Buffer
-	code := Run(context.Background(), []string{"diff", "--html", beforePath, afterPath}, IO{
-		Stdout: &out,
-		Stderr: &errBuf,
-	})
-	if code != ExitMismatch {
-		t.Fatalf("ell diff --html before.ell after.ell exit = %d, want %d: %s", code, ExitMismatch, errBuf.String())
-	}
-	doc := out.String()
+	doc := renderDiffFromPaths(t, beforePath, afterPath)
 	stats := validateDiffHTMLDocument(t, doc)
 	df := stats.dataflowJSON
 	if df == nil {
@@ -220,19 +259,9 @@ func TestDataflowExamplesDiffRedGreenPurpleAndIntegrity(t *testing.T) {
 func TestDataflowRealEgressAndIngressMultiHopAndMatcher(t *testing.T) {
 	t.Run("egress_yaml_multi_hop_and_matcher", func(t *testing.T) {
 		egressPath := filepath.Join("..", "..", "egress.yaml")
-		var ellOut, ellErr bytes.Buffer
-		if c := Run(context.Background(), []string{"decompile", egressPath}, IO{Stdout: &ellOut, Stderr: &ellErr}); c != ExitOK {
-			t.Fatalf("decompile egress.yaml failed: %s", ellErr.String())
-		}
-		var htmlOut, htmlErr bytes.Buffer
-		if c := Run(context.Background(), []string{"view", "--html"}, IO{
-			Stdin:  bytes.NewReader(ellOut.Bytes()),
-			Stdout: &htmlOut,
-			Stderr: &htmlErr,
-		}); c != ExitOK {
-			t.Fatalf("view --html egress failed: %s", htmlErr.String())
-		}
-		doc := htmlOut.String()
+		ellSrc := decompileWireFileToELL(t, egressPath)
+		f, _ := syntax.Parse("egress.ell", ellSrc)
+		doc := RenderFile(f, "egress.ell", "dark", true, nil)
 		stats := validateDiffHTMLDocument(t, doc)
 		df := stats.dataflowJSON
 		if df.Mode != "view" {
@@ -285,19 +314,9 @@ func TestDataflowRealEgressAndIngressMultiHopAndMatcher(t *testing.T) {
 
 	t.Run("ingress_xds_yaml_shared_rds_and_3_hop", func(t *testing.T) {
 		ingPath := filepath.Join("..", "..", "ingress-xds.yaml")
-		var ellOut, ellErr bytes.Buffer
-		if c := Run(context.Background(), []string{"decompile", ingPath}, IO{Stdout: &ellOut, Stderr: &ellErr}); c != ExitOK {
-			t.Fatalf("decompile ingress-xds.yaml failed: %s", ellErr.String())
-		}
-		var htmlOut, htmlErr bytes.Buffer
-		if c := Run(context.Background(), []string{"view", "--html"}, IO{
-			Stdin:  bytes.NewReader(ellOut.Bytes()),
-			Stdout: &htmlOut,
-			Stderr: &htmlErr,
-		}); c != ExitOK {
-			t.Fatalf("view --html ingress-xds failed: %s", htmlErr.String())
-		}
-		stats := validateDiffHTMLDocument(t, htmlOut.String())
+		ellSrc := decompileWireFileToELL(t, ingPath)
+		f, _ := syntax.Parse("ingress-xds.ell", ellSrc)
+		stats := validateDiffHTMLDocument(t, RenderFile(f, "ingress-xds.ell", "dark", true, nil))
 		df := stats.dataflowJSON
 
 		rcSub := findDFNode(df, "route_config", "substrate_routes")
@@ -393,8 +412,8 @@ secret "my_cert" { generic_secret = inline("x") }
 	f1, _ := syntax.Parse("a.ell", []byte(src))
 	f2, _ := syntax.Parse("b.ell", []byte(src))
 
-	viewHTML := renderHTMLELL(f1, "a.ell", "dark", true)
-	diffHTML := renderHTMLDiff(elldiff.CompareFiles(f1, f2), diffHTMLOptions{
+	viewHTML := RenderFile(f1, "a.ell", "dark", true, nil)
+	diffHTML := RenderDiff(elldiff.CompareFiles(f1, f2), DiffOptions{
 		LeftTitle: "a.ell", RightTitle: "b.ell", ThemeName: "dark", ShowLineNumbers: true,
 	})
 	vStats := validateDiffHTMLDocument(t, viewHTML)
@@ -417,7 +436,7 @@ secret "my_cert" { generic_secret = inline("x") }
 	srcMod = strings.ReplaceAll(srcMod, "weight = 60", "weight = 80")
 	srcMod = strings.ReplaceAll(srcMod, "weight = 40", "weight = 20")
 	fMod, _ := syntax.Parse("b.ell", []byte(srcMod))
-	modHTML := renderHTMLDiff(elldiff.CompareFiles(f1, fMod), diffHTMLOptions{
+	modHTML := RenderDiff(elldiff.CompareFiles(f1, fMod), DiffOptions{
 		LeftTitle: "a.ell", RightTitle: "b.ell", ThemeName: "light", ShowLineNumbers: true,
 	})
 	mStats := validateDiffHTMLDocument(t, modHTML)
@@ -433,7 +452,7 @@ secret "my_cert" { generic_secret = inline("x") }
 
 	// Empty / %let-only file: disabled ⇄ button and valid empty graph.
 	emptyFile, _ := syntax.Parse("empty.ell", []byte("%let $x = 1\n"))
-	emptyHTML := renderHTMLELL(emptyFile, "empty.ell", "dark", true)
+	emptyHTML := RenderFile(emptyFile, "empty.ell", "dark", true, nil)
 	emptyStats := validateDiffHTMLDocument(t, emptyHTML)
 	if len(emptyStats.dataflowJSON.Nodes) != 0 {
 		t.Errorf("expected 0 nodes for %%let-only file, got %d", len(emptyStats.dataflowJSON.Nodes))
@@ -452,21 +471,11 @@ func TestDataflowJSLayoutAndFilterEngine(t *testing.T) {
 	// Generate real diff graph (before -> after) and multi-hop egress graph.
 	beforePath := filepath.Join("..", "..", "examples", "diff", "before.ell")
 	afterPath := filepath.Join("..", "..", "examples", "diff", "after.ell")
-	var diffOut bytes.Buffer
-	if c := Run(context.Background(), []string{"diff", "--html", beforePath, afterPath}, IO{Stdout: &diffOut, Stderr: &bytes.Buffer{}}); c != ExitMismatch {
-		t.Fatalf("diff failed: exit %d", c)
-	}
-	diffDF := extractDataflowJSONFromHTML(t, diffOut.String())
+	diffDF := extractDataflowJSONFromHTML(t, renderDiffFromPaths(t, beforePath, afterPath))
 
 	egressPath := filepath.Join("..", "..", "egress.yaml")
-	var egEll, egHTML bytes.Buffer
-	if c := Run(context.Background(), []string{"decompile", egressPath}, IO{Stdout: &egEll, Stderr: &bytes.Buffer{}}); c != ExitOK {
-		t.Fatalf("decompile egress failed")
-	}
-	if c := Run(context.Background(), []string{"view", "--html"}, IO{Stdin: bytes.NewReader(egEll.Bytes()), Stdout: &egHTML, Stderr: &bytes.Buffer{}}); c != ExitOK {
-		t.Fatalf("view egress failed")
-	}
-	egDF := extractDataflowJSONFromHTML(t, egHTML.String())
+	egFile, _ := syntax.Parse("egress.ell", decompileWireFileToELL(t, egressPath))
+	egDF := extractDataflowJSONFromHTML(t, RenderFile(egFile, "egress.ell", "dark", true, nil))
 
 	diffJSON, _ := json.Marshal(diffDF)
 	egJSON, _ := json.Marshal(egDF)
@@ -564,27 +573,10 @@ func TestDataflowInteractiveDOMViewAndDiff(t *testing.T) {
 	beforePath := filepath.Join("..", "..", "examples", "diff", "before.ell")
 	afterPath := filepath.Join("..", "..", "examples", "diff", "after.ell")
 
-	var viewOut, viewErr bytes.Buffer
-	if c := Run(context.Background(), []string{"view", "--html", afterPath}, IO{
-		Stdout: &viewOut,
-		Stderr: &viewErr,
-	}); c != ExitOK {
-		t.Fatalf("view --html after.ell failed (exit %d): %s", c, viewErr.String())
-	}
-	var diffOut, diffErr bytes.Buffer
-	if c := Run(context.Background(), []string{"diff", "--html", beforePath, afterPath}, IO{
-		Stdout: &diffOut,
-		Stderr: &diffErr,
-	}); c != ExitMismatch {
-		t.Fatalf("diff --html failed (exit %d): %s", c, diffErr.String())
-	}
+	viewHTMLStr := RenderFile(parseFileFromDisk(t, afterPath), afterPath, "dark", true, nil)
+	diffHTMLStr := renderDiffFromPaths(t, beforePath, afterPath)
 
-	const splitMarker = "// Execute the actual embedded script"
-	idx := strings.Index(nodeDOMVerifierJS, splitMarker)
-	if idx < 0 {
-		t.Fatalf("nodeDOMVerifierJS missing marker %q", splitMarker)
-	}
-	harnessPrefix := nodeDOMVerifierJS[:idx]
+	harnessPrefix := loadDOMHarnessPrefix(t)
 
 	domScript := harnessPrefix + `
 doc.createElementNS = function(_ns, tag) { return doc.createElement(tag); };
@@ -692,8 +684,8 @@ assert(btnDF.getAttribute("aria-expanded") === "false", "closing panel resets ar
 		mode string
 		html string
 	}{
-		{name: "view_html", mode: "view", html: viewOut.String()},
-		{name: "diff_html", mode: "diff", html: diffOut.String()},
+		{name: "view_html", mode: "view", html: viewHTMLStr},
+		{name: "diff_html", mode: "diff", html: diffHTMLStr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			htmlPath := filepath.Join(tmpDir, tc.name+".html")
@@ -716,19 +708,9 @@ func TestDataflowLargeControlPlaneSnapshotsAndMutatedEgressDiff(t *testing.T) {
 	for _, name := range []string{"istio_sidecar_snapshot.json", "envoy_gateway_snapshot.yaml"} {
 		t.Run(name, func(t *testing.T) {
 			inPath := filepath.Join(corpusDir, name)
-			var ellOut, ellErr bytes.Buffer
-			if c := Run(context.Background(), []string{"decompile", inPath}, IO{Stdout: &ellOut, Stderr: &ellErr}); c != ExitOK {
-				t.Fatalf("decompile %s failed: %s", name, ellErr.String())
-			}
-			var htmlOut, htmlErr bytes.Buffer
-			if c := Run(context.Background(), []string{"view", "--html"}, IO{
-				Stdin:  bytes.NewReader(ellOut.Bytes()),
-				Stdout: &htmlOut,
-				Stderr: &htmlErr,
-			}); c != ExitOK {
-				t.Fatalf("view --html %s failed: %s", name, htmlErr.String())
-			}
-			stats := validateDiffHTMLDocument(t, htmlOut.String())
+			ellSrc := decompileWireFileToELL(t, inPath)
+			f, _ := syntax.Parse(name+".ell", ellSrc)
+			stats := validateDiffHTMLDocument(t, RenderFile(f, name+".ell", "dark", true, nil))
 			if len(stats.dataflowJSON.Nodes) == 0 {
 				t.Errorf("%s produced empty dataflow graph", name)
 			}
@@ -738,16 +720,12 @@ func TestDataflowLargeControlPlaneSnapshotsAndMutatedEgressDiff(t *testing.T) {
 	// Mutate decompiled egress.yaml (modify filter_chain_matcher + swap cluster + change timeout) and diff.
 	t.Run("mutated_egress_diff_integrity", func(t *testing.T) {
 		egPath := filepath.Join("..", "..", "egress.yaml")
-		var ellOut, ellErr bytes.Buffer
-		if c := Run(context.Background(), []string{"decompile", egPath}, IO{Stdout: &ellOut, Stderr: &ellErr}); c != ExitOK {
-			t.Fatalf("decompile egress.yaml failed: %s", ellErr.String())
-		}
-		leftSrc := ellOut.String()
+		leftSrc := string(decompileWireFileToELL(t, egPath))
 		rightSrc := strings.Replace(leftSrc, `value = "denied"`, `value = "egress_cleartext"`, 1)
 		rightSrc = strings.Replace(rightSrc, `connect_timeout = 1s`, `connect_timeout = 3s`, 1)
 		fL, _ := syntax.Parse("egress-a.ell", []byte(leftSrc))
 		fR, _ := syntax.Parse("egress-b.ell", []byte(rightSrc))
-		htmlDoc := renderHTMLDiff(elldiff.CompareFiles(fL, fR), diffHTMLOptions{
+		htmlDoc := RenderDiff(elldiff.CompareFiles(fL, fR), DiffOptions{
 			LeftTitle: "egress-a.ell", RightTitle: "egress-b.ell", ThemeName: "dark", ShowLineNumbers: true,
 		})
 		stats := validateDiffHTMLDocument(t, htmlDoc)

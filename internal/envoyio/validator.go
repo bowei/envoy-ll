@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	// DefaultValidatorTimeout is the default timeout for `envoy --mode validate`.
-	DefaultValidatorTimeout = 30 * time.Second
+	// defaultValidatorTimeout is the default timeout for `envoy --mode validate`.
+	defaultValidatorTimeout = 30 * time.Second
 
 	validatorWaitDelay      = 2 * time.Second
 	maxValidatorOutputBytes = 1 * 1024 * 1024 // 1 MiB cap per stream
@@ -35,14 +35,8 @@ type ValidatorOptions struct {
 
 	// Env optionally overrides os.Getenv for deterministic binary resolution tests.
 	Env func(key string) string
-	// ExtraArgs optionally prepends arguments before "--mode validate" (used for TestHelperProcess).
-	ExtraArgs []string
-}
-
-// ConfigValidator validates compiled Bootstrap configuration bytes against an
-// external Envoy binary.
-type ConfigValidator interface {
-	Validate(ctx context.Context, configBytes []byte, format schema.WireFormat) []diag.Diagnostic
+	// extraArgs optionally prepends arguments before "--mode validate" (used for TestHelperProcess).
+	extraArgs []string
 }
 
 // EnvoyValidator executes `envoy --mode validate` on a temporary Bootstrap
@@ -50,8 +44,6 @@ type ConfigValidator interface {
 type EnvoyValidator struct {
 	opts ValidatorOptions
 }
-
-var _ ConfigValidator = (*EnvoyValidator)(nil)
 
 // NewEnvoyValidator constructs an EnvoyValidator from opts.
 func NewEnvoyValidator(opts ValidatorOptions) *EnvoyValidator {
@@ -97,51 +89,22 @@ func (v *EnvoyValidator) Validate(ctx context.Context, configBytes []byte, forma
 	}
 
 	// 3. Isolated 0600 temp file with guaranteed cleanup.
-	tmpFile, err := os.CreateTemp("", "ell-validate-*"+ext)
-	if err != nil {
-		return []diag.Diagnostic{{
-			Code:     CodeValidatorExecError,
-			Severity: diag.SeverityError,
-			Message:  fmt.Sprintf("failed to create temporary validation file: %v", err),
-		}}
+	tmpPath, errDiag := writeTempConfig(configBytes, ext)
+	if errDiag != nil {
+		return []diag.Diagnostic{*errDiag}
 	}
-	tmpPath := tmpFile.Name()
 	defer os.Remove(tmpPath)
-
-	if err := tmpFile.Chmod(0o600); err != nil {
-		_ = tmpFile.Close()
-		return []diag.Diagnostic{{
-			Code:     CodeValidatorExecError,
-			Severity: diag.SeverityError,
-			Message:  fmt.Sprintf("failed to set 0600 permissions on temporary validation file: %v", err),
-		}}
-	}
-	if _, err := tmpFile.Write(configBytes); err != nil {
-		_ = tmpFile.Close()
-		return []diag.Diagnostic{{
-			Code:     CodeValidatorExecError,
-			Severity: diag.SeverityError,
-			Message:  fmt.Sprintf("failed to write temporary validation file: %v", err),
-		}}
-	}
-	if err := tmpFile.Close(); err != nil {
-		return []diag.Diagnostic{{
-			Code:     CodeValidatorExecError,
-			Severity: diag.SeverityError,
-			Message:  fmt.Sprintf("failed to close temporary validation file: %v", err),
-		}}
-	}
 
 	// 4. Execute `envoy --mode validate --config-path <tmp> --log-level warn`.
 	timeout := v.opts.Timeout
 	if timeout <= 0 {
-		timeout = DefaultValidatorTimeout
+		timeout = defaultValidatorTimeout
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	args := make([]string, 0, len(v.opts.ExtraArgs)+6)
-	args = append(args, v.opts.ExtraArgs...)
+	args := make([]string, 0, len(v.opts.extraArgs)+6)
+	args = append(args, v.opts.extraArgs...)
 	args = append(args, "--mode", "validate", "--config-path", tmpPath, "--log-level", "warn")
 
 	cmd := exec.CommandContext(runCtx, binPath, args...)
@@ -206,7 +169,7 @@ func (v *EnvoyValidator) Validate(ctx context.Context, configBytes []byte, forma
 		}
 		// Clean non-zero exit (e.g., exit 1): Envoy rejected the Bootstrap configuration.
 		d := parseEnvoyValidationFailure(stderrBuf.String(), stdoutBuf.String(), tmpPath, v.opts.LogicalName, exitErr.ExitCode())
-		if len(v.opts.ExtraArgs) == 0 {
+		if len(v.opts.extraArgs) == 0 {
 			if binVer := probeEnvoyVersion(ctx, binPath); binVer != "" && !envoyVersionMatchesPinned(binVer, envoyver.EnvoyReleaseVersion) {
 				skewNote := fmt.Sprintf("local envoy binary is %s while ell is pinned to Envoy %s", binVer, envoyver.EnvoyReleaseVersion)
 				if d.Hint != "" {
@@ -228,48 +191,84 @@ func (v *EnvoyValidator) Validate(ctx context.Context, configBytes []byte, forma
 	}}
 }
 
+func writeTempConfig(configBytes []byte, ext string) (string, *diag.Diagnostic) {
+	execErr := func(action string, err error) *diag.Diagnostic {
+		return &diag.Diagnostic{
+			Code:     CodeValidatorExecError,
+			Severity: diag.SeverityError,
+			Message:  fmt.Sprintf("failed to %s temporary validation file: %v", action, err),
+		}
+	}
+	tmpFile, err := os.CreateTemp("", "ell-validate-*"+ext)
+	if err != nil {
+		return "", execErr("create", err)
+	}
+	tmpPath := tmpFile.Name()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return "", execErr("set 0600 permissions on", err)
+	}
+	if _, err := tmpFile.Write(configBytes); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return "", execErr("write", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", execErr("close", err)
+	}
+	return tmpPath, nil
+}
+
 func (v *EnvoyValidator) resolveBinary() (string, *diag.Diagnostic) {
 	envFn := v.opts.Env
 	if envFn == nil {
 		envFn = os.Getenv
 	}
 
-	if explicit := strings.TrimSpace(v.opts.EnvoyBin); explicit != "" {
-		resolved, err := exec.LookPath(explicit)
+	candidates := []struct {
+		bin  string
+		desc string
+		hint string
+	}{
+		{
+			bin:  strings.TrimSpace(v.opts.EnvoyBin),
+			desc: "from --envoy-bin",
+			hint: "verify --envoy-bin points to an existing executable Envoy binary",
+		},
+		{
+			bin:  strings.TrimSpace(envFn(envEnvoyBin)),
+			desc: "from " + envEnvoyBin,
+			hint: fmt.Sprintf("update %s or pass --envoy-bin <path>", envEnvoyBin),
+		},
+		{
+			bin:  "envoy",
+			desc: "",
+			hint: fmt.Sprintf("install envoy in PATH, set %s, or pass --envoy-bin <path>", envEnvoyBin),
+		},
+	}
+
+	for _, c := range candidates {
+		if c.bin == "" {
+			continue
+		}
+		resolved, err := exec.LookPath(c.bin)
 		if err != nil {
+			msg := fmt.Sprintf("Envoy binary %q not found in PATH: %v", c.bin, err)
+			if c.desc != "" {
+				msg = fmt.Sprintf("Envoy binary %q (%s) not found or not executable: %v", c.bin, c.desc, err)
+			}
 			return "", &diag.Diagnostic{
 				Code:     CodeValidatorBinNotFound,
 				Severity: diag.SeverityError,
-				Message:  fmt.Sprintf("Envoy binary %q (from --envoy-bin) not found or not executable: %v", explicit, err),
-				Hint:     "verify --envoy-bin points to an existing executable Envoy binary",
+				Message:  msg,
+				Hint:     c.hint,
 			}
 		}
 		return resolved, nil
 	}
-
-	if fromEnv := strings.TrimSpace(envFn(envEnvoyBin)); fromEnv != "" {
-		resolved, err := exec.LookPath(fromEnv)
-		if err != nil {
-			return "", &diag.Diagnostic{
-				Code:     CodeValidatorBinNotFound,
-				Severity: diag.SeverityError,
-				Message:  fmt.Sprintf("Envoy binary %q (from %s) not found or not executable: %v", fromEnv, envEnvoyBin, err),
-				Hint:     fmt.Sprintf("update %s or pass --envoy-bin <path>", envEnvoyBin),
-			}
-		}
-		return resolved, nil
-	}
-
-	resolved, err := exec.LookPath("envoy")
-	if err != nil {
-		return "", &diag.Diagnostic{
-			Code:     CodeValidatorBinNotFound,
-			Severity: diag.SeverityError,
-			Message:  fmt.Sprintf("Envoy binary \"envoy\" not found in PATH: %v", err),
-			Hint:     fmt.Sprintf("install envoy in PATH, set %s, or pass --envoy-bin <path>", envEnvoyBin),
-		}
-	}
-	return resolved, nil
+	return "", nil
 }
 
 // limitedBuffer captures up to limit bytes and discards any excess without error.
@@ -389,10 +388,8 @@ func extractPrimaryEnvoyError(scrubbed string) string {
 	if scrubbed == "" {
 		return ""
 	}
-	lines := strings.Split(scrubbed, "\n")
-
-	// First pass: look for canonical Envoy initialization/validation error lines.
-	for _, line := range lines {
+	var criticalLine, firstLine string
+	for _, line := range strings.Split(scrubbed, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
@@ -406,27 +403,18 @@ func extractPrimaryEnvoyError(scrubbed string) string {
 			strings.Contains(cleaned, "Unable to parse") {
 			return cleaned
 		}
-	}
-
-	// Second pass: prefer [critical] or [error] log lines.
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.Contains(trimmed, "[critical]") || strings.Contains(trimmed, "[error]") {
-			cleaned := strings.TrimSpace(envoyLogPrefixRe.ReplaceAllString(trimmed, ""))
-			if cleaned != "" {
-				return cleaned
-			}
+		if criticalLine == "" && cleaned != "" &&
+			(strings.Contains(trimmed, "[critical]") || strings.Contains(trimmed, "[error]")) {
+			criticalLine = cleaned
+		}
+		if firstLine == "" {
+			firstLine = cleaned
 		}
 	}
-
-	// Fallback: first non-empty line with prefix stripped.
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed != "" {
-			return strings.TrimSpace(envoyLogPrefixRe.ReplaceAllString(trimmed, ""))
-		}
+	if criticalLine != "" {
+		return criticalLine
 	}
-	return ""
+	return firstLine
 }
 
 func extractEnvoyProtoPath(scrubbed string) string {

@@ -50,24 +50,15 @@ Flags:
 func runInspect(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) int {
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	var (
-		adminURL          string
-		xdsServer         string
-		nodeID            string
-		nodeCluster       string
-		timeout           time.Duration
-		useTLS            bool
-		caCertPath        string
-		includeEDS        trackedBoolFlag
-		includeStatic     bool
-		includeDynamic    bool
-		outPath           string
-		descriptorSets    stringSliceFlag
-		noSugar           bool
-		noAliases         bool
-		noLet             bool
-		noStringSplit     bool
-		mergeCommentsPath string
-		showStats         bool
+		adminURL    string
+		xdsServer   string
+		nodeID      string
+		nodeCluster string
+		timeout     time.Duration
+		useTLS      bool
+		caCertPath  string
+		includeEDS  trackedBoolFlag
+		dflags      decompileFlags
 	)
 	fs.StringVar(&adminURL, "admin-url", "", "Envoy Admin HTTP/HTTPS base URL")
 	fs.StringVar(&xdsServer, "xds-server", "", "Envoy xDS v3 SotW ADS gRPC server address")
@@ -77,30 +68,11 @@ func runInspect(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) 
 	fs.BoolVar(&useTLS, "tls", false, "enable TLS for gRPC or require HTTPS for admin URL")
 	fs.StringVar(&caCertPath, "ca-cert", "", "optional PEM CA certificate bundle")
 	fs.Var(&includeEDS, "include-eds", "include EDS resources (default: false for Admin, true for ADS)")
-	fs.BoolVar(&includeStatic, "include-static", true, "include static resources from config_dump")
-	fs.BoolVar(&includeDynamic, "include-dynamic", true, "include dynamic active resources from config_dump")
-	fs.StringVar(&outPath, "o", "", "output file path")
-	fs.Var(&descriptorSets, "descriptor-set", "protobuf FileDescriptorSet path")
-	fs.BoolVar(&noSugar, "no-sugar", false, "emit Tier-2 typed blocks instead of Tier-1 sugar")
-	fs.BoolVar(&noAliases, "no-aliases", false, "disable automatic %type_alias shortening")
-	fs.BoolVar(&noLet, "no-let", false, "disable automatic %let deduplication")
-	fs.BoolVar(&noStringSplit, "no-string-split", false, "disable automatic long-string splitting")
-	fs.StringVar(&mergeCommentsPath, "merge-comments", "", "existing .ell file whose comments should be preserved")
-	fs.BoolVar(&showStats, "stats", false, "print decompilation tier stats to stderr")
-	diagFmtStr, colorStr := registerCommonDiagFlags(fs, gopts)
+	dflags.register(fs, false)
 
-	positionals, help, err := parseFlagsInterspersed(fs, args)
-	if help {
-		printInspectUsage(ioCfg.Stdout)
-		return ExitOK
-	}
-	if err != nil {
-		return finishOutcome(usageErrorOutcome(err.Error(), "run 'ell inspect --help' for usage"), ioCfg, gopts)
-	}
-
-	gopts, diagErr := resolveCommonDiagFlags(*diagFmtStr, *colorStr, gopts)
-	if diagErr != nil {
-		return finishOutcome(runOutcome{diags: []diag.Diagnostic{*diagErr}, usageErr: true}, ioCfg, gopts)
+	positionals, gopts, exitCode, done := parseSubcommand(fs, args, printInspectUsage, ioCfg, gopts)
+	if done {
+		return exitCode
 	}
 
 	if len(positionals) > 0 {
@@ -115,7 +87,7 @@ func runInspect(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) 
 
 	if adminURL == "" && xdsServer == "" {
 		d := diag.Diagnostic{
-			Code:     CodeInvalidAdminURL,
+			Code:     envoyio.CodeInvalidAdminURL,
 			Severity: diag.SeverityError,
 			Message:  "ell inspect requires either --admin-url or --xds-server",
 			Hint:     "example: ell inspect --admin-url http://127.0.0.1:9901  or  ell inspect --xds-server 127.0.0.1:18000 --node-id my-node",
@@ -124,7 +96,7 @@ func runInspect(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) 
 	}
 	if adminURL != "" && xdsServer != "" {
 		d := diag.Diagnostic{
-			Code:     CodeInvalidAdminURL,
+			Code:     envoyio.CodeInvalidAdminURL,
 			Severity: diag.SeverityError,
 			Message:  "--admin-url and --xds-server are mutually exclusive",
 			Hint:     "specify only one live Envoy source per invocation",
@@ -138,21 +110,12 @@ func runInspect(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) 
 		), ioCfg, gopts)
 	}
 
-	reg, regDiags := loadRegistry(descriptorSets)
+	reg, regDiags := loadRegistry(dflags.descriptorSets)
 	if len(regDiags) > 0 {
 		return finishOutcome(runOutcome{diags: regDiags}, ioCfg, gopts)
 	}
 
-	opts := decompiler.DefaultDecompileOptions()
-	opts.Registry = reg
-	opts.NoSugar = noSugar
-	opts.DisableTypeAliases = noAliases
-	opts.DisableLetExtraction = noLet
-	opts.DisableStringSplit = noStringSplit
-	opts.IncludeStatic = includeStatic
-	opts.IncludeDynamic = includeDynamic
-	opts.PreserveByteUnits = true
-
+	opts := dflags.toOptions(reg)
 	sources := make(map[string][]byte)
 
 	if adminURL != "" {
@@ -160,7 +123,7 @@ func runInspect(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) 
 		if includeEDS.set {
 			eds = includeEDS.val
 		}
-		client, clientErr := ioCfg.NewAdminClient(envoyio.AdminOptions{
+		client, clientErr := ioCfg.newAdminClient(envoyio.AdminOptions{
 			BaseURL:    adminURL,
 			IncludeEDS: eds,
 			Timeout:    timeout,
@@ -179,13 +142,13 @@ func runInspect(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) 
 		opts.Format = schema.FormatConfigDump
 		res, decompDiags := decompiler.Decompile(ctx, rawDump, opts)
 		allDiags := append(fetchDiags, decompDiags...)
-		return finalizeDecompileOutput(res, allDiags, sources, mergeCommentsPath, showStats, outPath, ioCfg, gopts)
+		return finalizeDecompileOutput(res, allDiags, sources, dflags.mergeCommentsPath, dflags.showStats, dflags.outPath, ioCfg, gopts)
 	}
 
 	// SotW ADS gRPC mode (--xds-server).
 	if strings.TrimSpace(nodeID) == "" {
 		d := diag.Diagnostic{
-			Code:     CodeMissingNodeID,
+			Code:     envoyio.CodeMissingNodeID,
 			Severity: diag.SeverityError,
 			Message:  "--node-id is required when --xds-server is specified",
 			Hint:     "specify a node identifier via --node-id <id>",
@@ -208,7 +171,7 @@ func runInspect(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) 
 	adsOpts.CACertPath = caCertPath
 	adsOpts.Registry = reg
 
-	client, clientErr := ioCfg.NewADSClient(adsOpts)
+	client, clientErr := ioCfg.newADSClient(adsOpts)
 	if clientErr != nil {
 		return finishOutcome(envoyIOErrorOutcome(clientErr), ioCfg, gopts)
 	}
@@ -224,7 +187,7 @@ func runInspect(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) 
 	// echoing any secret payloads.
 	if len(snap.SecretNames) > 0 {
 		allDiags = append(allDiags, diag.Diagnostic{
-			Code:     CodeInfoADSSecretsFetched,
+			Code:     codeInfoADSSecretsFetched,
 			Severity: diag.SeverityInfo,
 			Message: fmt.Sprintf(
 				"retrieved %d SDS secret(s) via ADS (%s); treat decompiled output as sensitive material",
@@ -236,17 +199,14 @@ func runInspect(ctx context.Context, args []string, ioCfg IO, gopts globalOpts) 
 
 	res, decompDiags := decompiler.DecompileEnvelopes(ctx, snap.Envelopes, opts)
 	allDiags = append(allDiags, decompDiags...)
-	return finalizeDecompileOutput(res, allDiags, sources, mergeCommentsPath, showStats, outPath, ioCfg, gopts)
+	return finalizeDecompileOutput(res, allDiags, sources, dflags.mergeCommentsPath, dflags.showStats, dflags.outPath, ioCfg, gopts)
 }
 
 func envoyIOErrorOutcome(err error) runOutcome {
 	var ioErr *envoyio.IOError
 	if errors.As(err, &ioErr) {
-		cat := envoyio.ClassifyError(err)
 		return runOutcome{
-			diags:    []diag.Diagnostic{ioErr.Diagnostic},
-			usageErr: cat == envoyio.CategoryUsage,
-			envoyErr: cat == envoyio.CategoryEnvoyFailure,
+			diags: []diag.Diagnostic{ioErr.Diagnostic},
 		}
 	}
 	return runOutcome{

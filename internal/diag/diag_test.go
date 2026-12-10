@@ -1,6 +1,9 @@
 package diag
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
 
 func TestSpanIsZero(t *testing.T) {
 	if !(Span{}).IsZero() {
@@ -44,5 +47,37 @@ func TestIsValidCode(t *testing.T) {
 		if IsValidCode(c) {
 			t.Errorf("expected %q to be invalid", c)
 		}
+	}
+}
+
+func TestSeverityJSONAndHelpers(t *testing.T) {
+	for _, sev := range []Severity{SeverityError, SeverityWarning, SeverityInfo} {
+		b, err := json.Marshal(sev)
+		if err != nil {
+			t.Fatalf("Marshal(%v): %v", sev, err)
+		}
+		var got Severity
+		if err := json.Unmarshal(b, &got); err != nil || got != sev {
+			t.Fatalf("Unmarshal(%s) = %v, %v; want %v", b, got, err, sev)
+		}
+	}
+	var numeric Severity
+	if err := json.Unmarshal([]byte("2"), &numeric); err != nil || numeric != SeverityWarning {
+		t.Fatalf("numeric Unmarshal = %v, %v; want SeverityWarning", numeric, err)
+	}
+
+	diags := []Diagnostic{
+		Warningf("W3001", Span{}, "warn").WithHint("h").WithProtoPath("p"),
+		Infof("I3001", Span{}, "info"),
+	}
+	if !HasWarnings(diags) || HasErrors(diags) {
+		t.Fatalf("unexpected HasWarnings/HasErrors before PromoteWarnings")
+	}
+	if diags[0].Hint != "h" || diags[0].ProtoPath != "p" {
+		t.Fatalf("WithHint/WithProtoPath failed: %+v", diags[0])
+	}
+	PromoteWarnings(diags)
+	if HasWarnings(diags) || !HasErrors(diags) || diags[1].Severity != SeverityInfo {
+		t.Fatalf("PromoteWarnings failed: %+v", diags)
 	}
 }

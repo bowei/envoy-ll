@@ -4,27 +4,25 @@ import (
 	"math"
 
 	accesslogv3 "github.com/envoyproxy/go-control-plane/envoy/config/accesslog/v3"
-	tracev3 "github.com/envoyproxy/go-control-plane/envoy/config/trace/v3"
 	filelogv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/file/v3"
 	streamlogv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/stream/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	tcpv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/tcp_proxy/v3"
 	"github.com/envoy-little-lang/ell/internal/ir"
+	"github.com/envoy-little-lang/ell/internal/schema"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-var tier1HttpFilterShorts = map[string]string{
-	"envoy.extensions.filters.http.router.v3.Router":                   "router",
-	"envoy.extensions.filters.http.cors.v3.Cors":                       "cors",
-	"envoy.extensions.filters.http.rbac.v3.RBAC":                       "rbac",
-	"envoy.extensions.filters.http.ext_authz.v3.ExtAuthz":              "ext_authz",
-	"envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication":     "jwt_authn",
-	"envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit":  "local_ratelimit",
-	"envoy.extensions.filters.http.lua.v3.Lua":                         "lua",
-	"envoy.extensions.filters.http.compressor.v3.Compressor":           "compressor",
-	"envoy.extensions.filters.http.fault.v3.HTTPFault":                 "fault",
-	"envoy.extensions.filters.http.health_check.v3.HealthCheck":        "health_check",
-	"envoy.extensions.filters.http.grpc_web.v3.GrpcWeb":                "grpc_web",
+var tier1HttpFilterShorts = tier1FullNameToShortMap(schema.ExtHTTPFilter)
+
+func tier1FullNameToShortMap(cat schema.ExtensionCategory) map[string]string {
+	exts := schema.Tier1ExtensionsByCategory(cat)
+	out := make(map[string]string, len(exts))
+	for _, m := range exts {
+		out[m.FullName] = m.ShortName
+	}
+	return out
 }
 
 func (l *liftContext) liftHCM(hcm *hcmv3.HttpConnectionManager, protoPath string) *ir.HttpConnectionManagerSpec {
@@ -170,24 +168,7 @@ func (l *liftContext) liftTracing(tr *hcmv3.HttpConnectionManager_Tracing, proto
 
 	if p := tr.Provider; p != nil {
 		ft.markByName("provider")
-		out.Provider = l.liftTracingProvider(p, joinProtoPath(protoPath, "provider"))
-	}
-
-	ft.finalize(l, &out.Passthrough, protoPath)
-	return out
-}
-
-func (l *liftContext) liftTracingProvider(p *tracev3.Tracing_Http, protoPath string) *ir.GenericExtensionSpec {
-	ft := newFieldTracker(p)
-	out := &ir.GenericExtensionSpec{}
-
-	if p.Name != "" {
-		ft.markByName("name")
-		out.Name = p.Name
-	}
-	if tc := p.GetTypedConfig(); tc != nil {
-		ft.markByName("typed_config")
-		out.Typed, out.Raw = l.liftAnyExtension(tc, joinProtoPath(protoPath, "typed_config"))
+		out.Provider = l.liftGenericExtension(p, p.Name, p.GetTypedConfig(), joinProtoPath(protoPath, "provider"))
 	}
 
 	ft.finalize(l, &out.Passthrough, protoPath)
@@ -255,100 +236,21 @@ func (l *liftContext) liftAccessLog(al *accesslogv3.AccessLog, protoPath string)
 		ft.markByName("typed_config")
 
 		fullName := extractFullNameFromURL(tc.GetTypeUrl())
-		switch fullName {
-		case "envoy.extensions.access_loggers.file.v3.FileAccessLog":
-			msg, registered, ok := l.unpackRegisteredAny(tc, tcPath)
-			if registered && ok {
-				if fal, castOK := msg.(*filelogv3.FileAccessLog); castOK && canLiftFileAccessLogSugar(fal) {
+		if shortName, ok := accessLogSugarShortName(fullName); ok {
+			msg, registered, unpacked := l.unpackRegisteredAny(tc, tcPath)
+			if registered && unpacked {
+				if logPath, logFmt, ok := extractAccessLogSugar(msg, shortName); ok {
 					l.stats.Tier1Nodes++
-					out.ShortName = "file"
-					out.Path = fal.GetPath()
-					if lf := fal.GetLogFormat(); lf != nil {
-						out.LogFormat = l.liftTypedMessage(lf.ProtoReflect(), "", joinProtoPath(tcPath, "log_format"))
+					out.ShortName = shortName
+					out.Path = logPath
+					if logFmt != nil {
+						out.LogFormat = l.liftTypedMessage(logFmt.ProtoReflect(), "", joinProtoPath(tcPath, "log_format"))
 					}
-					canonName, _ := l.reg.CanonicalFilterName(fullName)
-					if al.Name != canonName {
-						out.Name = al.Name
-						l.addWarning(
-							CodeNonCanonicalName,
-							joinProtoPath(protoPath, "name"),
-							"canonical Envoy v3 access logger name is "+canonName,
-							"non-canonical access_log name %q preserved via explicit filter_name",
-							al.Name,
-						)
-					}
+					out.Name = l.checkCanonicalName(al.Name, fullName, protoPath, "access logger", "access_log", "filter_name")
 					ft.finalize(l, &out.Passthrough, protoPath)
 					return out
 				}
-				// Legacy format/json_format or unknown fields on FileAccessLog: fall back to Tier-2 typed.
-				out.Name = al.Name
-				out.Typed = l.liftTypedMessage(msg.ProtoReflect(), tc.GetTypeUrl(), tcPath)
-				ft.finalize(l, &out.Passthrough, protoPath)
-				return out
-			}
-			if registered {
-				out.Name = al.Name
-				ft.finalize(l, &out.Passthrough, protoPath)
-				return out
-			}
-
-		case "envoy.extensions.access_loggers.stream.v3.StdoutAccessLog":
-			msg, registered, ok := l.unpackRegisteredAny(tc, tcPath)
-			if registered && ok {
-				if sal, castOK := msg.(*streamlogv3.StdoutAccessLog); castOK && canLiftStdoutAccessLogSugar(sal) {
-					l.stats.Tier1Nodes++
-					out.ShortName = "stdout"
-					if lf := sal.GetLogFormat(); lf != nil {
-						out.LogFormat = l.liftTypedMessage(lf.ProtoReflect(), "", joinProtoPath(tcPath, "log_format"))
-					}
-					canonName, _ := l.reg.CanonicalFilterName(fullName)
-					if al.Name != canonName {
-						out.Name = al.Name
-						l.addWarning(
-							CodeNonCanonicalName,
-							joinProtoPath(protoPath, "name"),
-							"canonical Envoy v3 access logger name is "+canonName,
-							"non-canonical access_log name %q preserved via explicit filter_name",
-							al.Name,
-						)
-					}
-					ft.finalize(l, &out.Passthrough, protoPath)
-					return out
-				}
-				out.Name = al.Name
-				out.Typed = l.liftTypedMessage(msg.ProtoReflect(), tc.GetTypeUrl(), tcPath)
-				ft.finalize(l, &out.Passthrough, protoPath)
-				return out
-			}
-			if registered {
-				out.Name = al.Name
-				ft.finalize(l, &out.Passthrough, protoPath)
-				return out
-			}
-
-		case "envoy.extensions.access_loggers.stream.v3.StderrAccessLog":
-			msg, registered, ok := l.unpackRegisteredAny(tc, tcPath)
-			if registered && ok {
-				if sal, castOK := msg.(*streamlogv3.StderrAccessLog); castOK && canLiftStderrAccessLogSugar(sal) {
-					l.stats.Tier1Nodes++
-					out.ShortName = "stderr"
-					if lf := sal.GetLogFormat(); lf != nil {
-						out.LogFormat = l.liftTypedMessage(lf.ProtoReflect(), "", joinProtoPath(tcPath, "log_format"))
-					}
-					canonName, _ := l.reg.CanonicalFilterName(fullName)
-					if al.Name != canonName {
-						out.Name = al.Name
-						l.addWarning(
-							CodeNonCanonicalName,
-							joinProtoPath(protoPath, "name"),
-							"canonical Envoy v3 access logger name is "+canonName,
-							"non-canonical access_log name %q preserved via explicit filter_name",
-							al.Name,
-						)
-					}
-					ft.finalize(l, &out.Passthrough, protoPath)
-					return out
-				}
+				// Legacy format/json_format or unknown fields: fall back to Tier-2 typed.
 				out.Name = al.Name
 				out.Typed = l.liftTypedMessage(msg.ProtoReflect(), tc.GetTypeUrl(), tcPath)
 				ft.finalize(l, &out.Passthrough, protoPath)
@@ -372,38 +274,57 @@ func (l *liftContext) liftAccessLog(al *accesslogv3.AccessLog, protoPath string)
 	return out
 }
 
-func canLiftFileAccessLogSugar(fal *filelogv3.FileAccessLog) bool {
-	ft := newFieldTracker(fal)
-	if ft.hasUnknownBytes() {
-		return false
+func accessLogSugarShortName(fullName string) (string, bool) {
+	switch fullName {
+	case "envoy.extensions.access_loggers.file.v3.FileAccessLog":
+		return "file", true
+	case "envoy.extensions.access_loggers.stream.v3.StdoutAccessLog":
+		return "stdout", true
+	case "envoy.extensions.access_loggers.stream.v3.StderrAccessLog":
+		return "stderr", true
+	default:
+		return "", false
 	}
-	ft.markByName("path")
-	if _, isLogFmt := fal.AccessLogFormat.(*filelogv3.FileAccessLog_LogFormat); isLogFmt {
-		ft.markByName("log_format")
-	}
-	return !ft.hasUnconsumedFields()
 }
 
-func canLiftStdoutAccessLogSugar(sal *streamlogv3.StdoutAccessLog) bool {
-	ft := newFieldTracker(sal)
+func extractAccessLogSugar(msg proto.Message, shortName string) (path string, logFmt proto.Message, ok bool) {
+	ft := newFieldTracker(msg)
 	if ft.hasUnknownBytes() {
-		return false
+		return "", nil, false
 	}
-	if _, isLogFmt := sal.AccessLogFormat.(*streamlogv3.StdoutAccessLog_LogFormat); isLogFmt {
-		ft.markByName("log_format")
+	ft.markByName("log_format")
+	switch m := msg.(type) {
+	case *filelogv3.FileAccessLog:
+		if shortName != "file" {
+			return "", nil, false
+		}
+		ft.markByName("path")
+		if ft.hasUnconsumedFields() {
+			return "", nil, false
+		}
+		if lf := m.GetLogFormat(); lf != nil {
+			return m.GetPath(), lf, true
+		}
+		return m.GetPath(), nil, true
+	case *streamlogv3.StdoutAccessLog:
+		if shortName != "stdout" || ft.hasUnconsumedFields() {
+			return "", nil, false
+		}
+		if lf := m.GetLogFormat(); lf != nil {
+			return "", lf, true
+		}
+		return "", nil, true
+	case *streamlogv3.StderrAccessLog:
+		if shortName != "stderr" || ft.hasUnconsumedFields() {
+			return "", nil, false
+		}
+		if lf := m.GetLogFormat(); lf != nil {
+			return "", lf, true
+		}
+		return "", nil, true
+	default:
+		return "", nil, false
 	}
-	return !ft.hasUnconsumedFields()
-}
-
-func canLiftStderrAccessLogSugar(sal *streamlogv3.StderrAccessLog) bool {
-	ft := newFieldTracker(sal)
-	if ft.hasUnknownBytes() {
-		return false
-	}
-	if _, isLogFmt := sal.AccessLogFormat.(*streamlogv3.StderrAccessLog_LogFormat); isLogFmt {
-		ft.markByName("log_format")
-	}
-	return !ft.hasUnconsumedFields()
 }
 
 func (l *liftContext) liftHttpFilter(hf *hcmv3.HttpFilter, protoPath string) *ir.HttpFilterSpec {
@@ -438,17 +359,7 @@ func (l *liftContext) liftHttpFilter(hf *hcmv3.HttpFilter, protoPath string) *ir
 				if !ft.hasUnconsumedFields() && (!ft.hasUnknownBytes() || !innerHasUnknown) {
 					l.stats.Tier1Nodes++
 					out.ShortName = shortName
-					canonName, _ := l.reg.CanonicalFilterName(fullName)
-					if hf.Name != canonName {
-						out.FilterName = hf.Name
-						l.addWarning(
-							CodeNonCanonicalName,
-							joinProtoPath(protoPath, "name"),
-							"canonical Envoy v3 HTTP filter name is "+canonName,
-							"non-canonical HTTP filter name %q preserved via explicit filter_name",
-							hf.Name,
-						)
-					}
+					out.FilterName = l.checkCanonicalName(hf.Name, fullName, protoPath, "HTTP filter", "HTTP filter", "filter_name")
 					if isMessageEmpty(msg.ProtoReflect()) {
 						out.HasEmptyConfig = true
 					} else {

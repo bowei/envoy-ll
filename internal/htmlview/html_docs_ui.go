@@ -1,4 +1,4 @@
-package cli
+package htmlview
 
 import (
 	_ "embed"

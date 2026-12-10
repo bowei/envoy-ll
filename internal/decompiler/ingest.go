@@ -16,7 +16,7 @@ func resolveRegistry(reg *schema.SchemaRegistry) (*schema.SchemaRegistry, *diag.
 	if reg != nil {
 		return reg, nil
 	}
-	r, err := schema.NewRegistry(schema.RegistryOptions{})
+	r, err := schema.DefaultRegistry()
 	if err != nil {
 		d := diagErr(CodeRegistryInitFailed, "", "", "failed to initialize default SchemaRegistry: %v", err)
 		return nil, &d

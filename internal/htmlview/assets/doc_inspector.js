@@ -231,54 +231,46 @@
     container.appendChild(wrap);
   }
 
-  function addDocBadge(row, text, extraClass, onClick) {
-    const el = document.createElement(onClick ? "button" : "span");
-    el.className = "doc-badge" + (extraClass ? " " + extraClass : "");
-    if (onClick) {
-      el.type = "button";
-      el.addEventListener("click", onClick);
+  function mkEl(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function renderDocHeader(title, fqnText, headingText) {
+    docDrawerTitle.textContent = title;
+    docDrawerBody.textContent = "";
+    docDrawerBody.appendChild(mkEl("div", "doc-fqn", fqnText));
+    docDrawerBody.appendChild(mkEl("h3", "doc-heading", headingText));
+  }
+
+  function renderFileMeta(container, filePath) {
+    if (!filePath) return;
+    const fm = mkEl("div", "doc-file-meta");
+    const url = envoyDocsURLForFile(filePath);
+    if (url) {
+      const a = mkEl("a", "doc-link", filePath);
+      a.href = url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      fm.appendChild(a);
+    } else {
+      fm.textContent = filePath;
     }
-    el.textContent = text;
-    row.appendChild(el);
+    container.appendChild(fm);
+  }
+
+  function addDocBadge(row, text, extraClass, onClick) {
+    const badge = mkEl(onClick ? "button" : "span", "doc-badge" + (extraClass ? " " + extraClass : ""), text);
+    if (onClick) {
+      badge.type = "button";
+      badge.addEventListener("click", onClick);
+    }
+    row.appendChild(badge);
   }
 
   const WKT_VALUE_SUGAR = {
-    "google.protobuf.BoolValue": {
-      badge: "Unwraps BoolValue",
-      text: "Bare `true`/`false` compiles to [google.protobuf.BoolValue](proto:google.protobuf.BoolValue)`{ value: … }`, preserving explicit `false` presence vs unset."
-    },
-    "google.protobuf.Int32Value": {
-      badge: "Unwraps Int32Value",
-      text: "Bare integer compiles to [google.protobuf.Int32Value](proto:google.protobuf.Int32Value)`{ value: … }`, preserving explicit `0` presence."
-    },
-    "google.protobuf.Int64Value": {
-      badge: "Unwraps Int64Value",
-      text: "Bare integer compiles to [google.protobuf.Int64Value](proto:google.protobuf.Int64Value)`{ value: … }`, preserving explicit `0` presence."
-    },
-    "google.protobuf.UInt32Value": {
-      badge: "Unwraps UInt32Value",
-      text: "Bare integer compiles to [google.protobuf.UInt32Value](proto:google.protobuf.UInt32Value)`{ value: … }`, preserving explicit `0` presence."
-    },
-    "google.protobuf.UInt64Value": {
-      badge: "Unwraps UInt64Value",
-      text: "Bare integer compiles to [google.protobuf.UInt64Value](proto:google.protobuf.UInt64Value)`{ value: … }`, preserving explicit `0` presence."
-    },
-    "google.protobuf.FloatValue": {
-      badge: "Unwraps FloatValue",
-      text: "Bare float compiles to [google.protobuf.FloatValue](proto:google.protobuf.FloatValue)`{ value: … }`, preserving explicit `0.0` presence."
-    },
-    "google.protobuf.DoubleValue": {
-      badge: "Unwraps DoubleValue",
-      text: "Bare float compiles to [google.protobuf.DoubleValue](proto:google.protobuf.DoubleValue)`{ value: … }`, preserving explicit `0.0` presence."
-    },
-    "google.protobuf.StringValue": {
-      badge: "Unwraps StringValue",
-      text: "Bare string compiles to [google.protobuf.StringValue](proto:google.protobuf.StringValue)`{ value: … }`, preserving explicit empty-string presence."
-    },
-    "google.protobuf.BytesValue": {
-      badge: "Unwraps BytesValue",
-      text: "Base64 string compiles to [google.protobuf.BytesValue](proto:google.protobuf.BytesValue)`{ value: … }`."
-    },
     "google.protobuf.Duration": {
       badge: "Duration literal",
       text: "Unit literal (e.g. `5s`, `1m30s`, `500ms`) compiles directly to [google.protobuf.Duration](proto:google.protobuf.Duration)`{ seconds, nanos }`."
@@ -304,32 +296,23 @@
       text: "Empty object `{}` preserves [google.protobuf.Empty](proto:google.protobuf.Empty) presence."
     }
   };
-
-  const BYTE_SIZE_CURATED = {
-    "envoy.config.core.v3.Http2ProtocolOptions.initial_stream_window_size": true,
-    "envoy.config.core.v3.Http2ProtocolOptions.initial_connection_window_size": true,
-    "envoy.config.core.v3.Http2ProtocolOptions.hpack_table_size": true,
-    "envoy.config.core.v3.Http2ProtocolOptions.max_outbound_frame_size": true,
-    "envoy.extensions.compression.gzip.compressor.v3.Gzip.chunk_size": true,
-    "envoy.extensions.filters.http.compressor.v3.Compressor.CommonDirectionConfig.min_content_length": true,
-    "envoy.extensions.filters.http.decompressor.v3.Decompressor.CommonDirectionConfig.min_content_length": true,
-    "envoy.extensions.filters.http.compressor.v3.Compressor.content_length": true
-  };
-
-  function isByteSizeFieldDoc(msgType, fieldName, fd) {
-    if (!fd || !fieldName) return false;
-    const t = fd.type || "";
-    if (t.indexOf("repeated ") === 0 || t.indexOf("map<") === 0) return false;
-    const isIntType = /^(?:u?int(?:32|64)|sint(?:32|64)|s?fixed(?:32|64))$/.test(t) ||
-      fd.type_ref === "google.protobuf.UInt32Value" ||
-      fd.type_ref === "google.protobuf.UInt64Value" ||
-      fd.type_ref === "google.protobuf.Int32Value" ||
-      fd.type_ref === "google.protobuf.Int64Value";
-    if (!isIntType) return false;
-    if (/_(?:kb|mb|gb|kib|mib|gib)$/.test(fieldName)) return false;
-    if (/_bytes$/.test(fieldName) || /_byte_size$/.test(fieldName)) return true;
-    return !!BYTE_SIZE_CURATED[msgType + "." + fieldName];
-  }
+  [
+    ["BoolValue", "Bare `true`/`false`", ", preserving explicit `false` presence vs unset"],
+    ["Int32Value", "Bare integer", ", preserving explicit `0` presence"],
+    ["Int64Value", "Bare integer", ", preserving explicit `0` presence"],
+    ["UInt32Value", "Bare integer", ", preserving explicit `0` presence"],
+    ["UInt64Value", "Bare integer", ", preserving explicit `0` presence"],
+    ["FloatValue", "Bare float", ", preserving explicit `0.0` presence"],
+    ["DoubleValue", "Bare float", ", preserving explicit `0.0` presence"],
+    ["StringValue", "Bare string", ", preserving explicit empty-string presence"],
+    ["BytesValue", "Base64 string", ""]
+  ].forEach(function(w) {
+    const fqn = "google.protobuf." + w[0];
+    WKT_VALUE_SUGAR[fqn] = {
+      badge: "Unwraps " + w[0],
+      text: w[1] + " compiles to [" + fqn + "](proto:" + fqn + ")`{ value: … }`" + w[2] + "."
+    };
+  });
 
   function splitHostPort(raw) {
     if (!raw) return null;
@@ -781,35 +764,25 @@
     return card;
   }
 
-  function renderAutoValueSugarCard(container, msgType, fieldName, fd) {
+  function renderAutoValueSugarCard(container, fd) {
     if (!fd) return null;
     const wkt = fd.type_ref ? WKT_VALUE_SUGAR[fd.type_ref] : null;
-    const byteSize = isByteSizeFieldDoc(msgType, fieldName, fd);
+    const byteSize = !!fd.byte_size;
     if (!wkt && !byteSize) return null;
 
-    const card = document.createElement("details");
-    card.className = "doc-sugar-card doc-sugar-value";
+    const card = mkEl("details", "doc-sugar-card doc-sugar-value");
     card.setAttribute("data-doc-sugar-card", "value_sugar");
 
-    const head = document.createElement("summary");
-    head.className = "doc-sugar-head";
+    const head = mkEl("summary", "doc-sugar-head");
     head.title = "Toggle ELL value sugar details";
-    const kicker = document.createElement("span");
-    kicker.className = "doc-sugar-kicker";
-    if (wkt && byteSize) {
-      kicker.textContent = "ELL Value Sugar · " + wkt.badge + " + ByteSize";
-    } else if (wkt) {
-      kicker.textContent = "ELL Value Sugar · " + wkt.badge;
-    } else {
-      kicker.textContent = "ELL Value Sugar · ByteSize literal";
-    }
-    head.appendChild(kicker);
+    let kickerText = "ELL Value Sugar · ByteSize literal";
+    if (wkt && byteSize) kickerText = "ELL Value Sugar · " + wkt.badge + " + ByteSize";
+    else if (wkt) kickerText = "ELL Value Sugar · " + wkt.badge;
+    head.appendChild(mkEl("span", "doc-sugar-kicker", kickerText));
     card.appendChild(head);
 
-    const cardBody = document.createElement("div");
-    cardBody.className = "doc-sugar-body";
-    const p = document.createElement("p");
-    p.className = "doc-sugar-summary";
+    const cardBody = mkEl("div", "doc-sugar-body");
+    const p = mkEl("p", "doc-sugar-summary");
     let prose = wkt ? wkt.text : "";
     if (byteSize) {
       const bsNote = "Accepts IEC/SI byte-size literals (e.g. `64KiB`, `1MiB`) compiled to exact integer bytes.";
@@ -825,22 +798,10 @@
   function renderSugarDocView(sugar) {
     if (!sugar) { renderDocTypesIndex(); return; }
     const heading = sugar.title || sugar.ell_name || sugar.id;
-    docDrawerTitle.textContent = heading;
-    docDrawerBody.textContent = "";
-
-    const fqn = document.createElement("div");
-    fqn.className = "doc-fqn";
-    fqn.textContent = sugar.kind === "literal" ? "ELL value literal sugar" : "ELL syntactic sugar construct";
-    docDrawerBody.appendChild(fqn);
-
-    const h = document.createElement("h3");
-    h.className = "doc-heading";
-    h.textContent = heading;
-    docDrawerBody.appendChild(h);
+    renderDocHeader(heading, sugar.kind === "literal" ? "ELL value literal sugar" : "ELL syntactic sugar construct", heading);
 
     let sugarCardEl = null;
-    const badges = document.createElement("div");
-    badges.className = "doc-badges";
+    const badges = mkEl("div", "doc-badges");
     addSugarToggleBadge(badges, function() { return sugarCardEl; });
     if (sugar.badge) addDocBadge(badges, sugar.badge, "doc-badge-alias");
     docDrawerBody.appendChild(badges);
@@ -938,23 +899,11 @@
     const ld = protoDocsData.language[langKey];
     if (!ld) { renderDocTypesIndex(); return; }
 
-    docDrawerTitle.textContent = ld.name || langKey;
-    docDrawerBody.textContent = "";
-
-    const fqn = document.createElement("div");
-    fqn.className = "doc-fqn";
-    fqn.textContent = "ELL language construct";
-    docDrawerBody.appendChild(fqn);
-
-    const h = document.createElement("h3");
-    h.className = "doc-heading";
-    h.textContent = ld.name || langKey;
-    docDrawerBody.appendChild(h);
+    renderDocHeader(ld.name || langKey, "ELL language construct", ld.name || langKey);
 
     const effSugar = sugarObj || (ld.sugar ? protoDocsData.sugars[ld.sugar] : null);
     let sugarCardEl = null;
-    const badges = document.createElement("div");
-    badges.className = "doc-badges";
+    const badges = mkEl("div", "doc-badges");
     addDocBadge(badges, "ELL " + (ld.category || "language"));
     if (effSugar) addSugarToggleBadge(badges, function() { return sugarCardEl; });
     docDrawerBody.appendChild(badges);
@@ -964,15 +913,9 @@
     }
 
     if (ld.syntax) {
-      const sec = document.createElement("div");
-      sec.className = "doc-section-title";
-      sec.textContent = "Syntax";
-      docDrawerBody.appendChild(sec);
-      const wrap = document.createElement("div");
-      wrap.className = "doc-prose";
-      const pre = document.createElement("pre");
-      pre.textContent = ld.syntax;
-      wrap.appendChild(pre);
+      docDrawerBody.appendChild(mkEl("div", "doc-section-title", "Syntax"));
+      const wrap = mkEl("div", "doc-prose");
+      wrap.appendChild(mkEl("pre", "", ld.syntax));
       docDrawerBody.appendChild(wrap);
     }
 
@@ -1091,22 +1034,10 @@
     const md = protoDocsData.messages[typeName];
     if (!md) { renderDocTypesIndex(); return; }
 
-    docDrawerTitle.textContent = shortProtoName(typeName);
-    docDrawerBody.textContent = "";
-
-    const fqn = document.createElement("div");
-    fqn.className = "doc-fqn";
-    fqn.textContent = typeName;
-    docDrawerBody.appendChild(fqn);
-
-    const h = document.createElement("h3");
-    h.className = "doc-heading";
-    h.textContent = md.title || shortProtoName(typeName);
-    docDrawerBody.appendChild(h);
+    renderDocHeader(shortProtoName(typeName), typeName, md.title || shortProtoName(typeName));
 
     let sugarCardEl = null;
-    const badges = document.createElement("div");
-    badges.className = "doc-badges";
+    const badges = mkEl("div", "doc-badges");
     addDocBadge(badges, "message");
     if (md.extension) addDocBadge(badges, "ext: " + md.extension);
     if (md.extension_category) addDocBadge(badges, "category: " + md.extension_category);
@@ -1126,24 +1057,7 @@
 
     renderDocMarkdown(docDrawerBody, md.doc);
     renderFieldsSection(docDrawerBody, typeName, highlightField, presentFields, Array.isArray(presentFields), "Fields");
-
-    if (md.file) {
-      const fm = document.createElement("div");
-      fm.className = "doc-file-meta";
-      const url = envoyDocsURLForFile(md.file);
-      if (url) {
-        const a = document.createElement("a");
-        a.className = "doc-link";
-        a.href = url;
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        a.textContent = md.file;
-        fm.appendChild(a);
-      } else {
-        fm.textContent = md.file;
-      }
-      docDrawerBody.appendChild(fm);
-    }
+    renderFileMeta(docDrawerBody, md.file);
   }
 
   function renderFieldDocView(typeName, fieldName, presentFields, sugarObj) {
@@ -1151,22 +1065,10 @@
     const fd = md && md.fields ? md.fields[fieldName] : null;
     if (!fd) { renderMessageDocView(typeName, "", presentFields, sugarObj); return; }
 
-    docDrawerTitle.textContent = shortProtoName(typeName) + "." + fieldName;
-    docDrawerBody.textContent = "";
-
-    const fqn = document.createElement("div");
-    fqn.className = "doc-fqn";
-    fqn.textContent = typeName + "." + fieldName;
-    docDrawerBody.appendChild(fqn);
-
-    const h = document.createElement("h3");
-    h.className = "doc-heading";
-    h.textContent = fieldName;
-    docDrawerBody.appendChild(h);
+    renderDocHeader(shortProtoName(typeName) + "." + fieldName, typeName + "." + fieldName, fieldName);
 
     let sugarCardEl = null;
-    const badges = document.createElement("div");
-    badges.className = "doc-badges";
+    const badges = mkEl("div", "doc-badges");
     addDocBadge(badges, "parent: " + shortProtoName(typeName), "doc-badge-type", function() {
       openDocView({ kind: "message", type: typeName, field: fieldName }, true);
     });
@@ -1200,7 +1102,7 @@
     if (sugarObj) {
       sugarCardEl = renderSugarCard(docDrawerBody, sugarObj, false);
     } else {
-      sugarCardEl = renderAutoValueSugarCard(docDrawerBody, typeName, fieldName, fd);
+      sugarCardEl = renderAutoValueSugarCard(docDrawerBody, fd);
     }
 
     renderDocMarkdown(docDrawerBody, fd.doc);
@@ -1221,22 +1123,14 @@
     // If this field belongs to a oneof, show sibling options.
     if (fd.oneof && md.oneofs && md.oneofs[fd.oneof]) {
       const oo = md.oneofs[fd.oneof];
-      const sec = document.createElement("div");
-      sec.className = "doc-section-title";
-      sec.textContent = "Oneof: " + fd.oneof;
-      docDrawerBody.appendChild(sec);
+      docDrawerBody.appendChild(mkEl("div", "doc-section-title", "Oneof: " + fd.oneof));
       if (oo.doc) renderDocMarkdown(docDrawerBody, oo.doc);
       if (oo.fields && oo.fields.length > 0) {
-        const list = document.createElement("div");
-        list.className = "doc-member-list";
+        const list = mkEl("div", "doc-member-list");
         oo.fields.forEach(function(sib) {
-          const btn = document.createElement("button");
+          const btn = mkEl("button", "doc-member" + (sib === fieldName ? " active" : ""));
           btn.type = "button";
-          btn.className = "doc-member" + (sib === fieldName ? " active" : "");
-          const nm = document.createElement("span");
-          nm.className = "doc-member-name";
-          nm.textContent = sib;
-          btn.appendChild(nm);
+          btn.appendChild(mkEl("span", "doc-member-name", sib));
           btn.addEventListener("click", function() {
             openDocView({ kind: "field", type: typeName, field: sib }, true);
           });
@@ -1251,12 +1145,7 @@
       renderEnumValuesSection(docDrawerBody, fd.type_ref, "");
     }
 
-    if (md.file) {
-      const fm = document.createElement("div");
-      fm.className = "doc-file-meta";
-      fm.textContent = md.file;
-      docDrawerBody.appendChild(fm);
-    }
+    renderFileMeta(docDrawerBody, md.file);
   }
 
   function renderEnumValuesSection(container, enumName, highlightVal) {
@@ -1265,28 +1154,16 @@
     const vals = Object.keys(ed.values).sort(function(a, b) {
       return (ed.values[a].num || 0) - (ed.values[b].num || 0);
     });
-    const sec = document.createElement("div");
-    sec.className = "doc-section-title";
-    sec.textContent = "Enum Values (" + vals.length + ")";
-    container.appendChild(sec);
+    container.appendChild(mkEl("div", "doc-section-title", "Enum Values (" + vals.length + ")"));
 
-    const list = document.createElement("div");
-    list.className = "doc-member-list";
+    const list = mkEl("div", "doc-member-list");
     vals.forEach(function(vn) {
       const vd = ed.values[vn];
-      const box = document.createElement("div");
-      box.className = "doc-member" + (vn === highlightVal ? " active" : "");
+      const box = mkEl("div", "doc-member" + (vn === highlightVal ? " active" : ""));
       box.style.cursor = "default";
-      const top = document.createElement("div");
-      top.className = "doc-member-top";
-      const nm = document.createElement("span");
-      nm.className = "doc-member-enum";
-      nm.textContent = vn + (vd.deprecated ? " (deprecated)" : "");
-      const num = document.createElement("span");
-      num.className = "doc-member-type";
-      num.textContent = "= " + vd.num;
-      top.appendChild(nm);
-      top.appendChild(num);
+      const top = mkEl("div", "doc-member-top");
+      top.appendChild(mkEl("span", "doc-member-enum", vn + (vd.deprecated ? " (deprecated)" : "")));
+      top.appendChild(mkEl("span", "doc-member-type", "= " + vd.num));
       box.appendChild(top);
       if (vd.doc) {
         renderDocMarkdown(box, vd.doc);
@@ -1300,21 +1177,13 @@
     const ed = protoDocsData.enums[enumName];
     if (!ed) { renderDocTypesIndex(); return; }
 
-    docDrawerTitle.textContent = highlightVal ? shortProtoName(enumName) + "." + highlightVal : shortProtoName(enumName);
-    docDrawerBody.textContent = "";
+    renderDocHeader(
+      highlightVal ? shortProtoName(enumName) + "." + highlightVal : shortProtoName(enumName),
+      highlightVal ? enumName + "." + highlightVal : enumName,
+      highlightVal || shortProtoName(enumName)
+    );
 
-    const fqn = document.createElement("div");
-    fqn.className = "doc-fqn";
-    fqn.textContent = highlightVal ? enumName + "." + highlightVal : enumName;
-    docDrawerBody.appendChild(fqn);
-
-    const h = document.createElement("h3");
-    h.className = "doc-heading";
-    h.textContent = highlightVal || shortProtoName(enumName);
-    docDrawerBody.appendChild(h);
-
-    const badges = document.createElement("div");
-    badges.className = "doc-badges";
+    const badges = mkEl("div", "doc-badges");
     addDocBadge(badges, "enum");
     if (ed.deprecated) addDocBadge(badges, "deprecated", "doc-badge-warn");
     docDrawerBody.appendChild(badges);
@@ -1325,13 +1194,7 @@
       renderDocMarkdown(docDrawerBody, ed.doc);
     }
     renderEnumValuesSection(docDrawerBody, enumName, highlightVal);
-
-    if (ed.file) {
-      const fm = document.createElement("div");
-      fm.className = "doc-file-meta";
-      fm.textContent = ed.file;
-      docDrawerBody.appendChild(fm);
-    }
+    renderFileMeta(docDrawerBody, ed.file);
   }
 
   function openDocView(state, pushHistory) {

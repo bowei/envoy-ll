@@ -1,7 +1,8 @@
 package protodocs
 
 import (
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -9,64 +10,15 @@ import (
 const SchemaVersion = 1
 
 // DocIndex holds collated Envoy, xDS, and WKT protobuf docstrings keyed by
-// canonical protobuf full names (without any "type.googleapis.com/" prefix),
-// along with optional ELL language-level construct documentation.
+// canonical protobuf full names (without any "type.googleapis.com/" prefix).
 type DocIndex struct {
-	SchemaVersion       int                          `json:"schema_version"`
-	EnvoyVersion        string                       `json:"envoy_version,omitempty"`
-	EnvoyReleaseVersion string                       `json:"envoy_release_version,omitempty"`
-	EnvoyDocsVersion    string                       `json:"envoy_docs_version,omitempty"`
-	Sources             map[string]string            `json:"sources,omitempty"`
-	Messages            map[string]*MessageDoc       `json:"messages,omitempty"`
-	Enums               map[string]*EnumDoc          `json:"enums,omitempty"`
-	Language            map[string]*LangDoc          `json:"language,omitempty"`
-	Sugars              map[string]*SugarDoc         `json:"sugars,omitempty"`
-	FieldHints          map[string]map[string]string `json:"field_hints,omitempty"`
-}
-
-// LangDoc describes an ELL language-level construct (directive, keyword,
-// escape hatch, or builtin constructor).
-type LangDoc struct {
-	Name     string `json:"name"`
-	Category string `json:"category,omitempty"`
-	Syntax   string `json:"syntax,omitempty"`
-	Doc      string `json:"doc"`
-	Sugar    string `json:"sugar,omitempty"`
-}
-
-// SugarDoc describes an ELL syntactic sugar transformation that removes
-// protobuf nesting, wrapper boilerplate, or redundancy.
-type SugarDoc struct {
-	ID          string      `json:"id"`
-	Kind        string      `json:"kind"`                   // "flatten" | "unwrap" | "folded_header" | "dotted_key" | "alias" | "shorthand" | "synthetic" | "literal"
-	Tier        string      `json:"tier"`                   // "A" | "B" | "C" (drives card density in drawer)
-	Badge       string      `json:"badge"`                  // concise pill, e.g. "Flattens 4 levels", "Unwraps Any", "Field alias"
-	Title       string      `json:"title,omitempty"`        // heading when rendered standalone (synthetic blocks / literals)
-	ELLName     string      `json:"ell_name,omitempty"`     // ELL identifier (for "written as" chip when != proto field/message name)
-	ELLForm     string      `json:"ell_form,omitempty"`     // concise ELL form for Density A inline mapping strip
-	ProtoForm   string      `json:"proto_form,omitempty"`   // concise target summary for Density A inline mapping strip
-	Summary     string      `json:"summary"`                // 1-2 sentence explanation (supports inline markdown)
-	Path        []SugarStep `json:"path,omitempty"`         // clickable proto nesting ladder from enclosing message to target
-	Mappings    []SugarMap  `json:"mappings,omitempty"`     // flattened member table (Density C)
-	ExampleELL  string      `json:"example_ell,omitempty"`  // compact ELL snippet
-	ExampleYAML string      `json:"example_yaml,omitempty"` // equivalent desugared Envoy xDS YAML snippet
-	Fallback    string      `json:"fallback,omitempty"`     // guard / fallback rule (supports inline markdown)
-}
-
-// SugarStep is one hop in the proto hierarchy collapsed by a sugar rule.
-type SugarStep struct {
-	Field  string `json:"field,omitempty"`  // proto field name, e.g. "common_tls_context"
-	Type   string `json:"type,omitempty"`   // canonical proto FQN (clickable link when present in Messages/Enums)
-	Note   string `json:"note,omitempty"`   // e.g. "Any wrapper", `sets name = "envoy.filters.http.router"`
-	Target bool   `json:"target,omitempty"` // highlights the active leaf/target step
-}
-
-// SugarMap maps one flattened ELL member inside a sugared container block to its proto target.
-type SugarMap struct {
-	ELL       string `json:"ell"`
-	ProtoPath string `json:"proto_path"`
-	Type      string `json:"type,omitempty"`
-	Field     string `json:"field,omitempty"`
+	SchemaVersion       int                    `json:"schema_version"`
+	EnvoyVersion        string                 `json:"envoy_version,omitempty"`
+	EnvoyReleaseVersion string                 `json:"envoy_release_version,omitempty"`
+	EnvoyDocsVersion    string                 `json:"envoy_docs_version,omitempty"`
+	Sources             map[string]string      `json:"sources,omitempty"`
+	Messages            map[string]*MessageDoc `json:"messages,omitempty"`
+	Enums               map[string]*EnumDoc    `json:"enums,omitempty"`
 }
 
 // MessageDoc holds documentation and field/oneof metadata for one protobuf message.
@@ -97,6 +49,7 @@ type FieldDoc struct {
 	Deprecated        bool   `json:"deprecated,omitempty"`
 	ExtensionCategory string `json:"ext_category,omitempty"`
 	NotImplemented    bool   `json:"not_implemented,omitempty"`
+	ByteSize          bool   `json:"byte_size,omitempty"`
 }
 
 // EnumDoc describes a protobuf enum type.
@@ -130,40 +83,25 @@ func NewDocIndex() *DocIndex {
 // Neither input is mutated.
 func (idx *DocIndex) Merge(overlay *DocIndex) *DocIndex {
 	out := NewDocIndex()
-	if idx != nil {
-		out.EnvoyVersion = idx.EnvoyVersion
-		out.EnvoyReleaseVersion = idx.EnvoyReleaseVersion
-		out.EnvoyDocsVersion = idx.EnvoyDocsVersion
-		for k, v := range idx.Sources {
-			out.Sources[k] = v
+	apply := func(src *DocIndex) {
+		if src == nil {
+			return
 		}
-		for k, v := range idx.Messages {
-			out.Messages[k] = v
+		if src.EnvoyVersion != "" {
+			out.EnvoyVersion = src.EnvoyVersion
 		}
-		for k, v := range idx.Enums {
-			out.Enums[k] = v
+		if src.EnvoyReleaseVersion != "" {
+			out.EnvoyReleaseVersion = src.EnvoyReleaseVersion
 		}
+		if src.EnvoyDocsVersion != "" {
+			out.EnvoyDocsVersion = src.EnvoyDocsVersion
+		}
+		maps.Copy(out.Sources, src.Sources)
+		maps.Copy(out.Messages, src.Messages)
+		maps.Copy(out.Enums, src.Enums)
 	}
-	if overlay != nil {
-		if overlay.EnvoyVersion != "" {
-			out.EnvoyVersion = overlay.EnvoyVersion
-		}
-		if overlay.EnvoyReleaseVersion != "" {
-			out.EnvoyReleaseVersion = overlay.EnvoyReleaseVersion
-		}
-		if overlay.EnvoyDocsVersion != "" {
-			out.EnvoyDocsVersion = overlay.EnvoyDocsVersion
-		}
-		for k, v := range overlay.Sources {
-			out.Sources[k] = v
-		}
-		for k, v := range overlay.Messages {
-			out.Messages[k] = v
-		}
-		for k, v := range overlay.Enums {
-			out.Enums[k] = v
-		}
-	}
+	apply(idx)
+	apply(overlay)
 	return out
 }
 
@@ -232,13 +170,7 @@ func (idx *DocIndex) Subset(rootMessages []string, rootEnums []string, msgDepth 
 		out.Messages[cur.name] = md
 
 		// Sort field names for deterministic traversal order.
-		fnames := make([]string, 0, len(md.Fields))
-		for fn := range md.Fields {
-			fnames = append(fnames, fn)
-		}
-		sort.Strings(fnames)
-
-		for _, fn := range fnames {
+		for _, fn := range slices.Sorted(maps.Keys(md.Fields)) {
 			fd := md.Fields[fn]
 			if fd == nil || fd.TypeRef == "" {
 				continue

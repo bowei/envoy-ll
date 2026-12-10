@@ -465,57 +465,15 @@ func stripOuterExprTrivia(expr syntax.Expr) {
 }
 
 func firstTokenOfExpr(expr syntax.Expr) *syntax.Token {
-	switch e := expr.(type) {
-	case *syntax.ObjectExpr:
-		return &e.LBrace
-	case *syntax.ListExpr:
-		return &e.LBracket
-	case *syntax.InlineBlockExpr:
-		return &e.Type
-	case *syntax.ConcatStringExpr:
-		return &e.LParen
-	default:
-		return nil
-	}
+	return syntax.FirstToken(expr)
 }
 
 func lastTokenOfExpr(expr syntax.Expr) *syntax.Token {
-	switch e := expr.(type) {
-	case *syntax.ObjectExpr:
-		if !e.RBrace.IsZero() {
-			return &e.RBrace
-		}
-		return &e.LBrace
-	case *syntax.ListExpr:
-		if !e.RBracket.IsZero() {
-			return &e.RBracket
-		}
-		return &e.LBracket
-	case *syntax.InlineBlockExpr:
-		if !e.BodyRef.IsZero() {
-			return &e.BodyRef
-		}
-		if !e.RBrace.IsZero() {
-			return &e.RBrace
-		}
-		return &e.LBrace
-	case *syntax.ConcatStringExpr:
-		if !e.RParen.IsZero() {
-			return &e.RParen
-		}
-		return &e.LParen
-	default:
-		return nil
-	}
+	return syntax.LastToken(expr)
 }
 
 func cloneTriviaSlice(in []syntax.Trivia) []syntax.Trivia {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]syntax.Trivia, len(in))
-	copy(out, in)
-	return out
+	return syntax.CloneTrivia(in)
 }
 
 func chooseLetVarName(occurrences []*letOccurrence, usedNames map[string]bool) string {

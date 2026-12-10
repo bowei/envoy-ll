@@ -194,15 +194,10 @@ func writeMessageHash(
 	fullName := md.FullName()
 	writeLenString(h, 'M', string(fullName))
 
+	var bodyErr error
 	switch fullName {
 	case "google.protobuf.Any":
-		if err := writeAnyHash(h, msg, ovIdx, relPath, opts, depth); err != nil {
-			return err
-		}
-		if opts.CheckUnknownFields {
-			return writeUnknownFieldsHash(h, msg.GetUnknown(), relPath)
-		}
-		return nil
+		bodyErr = writeAnyHash(h, msg, ovIdx, relPath, opts, depth)
 
 	case "google.protobuf.Duration":
 		total, err := readDuration(msg, relPath)
@@ -215,10 +210,6 @@ func writeMessageHash(
 			writeByte(h, '+')
 		}
 		writeLenBytes(h, 'D', total.Bytes())
-		if opts.CheckUnknownFields {
-			return writeUnknownFieldsHash(h, msg.GetUnknown(), relPath)
-		}
-		return nil
 
 	case "google.protobuf.Timestamp":
 		secs, nanos, err := readTimestamp(msg, relPath)
@@ -227,81 +218,60 @@ func writeMessageHash(
 		}
 		writeUint64(h, 'T', uint64(secs))
 		writeUint32(h, 't', uint32(nanos))
-		if opts.CheckUnknownFields {
-			return writeUnknownFieldsHash(h, msg.GetUnknown(), relPath)
-		}
-		return nil
 
 	case "google.protobuf.Struct":
-		fieldsFD := md.Fields().ByNumber(1)
-		if fieldsFD != nil {
-			if err := writeMapHash(h, msg.Get(fieldsFD).Map(), fieldsFD, ovIdx, joinField(relPath, string(fieldsFD.Name())), opts, depth+1); err != nil {
-				return err
-			}
+		if fieldsFD := md.Fields().ByNumber(1); fieldsFD != nil {
+			bodyErr = writeMapHash(h, msg.Get(fieldsFD).Map(), fieldsFD, ovIdx, joinField(relPath, string(fieldsFD.Name())), opts, depth+1)
 		}
-		if opts.CheckUnknownFields {
-			return writeUnknownFieldsHash(h, msg.GetUnknown(), relPath)
-		}
-		return nil
 
 	case "google.protobuf.Value":
-		kindOneof := md.Oneofs().ByName("kind")
-		if kindOneof != nil {
+		if kindOneof := md.Oneofs().ByName("kind"); kindOneof != nil {
 			which := msg.WhichOneof(kindOneof)
 			if which == nil {
 				writeUint32(h, 'V', 0)
 			} else {
 				writeUint32(h, 'V', uint32(which.Number()))
 				if which.Kind() == protoreflect.MessageKind {
-					if err := writeMessageHash(h, msg.Get(which).Message(), ovIdx, relPath, opts, depth+1); err != nil {
-						return err
-					}
+					bodyErr = writeMessageHash(h, msg.Get(which).Message(), ovIdx, relPath, opts, depth+1)
 				} else {
 					writeScalarHash(h, which.Kind(), msg.Get(which))
 				}
 			}
 		}
-		if opts.CheckUnknownFields {
-			return writeUnknownFieldsHash(h, msg.GetUnknown(), relPath)
-		}
-		return nil
 
-	case "google.protobuf.ListValue":
-		valsFD := md.Fields().ByNumber(1)
-		if valsFD != nil {
-			if err := writeListHash(h, msg.Get(valsFD).List(), valsFD, ovIdx, joinField(relPath, string(valsFD.Name())), opts, depth+1); err != nil {
-				return err
-			}
+	case "google.protobuf.ListValue", "google.protobuf.FieldMask":
+		if listFD := md.Fields().ByNumber(1); listFD != nil {
+			bodyErr = writeListHash(h, msg.Get(listFD).List(), listFD, ovIdx, joinField(relPath, string(listFD.Name())), opts, depth+1)
 		}
-		if opts.CheckUnknownFields {
-			return writeUnknownFieldsHash(h, msg.GetUnknown(), relPath)
-		}
-		return nil
 
-	case "google.protobuf.FieldMask":
-		pathsFD := md.Fields().ByNumber(1)
-		if pathsFD != nil {
-			if err := writeListHash(h, msg.Get(pathsFD).List(), pathsFD, ovIdx, joinField(relPath, string(pathsFD.Name())), opts, depth+1); err != nil {
-				return err
+	default:
+		if isWrapperType(fullName) {
+			if valFD := md.Fields().ByNumber(1); valFD != nil {
+				writeScalarHash(h, valFD.Kind(), msg.Get(valFD))
 			}
+		} else {
+			bodyErr = writeGeneralMessageHash(h, msg, md, ovIdx, relPath, opts, depth)
 		}
-		if opts.CheckUnknownFields {
-			return writeUnknownFieldsHash(h, msg.GetUnknown(), relPath)
-		}
-		return nil
+	}
+	if bodyErr != nil {
+		return bodyErr
 	}
 
-	if isWrapperType(fullName) {
-		valFD := md.Fields().ByNumber(1)
-		if valFD != nil {
-			writeScalarHash(h, valFD.Kind(), msg.Get(valFD))
-		}
-		if opts.CheckUnknownFields {
-			return writeUnknownFieldsHash(h, msg.GetUnknown(), relPath)
-		}
-		return nil
+	if opts.CheckUnknownFields {
+		return writeUnknownFieldsHash(h, msg.GetUnknown(), relPath)
 	}
+	return nil
+}
 
+func writeGeneralMessageHash(
+	h hash.Hash,
+	msg protoreflect.Message,
+	md protoreflect.MessageDescriptor,
+	ovIdx *overlayIndex,
+	relPath string,
+	opts CompareOptions,
+	depth int,
+) error {
 	// General message: iterate declared fields in ascending field-number order.
 	fields := getSortedFields(md)
 	var seenOneofs map[int]bool
@@ -392,10 +362,6 @@ func writeMessageHash(
 		default:
 			writeScalarHash(h, fd.Kind(), msg.Get(fd))
 		}
-	}
-
-	if opts.CheckUnknownFields {
-		return writeUnknownFieldsHash(h, msg.GetUnknown(), relPath)
 	}
 	return nil
 }

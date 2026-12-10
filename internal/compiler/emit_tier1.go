@@ -3,8 +3,6 @@ package compiler
 import (
 	"fmt"
 	"sort"
-	"strconv"
-	"strings"
 
 	accesslogv3 "github.com/envoyproxy/go-control-plane/envoy/config/accesslog/v3"
 	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
@@ -64,12 +62,8 @@ func durationToPB(d *ir.DurationValue) *durationpb.Duration {
 }
 
 func (e *emitter) lookupEnumByName(ed protoreflect.EnumDescriptor, name string, protoPath string, sp diag.Span) (protoreflect.EnumNumber, bool) {
-	if strings.HasPrefix(name, "enum(") && strings.HasSuffix(name, ")") {
-		rawNum := strings.TrimSuffix(strings.TrimPrefix(name, "enum("), ")")
-		n, err := strconv.ParseInt(rawNum, 10, 32)
-		if err == nil {
-			return protoreflect.EnumNumber(n), true
-		}
+	if n, ok := ir.ParseOpenEnum(name); ok {
+		return protoreflect.EnumNumber(n), true
 	}
 	ev := ed.Values().ByName(protoreflect.Name(name))
 	if ev == nil {
@@ -306,8 +300,7 @@ func (e *emitter) emitGenericExtensionAny(ge *ir.GenericExtensionSpec, tcPath st
 	return nil, ge.Span
 }
 
-func (e *emitter) emitTypedExtensionConfig(ge *ir.GenericExtensionSpec, path string) *corev3.TypedExtensionConfig {
-	out := &corev3.TypedExtensionConfig{Name: ge.Name}
+func (e *emitter) emitGenericExtensionFields(ge *ir.GenericExtensionSpec, path string, out proto.Message, setAny func(*anypb.Any)) *populatedTree {
 	pop := newPopulatedTree()
 	e.curProv.Record(path, ge.Span)
 	if ge.Name != "" {
@@ -316,27 +309,23 @@ func (e *emitter) emitTypedExtensionConfig(ge *ir.GenericExtensionSpec, path str
 	}
 	tcPath := joinProtoPath(path, "typed_config")
 	if a, sp := e.emitGenericExtensionAny(ge, tcPath); a != nil {
-		out.TypedConfig = a
+		setAny(a)
 		markByName(pop, out, "typed_config", sp)
 		e.curProv.Record(tcPath, sp)
 	}
 	e.applyPassthrough(out.ProtoReflect(), ge.Passthrough, pop, path, ge.Span)
+	return pop
+}
+
+func (e *emitter) emitTypedExtensionConfig(ge *ir.GenericExtensionSpec, path string) *corev3.TypedExtensionConfig {
+	out := &corev3.TypedExtensionConfig{Name: ge.Name}
+	e.emitGenericExtensionFields(ge, path, out, func(a *anypb.Any) { out.TypedConfig = a })
 	return out
 }
 
 func (e *emitter) emitStatsSink(ge *ir.GenericExtensionSpec, path string) *metricsv3.StatsSink {
 	out := &metricsv3.StatsSink{Name: ge.Name}
-	pop := newPopulatedTree()
-	e.curProv.Record(path, ge.Span)
-	if ge.Name != "" {
-		markByName(pop, out, "name", ge.Span)
-	}
-	tcPath := joinProtoPath(path, "typed_config")
-	if a, sp := e.emitGenericExtensionAny(ge, tcPath); a != nil {
-		out.ConfigType = &metricsv3.StatsSink_TypedConfig{TypedConfig: a}
-		markByName(pop, out, "typed_config", sp)
-	}
-	e.applyPassthrough(out.ProtoReflect(), ge.Passthrough, pop, path, ge.Span)
+	e.emitGenericExtensionFields(ge, path, out, func(a *anypb.Any) { out.ConfigType = &metricsv3.StatsSink_TypedConfig{TypedConfig: a} })
 	return out
 }
 
@@ -529,6 +518,28 @@ func (e *emitter) emitHeaderMutations(hm *ir.HeaderMutationsSpec, addPath, remov
 	return add, rem
 }
 
+func (e *emitter) applyHeaderMutations(
+	hm *ir.HeaderMutationsSpec,
+	path, addField, remField string,
+	pop *populatedTree,
+	owner proto.Message,
+	addDst *[]*corev3.HeaderValueOption,
+	remDst *[]string,
+) {
+	if hm == nil {
+		return
+	}
+	add, rem := e.emitHeaderMutations(hm, joinProtoPath(path, addField), joinProtoPath(path, remField))
+	if len(add) > 0 {
+		*addDst = add
+		markByName(pop, owner, addField, hm.Span)
+	}
+	if len(rem) > 0 && remDst != nil {
+		*remDst = rem
+		markByName(pop, owner, remField, hm.Span)
+	}
+}
+
 func (e *emitter) emitMetadataObject(ov *ir.ObjectValue, path string) *corev3.Metadata {
 	if ov == nil {
 		return nil
@@ -682,51 +693,69 @@ func (e *emitter) emitListener(name string, ls *ir.ListenerSpec, resPT ir.Passth
 	return out
 }
 
-func (e *emitter) emitListenerFilter(lf *ir.ListenerFilterSpec, path string) *listenerv3.ListenerFilter {
-	out := &listenerv3.ListenerFilter{}
-	pop := newPopulatedTree()
-	e.curProv.Record(path, lf.Span)
-
+func (e *emitter) emitFilterNameAndConfig(
+	shortName, filterName string,
+	typed *ir.TypedMessage,
+	raw *ir.RawExtension,
+	hasEmpty bool,
+	path string,
+	span diag.Span,
+	pop *populatedTree,
+	owner proto.Message,
+	setName func(string),
+	setAny func(*anypb.Any),
+) {
 	typeURL := ""
-	if lf.ShortName != "" {
-		typeURL, _ = e.reg.TypeURLForShortName(lf.ShortName)
-	} else if lf.Typed != nil {
-		typeURL = normalizeTypeURLPreservingDomain(lf.Typed.TypeURL)
+	if shortName != "" {
+		typeURL, _ = e.reg.TypeURLForShortName(shortName)
+	} else if typed != nil {
+		typeURL = normalizeTypeURLPreservingDomain(typed.TypeURL)
 	}
 
-	filterName := lf.FilterName
 	if filterName == "" && typeURL != "" {
 		if canon, ok := e.reg.CanonicalFilterName(typeURL); ok {
 			filterName = canon
 		}
 	}
 	if filterName != "" {
-		out.Name = filterName
-		markByName(pop, out, "name", lf.Span)
+		setName(filterName)
+		markByName(pop, owner, "name", span)
 	}
 
 	tcPath := joinProtoPath(path, "typed_config")
 	switch {
-	case lf.Typed != nil:
-		if inner := e.emitTypedMessage(lf.Typed, tcPath); inner != nil {
-			if a := e.packAnyOrError(inner, normalizeTypeURLPreservingDomain(lf.Typed.TypeURL), tcPath, lf.Typed.Span); a != nil {
-				out.ConfigType = &listenerv3.ListenerFilter_TypedConfig{TypedConfig: a}
-				markByName(pop, out, "typed_config", lf.Typed.Span)
+	case typed != nil:
+		normURL := normalizeTypeURLPreservingDomain(typed.TypeURL)
+		if inner := e.emitTypedMessage(typed, tcPath); inner != nil {
+			if a := e.packAnyOrError(inner, normURL, tcPath, typed.Span); a != nil {
+				setAny(a)
+				markByName(pop, owner, "typed_config", typed.Span)
 			}
 		}
-	case lf.Raw != nil:
-		if a := e.emitRawAny(lf.Raw, tcPath); a != nil {
-			out.ConfigType = &listenerv3.ListenerFilter_TypedConfig{TypedConfig: a}
-			markByName(pop, out, "typed_config", lf.Raw.Span)
+	case raw != nil:
+		if a := e.emitRawAny(raw, tcPath); a != nil {
+			setAny(a)
+			markByName(pop, owner, "typed_config", raw.Span)
 		}
-	case lf.HasEmptyConfig && typeURL != "":
+	case hasEmpty && typeURL != "":
 		if mt, ok := e.reg.FindMessageByURL(typeURL); ok {
-			if a := e.packAnyOrError(mt.New().Interface(), typeURL, tcPath, lf.Span); a != nil {
-				out.ConfigType = &listenerv3.ListenerFilter_TypedConfig{TypedConfig: a}
-				markByName(pop, out, "typed_config", lf.Span)
+			if a := e.packAnyOrError(mt.New().Interface(), typeURL, tcPath, span); a != nil {
+				setAny(a)
+				markByName(pop, owner, "typed_config", span)
 			}
 		}
 	}
+}
+
+func (e *emitter) emitListenerFilter(lf *ir.ListenerFilterSpec, path string) *listenerv3.ListenerFilter {
+	out := &listenerv3.ListenerFilter{}
+	pop := newPopulatedTree()
+	e.curProv.Record(path, lf.Span)
+
+	e.emitFilterNameAndConfig(lf.ShortName, lf.FilterName, lf.Typed, lf.Raw, lf.HasEmptyConfig, path, lf.Span, pop, out,
+		func(name string) { out.Name = name },
+		func(a *anypb.Any) { out.ConfigType = &listenerv3.ListenerFilter_TypedConfig{TypedConfig: a} },
+	)
 
 	if lf.FilterDisabled != nil {
 		p := joinProtoPath(path, "filter_disabled")
@@ -1327,19 +1356,9 @@ func (e *emitter) emitTracing(tr *ir.TracingSpec, path string) (*hcmv3.HttpConne
 	if tr.Provider != nil {
 		p := joinProtoPath(path, "provider")
 		prov := &tracev3.Tracing_Http{Name: tr.Provider.Name}
-		provPop := newPopulatedTree()
-		e.curProv.Record(p, tr.Provider.Span)
-		if tr.Provider.Name != "" {
-			markByName(provPop, prov, "name", tr.Provider.Span)
-			e.curProv.Record(joinProtoPath(p, "name"), tr.Provider.Span)
-		}
-		tcPath := joinProtoPath(p, "typed_config")
-		if a, sp := e.emitGenericExtensionAny(tr.Provider, tcPath); a != nil {
+		provPop := e.emitGenericExtensionFields(tr.Provider, p, prov, func(a *anypb.Any) {
 			prov.ConfigType = &tracev3.Tracing_Http_TypedConfig{TypedConfig: a}
-			markByName(provPop, prov, "typed_config", sp)
-			e.curProv.Record(tcPath, sp)
-		}
-		e.applyPassthrough(prov.ProtoReflect(), tr.Provider.Passthrough, provPop, p, tr.Provider.Span)
+		})
 		out.Provider = prov
 		markChildByName(pop, out, "provider", provPop, tr.Provider.Span)
 	}
@@ -1398,86 +1417,63 @@ func (e *emitter) emitAccessLog(al *ir.AccessLogSpec, path string) *accesslogv3.
 	e.curProv.Record(path, al.Span)
 
 	tcPath := joinProtoPath(path, "typed_config")
-	name := al.Name
+	emitLogFormat := func() *corev3.SubstitutionFormatString {
+		if al.LogFormat == nil {
+			return nil
+		}
+		sfs := &corev3.SubstitutionFormatString{}
+		if e.emitTypedInto(al.LogFormat, sfs, joinProtoPath(tcPath, "log_format")) {
+			return sfs
+		}
+		return nil
+	}
 
+	var sugarMsg proto.Message
+	var sugarTypeURL, defaultName string
 	switch al.ShortName {
 	case "file":
-		typeURL := "type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog"
-		if name == "" {
-			name = "envoy.access_loggers.file"
-		}
+		sugarTypeURL, defaultName = "type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog", "envoy.access_loggers.file"
 		fal := &fileaccesslogv3.FileAccessLog{Path: al.Path}
-		if al.LogFormat != nil {
-			sfs := &corev3.SubstitutionFormatString{}
-			if e.emitTypedInto(al.LogFormat, sfs, joinProtoPath(tcPath, "log_format")) {
-				fal.AccessLogFormat = &fileaccesslogv3.FileAccessLog_LogFormat{LogFormat: sfs}
-			}
+		if sfs := emitLogFormat(); sfs != nil {
+			fal.AccessLogFormat = &fileaccesslogv3.FileAccessLog_LogFormat{LogFormat: sfs}
 		}
-		if a := e.packAnyOrError(fal, typeURL, tcPath, al.Span); a != nil {
-			out.ConfigType = &accesslogv3.AccessLog_TypedConfig{TypedConfig: a}
-			markByName(pop, out, "typed_config", al.Span)
-		}
-
+		sugarMsg = fal
 	case "stdout":
-		typeURL := "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog"
-		if name == "" {
-			name = "envoy.access_loggers.stdout"
-		}
+		sugarTypeURL, defaultName = "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog", "envoy.access_loggers.stdout"
 		sal := &streamaccesslogv3.StdoutAccessLog{}
-		if al.LogFormat != nil {
-			sfs := &corev3.SubstitutionFormatString{}
-			if e.emitTypedInto(al.LogFormat, sfs, joinProtoPath(tcPath, "log_format")) {
-				sal.AccessLogFormat = &streamaccesslogv3.StdoutAccessLog_LogFormat{LogFormat: sfs}
-			}
+		if sfs := emitLogFormat(); sfs != nil {
+			sal.AccessLogFormat = &streamaccesslogv3.StdoutAccessLog_LogFormat{LogFormat: sfs}
 		}
-		if a := e.packAnyOrError(sal, typeURL, tcPath, al.Span); a != nil {
-			out.ConfigType = &accesslogv3.AccessLog_TypedConfig{TypedConfig: a}
-			markByName(pop, out, "typed_config", al.Span)
-		}
-
+		sugarMsg = sal
 	case "stderr":
-		typeURL := "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StderrAccessLog"
-		if name == "" {
-			name = "envoy.access_loggers.stderr"
-		}
+		sugarTypeURL, defaultName = "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StderrAccessLog", "envoy.access_loggers.stderr"
 		sal := &streamaccesslogv3.StderrAccessLog{}
-		if al.LogFormat != nil {
-			sfs := &corev3.SubstitutionFormatString{}
-			if e.emitTypedInto(al.LogFormat, sfs, joinProtoPath(tcPath, "log_format")) {
-				sal.AccessLogFormat = &streamaccesslogv3.StderrAccessLog_LogFormat{LogFormat: sfs}
-			}
+		if sfs := emitLogFormat(); sfs != nil {
+			sal.AccessLogFormat = &streamaccesslogv3.StderrAccessLog_LogFormat{LogFormat: sfs}
 		}
-		if a := e.packAnyOrError(sal, typeURL, tcPath, al.Span); a != nil {
+		sugarMsg = sal
+	}
+
+	if sugarMsg != nil {
+		name := al.Name
+		if name == "" {
+			name = defaultName
+		}
+		if name != "" {
+			out.Name = name
+			markByName(pop, out, "name", al.Span)
+		}
+		if a := e.packAnyOrError(sugarMsg, sugarTypeURL, tcPath, al.Span); a != nil {
 			out.ConfigType = &accesslogv3.AccessLog_TypedConfig{TypedConfig: a}
 			markByName(pop, out, "typed_config", al.Span)
 		}
-
-	default:
-		if al.Typed != nil {
-			normURL := normalizeTypeURLPreservingDomain(al.Typed.TypeURL)
-			if name == "" {
-				if canon, ok := e.reg.CanonicalFilterName(normURL); ok {
-					name = canon
-				}
-			}
-			if inner := e.emitTypedMessage(al.Typed, tcPath); inner != nil {
-				if a := e.packAnyOrError(inner, normURL, tcPath, al.Typed.Span); a != nil {
-					out.ConfigType = &accesslogv3.AccessLog_TypedConfig{TypedConfig: a}
-					markByName(pop, out, "typed_config", al.Typed.Span)
-				}
-			}
-		} else if al.Raw != nil {
-			if a := e.emitRawAny(al.Raw, tcPath); a != nil {
-				out.ConfigType = &accesslogv3.AccessLog_TypedConfig{TypedConfig: a}
-				markByName(pop, out, "typed_config", al.Raw.Span)
-			}
-		}
+	} else {
+		e.emitFilterNameAndConfig("", al.Name, al.Typed, al.Raw, false, path, al.Span, pop, out,
+			func(name string) { out.Name = name },
+			func(a *anypb.Any) { out.ConfigType = &accesslogv3.AccessLog_TypedConfig{TypedConfig: a} },
+		)
 	}
 
-	if name != "" {
-		out.Name = name
-		markByName(pop, out, "name", al.Span)
-	}
 	if al.Filter != nil {
 		flt := &accesslogv3.AccessLogFilter{}
 		if e.emitTypedInto(al.Filter, flt, joinProtoPath(path, "filter")) {
@@ -1495,23 +1491,10 @@ func (e *emitter) emitHttpFilter(hf *ir.HttpFilterSpec, path string) *hcmv3.Http
 	pop := newPopulatedTree()
 	e.curProv.Record(path, hf.Span)
 
-	typeURL := ""
-	if hf.ShortName != "" {
-		typeURL, _ = e.reg.TypeURLForShortName(hf.ShortName)
-	} else if hf.Typed != nil {
-		typeURL = normalizeTypeURLPreservingDomain(hf.Typed.TypeURL)
-	}
-
-	name := hf.FilterName
-	if name == "" && typeURL != "" {
-		if canon, ok := e.reg.CanonicalFilterName(typeURL); ok {
-			name = canon
-		}
-	}
-	if name != "" {
-		out.Name = name
-		markByName(pop, out, "name", hf.Span)
-	}
+	e.emitFilterNameAndConfig(hf.ShortName, hf.FilterName, hf.Typed, hf.Raw, hf.HasEmptyConfig, path, hf.Span, pop, out,
+		func(name string) { out.Name = name },
+		func(a *anypb.Any) { out.ConfigType = &hcmv3.HttpFilter_TypedConfig{TypedConfig: a} },
+	)
 	if hf.IsOptional {
 		out.IsOptional = true
 		markByName(pop, out, "is_optional", hf.Span)
@@ -1519,30 +1502,6 @@ func (e *emitter) emitHttpFilter(hf *ir.HttpFilterSpec, path string) *hcmv3.Http
 	if hf.Disabled {
 		out.Disabled = true
 		markByName(pop, out, "disabled", hf.Span)
-	}
-
-	tcPath := joinProtoPath(path, "typed_config")
-	switch {
-	case hf.Typed != nil:
-		normURL := normalizeTypeURLPreservingDomain(hf.Typed.TypeURL)
-		if inner := e.emitTypedMessage(hf.Typed, tcPath); inner != nil {
-			if a := e.packAnyOrError(inner, normURL, tcPath, hf.Typed.Span); a != nil {
-				out.ConfigType = &hcmv3.HttpFilter_TypedConfig{TypedConfig: a}
-				markByName(pop, out, "typed_config", hf.Typed.Span)
-			}
-		}
-	case hf.Raw != nil:
-		if a := e.emitRawAny(hf.Raw, tcPath); a != nil {
-			out.ConfigType = &hcmv3.HttpFilter_TypedConfig{TypedConfig: a}
-			markByName(pop, out, "typed_config", hf.Raw.Span)
-		}
-	case hf.HasEmptyConfig && typeURL != "":
-		if mt, ok := e.reg.FindMessageByURL(typeURL); ok {
-			if a := e.packAnyOrError(mt.New().Interface(), typeURL, tcPath, hf.Span); a != nil {
-				out.ConfigType = &hcmv3.HttpFilter_TypedConfig{TypedConfig: a}
-				markByName(pop, out, "typed_config", hf.Span)
-			}
-		}
 	}
 
 	e.applyPassthrough(out.ProtoReflect(), hf.Passthrough, pop, path, hf.Span)
@@ -1658,28 +1617,8 @@ func (e *emitter) emitRouteConfig(name string, rc *ir.RouteConfigSpec, resPT ir.
 		out.InternalOnlyHeaders = append([]string(nil), rc.InternalOnlyHeaders...)
 		markByName(pop, out, "internal_only_headers", rc.Span)
 	}
-	if rc.RequestHeaders != nil {
-		add, rem := e.emitHeaderMutations(rc.RequestHeaders, joinProtoPath(path, "request_headers_to_add"), joinProtoPath(path, "request_headers_to_remove"))
-		if len(add) > 0 {
-			out.RequestHeadersToAdd = add
-			markByName(pop, out, "request_headers_to_add", rc.RequestHeaders.Span)
-		}
-		if len(rem) > 0 {
-			out.RequestHeadersToRemove = rem
-			markByName(pop, out, "request_headers_to_remove", rc.RequestHeaders.Span)
-		}
-	}
-	if rc.ResponseHeaders != nil {
-		add, rem := e.emitHeaderMutations(rc.ResponseHeaders, joinProtoPath(path, "response_headers_to_add"), joinProtoPath(path, "response_headers_to_remove"))
-		if len(add) > 0 {
-			out.ResponseHeadersToAdd = add
-			markByName(pop, out, "response_headers_to_add", rc.ResponseHeaders.Span)
-		}
-		if len(rem) > 0 {
-			out.ResponseHeadersToRemove = rem
-			markByName(pop, out, "response_headers_to_remove", rc.ResponseHeaders.Span)
-		}
-	}
+	e.applyHeaderMutations(rc.RequestHeaders, path, "request_headers_to_add", "request_headers_to_remove", pop, out, &out.RequestHeadersToAdd, &out.RequestHeadersToRemove)
+	e.applyHeaderMutations(rc.ResponseHeaders, path, "response_headers_to_add", "response_headers_to_remove", pop, out, &out.ResponseHeadersToAdd, &out.ResponseHeadersToRemove)
 	if rc.ValidateClusters != nil {
 		out.ValidateClusters = wrapperspb.Bool(*rc.ValidateClusters)
 		markByName(pop, out, "validate_clusters", rc.Span)
@@ -1710,28 +1649,8 @@ func (e *emitter) emitVirtualHost(vh *ir.VirtualHostSpec, path string) *routev3.
 		}
 		markByName(pop, out, "routes", vh.Span)
 	}
-	if vh.RequestHeaders != nil {
-		add, rem := e.emitHeaderMutations(vh.RequestHeaders, joinProtoPath(path, "request_headers_to_add"), joinProtoPath(path, "request_headers_to_remove"))
-		if len(add) > 0 {
-			out.RequestHeadersToAdd = add
-			markByName(pop, out, "request_headers_to_add", vh.RequestHeaders.Span)
-		}
-		if len(rem) > 0 {
-			out.RequestHeadersToRemove = rem
-			markByName(pop, out, "request_headers_to_remove", vh.RequestHeaders.Span)
-		}
-	}
-	if vh.ResponseHeaders != nil {
-		add, rem := e.emitHeaderMutations(vh.ResponseHeaders, joinProtoPath(path, "response_headers_to_add"), joinProtoPath(path, "response_headers_to_remove"))
-		if len(add) > 0 {
-			out.ResponseHeadersToAdd = add
-			markByName(pop, out, "response_headers_to_add", vh.ResponseHeaders.Span)
-		}
-		if len(rem) > 0 {
-			out.ResponseHeadersToRemove = rem
-			markByName(pop, out, "response_headers_to_remove", vh.ResponseHeaders.Span)
-		}
-	}
+	e.applyHeaderMutations(vh.RequestHeaders, path, "request_headers_to_add", "request_headers_to_remove", pop, out, &out.RequestHeadersToAdd, &out.RequestHeadersToRemove)
+	e.applyHeaderMutations(vh.ResponseHeaders, path, "response_headers_to_add", "response_headers_to_remove", pop, out, &out.ResponseHeadersToAdd, &out.ResponseHeadersToRemove)
 	if vh.RetryPolicy != nil {
 		out.RetryPolicy = e.emitRetryPolicy(vh.RetryPolicy, joinProtoPath(path, "retry_policy"))
 		markByName(pop, out, "retry_policy", vh.RetryPolicy.Span)
@@ -1773,28 +1692,8 @@ func (e *emitter) emitRoute(r *ir.RouteSpec, path string) *routev3.Route {
 		out.Action = &routev3.Route_DirectResponse{DirectResponse: e.emitDirectResponse(r.DirectResponse, p)}
 		markByName(pop, out, "direct_response", r.DirectResponse.Span)
 	}
-	if r.RequestHeaders != nil {
-		add, rem := e.emitHeaderMutations(r.RequestHeaders, joinProtoPath(path, "request_headers_to_add"), joinProtoPath(path, "request_headers_to_remove"))
-		if len(add) > 0 {
-			out.RequestHeadersToAdd = add
-			markByName(pop, out, "request_headers_to_add", r.RequestHeaders.Span)
-		}
-		if len(rem) > 0 {
-			out.RequestHeadersToRemove = rem
-			markByName(pop, out, "request_headers_to_remove", r.RequestHeaders.Span)
-		}
-	}
-	if r.ResponseHeaders != nil {
-		add, rem := e.emitHeaderMutations(r.ResponseHeaders, joinProtoPath(path, "response_headers_to_add"), joinProtoPath(path, "response_headers_to_remove"))
-		if len(add) > 0 {
-			out.ResponseHeadersToAdd = add
-			markByName(pop, out, "response_headers_to_add", r.ResponseHeaders.Span)
-		}
-		if len(rem) > 0 {
-			out.ResponseHeadersToRemove = rem
-			markByName(pop, out, "response_headers_to_remove", r.ResponseHeaders.Span)
-		}
-	}
+	e.applyHeaderMutations(r.RequestHeaders, path, "request_headers_to_add", "request_headers_to_remove", pop, out, &out.RequestHeadersToAdd, &out.RequestHeadersToRemove)
+	e.applyHeaderMutations(r.ResponseHeaders, path, "response_headers_to_add", "response_headers_to_remove", pop, out, &out.ResponseHeadersToAdd, &out.ResponseHeadersToRemove)
 	if len(r.TypedPerFilterConfig) > 0 {
 		out.TypedPerFilterConfig = e.emitNamedExtensionsMap(r.TypedPerFilterConfig, joinProtoPath(path, "typed_per_filter_config"), pop, out, "typed_per_filter_config")
 	}
@@ -1898,16 +1797,8 @@ func (e *emitter) emitForwardAction(f *ir.ForwardActionSpec, path string) *route
 				cw.Weight = wrapperspb.UInt32(*c.Weight)
 				markByName(cwPop, cw, "weight", c.Span)
 			}
-			if c.RequestHeaders != nil {
-				add, rem := e.emitHeaderMutations(c.RequestHeaders, joinProtoPath(cp, "request_headers_to_add"), joinProtoPath(cp, "request_headers_to_remove"))
-				cw.RequestHeadersToAdd = add
-				cw.RequestHeadersToRemove = rem
-			}
-			if c.ResponseHeaders != nil {
-				add, rem := e.emitHeaderMutations(c.ResponseHeaders, joinProtoPath(cp, "response_headers_to_add"), joinProtoPath(cp, "response_headers_to_remove"))
-				cw.ResponseHeadersToAdd = add
-				cw.ResponseHeadersToRemove = rem
-			}
+			e.applyHeaderMutations(c.RequestHeaders, cp, "request_headers_to_add", "request_headers_to_remove", cwPop, cw, &cw.RequestHeadersToAdd, &cw.RequestHeadersToRemove)
+			e.applyHeaderMutations(c.ResponseHeaders, cp, "response_headers_to_add", "response_headers_to_remove", cwPop, cw, &cw.ResponseHeadersToAdd, &cw.ResponseHeadersToRemove)
 			if len(c.TypedPerFilterConfig) > 0 {
 				cw.TypedPerFilterConfig = e.emitNamedExtensionsMap(c.TypedPerFilterConfig, joinProtoPath(cp, "typed_per_filter_config"), cwPop, cw, "typed_per_filter_config")
 			}
@@ -2522,22 +2413,13 @@ func (e *emitter) emitLocalityEndpoints(loc *ir.LocalityEndpointsSpec, path stri
 	e.curProv.Record(path, loc.Span)
 
 	if loc.Region != "" || loc.Zone != "" || loc.SubZone != "" {
-		l := &corev3.Locality{
+		lMsg, lPop := e.emitLocalityID(&ir.LocalityIDSpec{
 			Region:  loc.Region,
 			Zone:    loc.Zone,
 			SubZone: loc.SubZone,
-		}
-		lPop := newPopulatedTree()
-		if loc.Region != "" {
-			markByName(lPop, l, "region", loc.Span)
-		}
-		if loc.Zone != "" {
-			markByName(lPop, l, "zone", loc.Span)
-		}
-		if loc.SubZone != "" {
-			markByName(lPop, l, "sub_zone", loc.Span)
-		}
-		out.Locality = l
+			Span:    loc.Span,
+		}, joinProtoPath(path, "locality"))
+		out.Locality = lMsg
 		markChildByName(pop, out, "locality", lPop, loc.Span)
 	}
 	if len(loc.Endpoints) > 0 {

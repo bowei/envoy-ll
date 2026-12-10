@@ -1,11 +1,11 @@
 package decompiler
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
-	"github.com/envoy-little-lang/ell/internal/ir"
 	"github.com/envoy-little-lang/ell/internal/schema"
 	"github.com/envoy-little-lang/ell/internal/syntax"
 )
@@ -29,36 +29,114 @@ type typeAliasTable struct {
 // used only once.
 const maxUnaliasedTypeLabelLen = 45
 
-// buildTypeAliasTable runs a pure, deterministic pre-CST pass over doc,
-// counting ONLY type labels that emit_cst.go actually emits with a type label
-// (`typed`, `any`, `any_raw`, and `protocol_option` with dotted protobuf full
-// name keys). Every prefix occurring >= 2 times, or whose emitted type label
-// exceeds maxUnaliasedTypeLabelLen (45) characters, receives a deterministic,
-// collision-free alias sorted lexicographically by Alias.
-func buildTypeAliasTable(doc *ir.IRDocument, reg *schema.SchemaRegistry) *typeAliasTable {
-	if doc == nil {
-		return nil
+// applyTypeAliases runs a pure, deterministic CST post-pass over file:
+//  1. Walks every emitted type-label site (`typed`, `any`, `any_raw`, and
+//     `protocol_option`, including folded extension blocks and inline blocks)
+//     and counts eligible package/URL prefixes.
+//  2. Selects every prefix occurring >= 2 times or whose emitted label exceeds
+//     maxUnaliasedTypeLabelLen (45) characters and assigns deterministic,
+//     collision-free aliases sorted lexicographically by Alias.
+//  3. Rewrites matching string label tokens in place to qualified identifier
+//     labels (`alias.Rest`) and inserts the `%type_alias` directive block
+//     immediately after `envoy_api` (or at the top of the file).
+func applyTypeAliases(file *syntax.File, reg *schema.SchemaRegistry) {
+	if file == nil {
+		return
 	}
 
-	col := &typeAliasCollector{
-		reg:    reg,
-		counts: make(map[string]int),
-		maxLen: make(map[string]int),
-	}
-	col.walkDocument(doc)
+	counts := make(map[string]int)
+	maxLen := make(map[string]int)
+	walkTypeLabelSites(file, func(allowDomain bool, lbl *syntax.Token) {
+		if lbl.Kind != syntax.TokenString {
+			return
+		}
+		raw, err := syntax.UnquoteString(*lbl)
+		if err != nil {
+			return
+		}
+		if pkgPrefix, _, ok := splitTypeLabel(raw, reg, allowDomain); ok {
+			counts[pkgPrefix]++
+			if len(raw) > maxLen[pkgPrefix] {
+				maxLen[pkgPrefix] = len(raw)
+			}
+		}
+	})
 
 	var selected []string
-	for pkgPrefix, count := range col.counts {
-		if count >= 2 || col.maxLen[pkgPrefix] > maxUnaliasedTypeLabelLen {
+	for pkgPrefix, count := range counts {
+		if count >= 2 || maxLen[pkgPrefix] > maxUnaliasedTypeLabelLen {
 			selected = append(selected, pkgPrefix)
 		}
 	}
 	if len(selected) == 0 {
-		return nil
+		return
 	}
-	sort.Strings(selected)
+	slices.Sort(selected)
 
-	return assignDeterministicAliases(selected)
+	table := assignDeterministicAliases(selected)
+	if table == nil || len(table.entries) == 0 {
+		return
+	}
+
+	walkTypeLabelSites(file, func(allowDomain bool, lbl *syntax.Token) {
+		if lbl.Kind != syntax.TokenString {
+			return
+		}
+		raw, err := syntax.UnquoteString(*lbl)
+		if err != nil {
+			return
+		}
+		pkgPrefix, rest, ok := splitTypeLabel(raw, reg, allowDomain)
+		if !ok {
+			return
+		}
+		alias, found := table.prefixToAlias[pkgPrefix]
+		if !found {
+			return
+		}
+		tok := syntax.NewLabelQualified(alias, rest)
+		tok.Leading = lbl.Leading
+		tok.Trailing = lbl.Trailing
+		*lbl = tok
+	})
+
+	aliasItems := make([]syntax.Item, len(table.entries))
+	for i, entry := range table.entries {
+		aliasItems[i] = syntax.NewAttribute(entry.Alias, syntax.NewString(entry.Prefix))
+	}
+	aliasBlk := syntax.NewDirectiveBlock("%type_alias", aliasItems...)
+
+	insertIdx := 0
+	if len(file.Items) > 0 {
+		if attr, ok := file.Items[0].(*syntax.Attribute); ok && attr.Key.Raw == "envoy_api" {
+			insertIdx = 1
+		}
+	}
+	file.Items = slices.Insert(file.Items, insertIdx, syntax.Item(aliasBlk))
+}
+
+func walkTypeLabelSites(file *syntax.File, fn func(allowDomain bool, lbl *syntax.Token)) {
+	visit := func(blockType string, labels []syntax.Token) {
+		if blockType != "typed" && blockType != "any" && blockType != "any_raw" && blockType != "protocol_option" {
+			return
+		}
+		allowDomain := blockType != "protocol_option"
+		for i := range labels {
+			fn(allowDomain, &labels[i])
+		}
+	}
+	syntax.Walk(file, func(n syntax.Node) bool {
+		switch x := n.(type) {
+		case *syntax.Block:
+			visit(x.Type.Raw, x.Labels)
+			if !x.FoldedType.IsZero() {
+				visit(x.FoldedType.Raw, x.FoldedLabels)
+			}
+		case *syntax.InlineBlockExpr:
+			visit(x.Type.Raw, x.Labels)
+		}
+		return true
+	})
 }
 
 type aliasCandidate struct {
@@ -107,10 +185,7 @@ func parseAliasCandidate(pkgPrefix string) *aliasCandidate {
 }
 
 func (c *aliasCandidate) computeAlias() string {
-	d := c.depth
-	if d > len(c.segs) {
-		d = len(c.segs)
-	}
+	d := min(c.depth, len(c.segs))
 	base := strings.Join(c.segs[len(c.segs)-d:], "_")
 	if c.useVersion && c.version != "" {
 		base += "_" + c.version
@@ -170,7 +245,7 @@ func assignDeterministicAliases(sortedPrefixes []string) *typeAliasTable {
 			collidingAliases = append(collidingAliases, alias)
 		}
 	}
-	sort.Strings(collidingAliases)
+	slices.Sort(collidingAliases)
 
 	for _, alias := range collidingAliases {
 		grp := groups[alias]
@@ -197,8 +272,8 @@ func assignDeterministicAliases(sortedPrefixes []string) *typeAliasTable {
 		}
 		prefixToAlias[c.pkgPrefix] = c.alias
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Alias < entries[j].Alias
+	slices.SortFunc(entries, func(a, b typeAliasEntry) int {
+		return cmp.Compare(a.Alias, b.Alias)
 	})
 
 	return &typeAliasTable{
@@ -330,708 +405,4 @@ func isDottedProtoIdent(s string) bool {
 		}
 	}
 	return true
-}
-
-// --- Pre-CST IR Walker (mirrors emit_cst.go label emission 1:1) ---
-
-type typeAliasCollector struct {
-	reg    *schema.SchemaRegistry
-	counts map[string]int
-	maxLen map[string]int
-}
-
-func (c *typeAliasCollector) record(raw string, allowDomain bool) {
-	if pkgPrefix, _, ok := splitTypeLabel(raw, c.reg, allowDomain); ok {
-		c.counts[pkgPrefix]++
-		if len(raw) > c.maxLen[pkgPrefix] {
-			c.maxLen[pkgPrefix] = len(raw)
-		}
-	}
-}
-
-func (c *typeAliasCollector) walkDocument(doc *ir.IRDocument) {
-	if doc == nil {
-		return
-	}
-	if doc.Bootstrap != nil {
-		c.walkBootstrap(doc.Bootstrap)
-	}
-	for _, res := range doc.Resources {
-		if res != nil {
-			c.walkResource(res)
-		}
-	}
-}
-
-func (c *typeAliasCollector) walkPassthrough(pt ir.Passthrough) {
-	for _, fe := range pt.ExtraFields {
-		c.walkValue(fe.Value)
-	}
-	for _, fe := range pt.RawFields {
-		c.walkValue(fe.Value)
-	}
-}
-
-func (c *typeAliasCollector) walkTypedBlock(tm *ir.TypedMessage) {
-	if tm == nil {
-		return
-	}
-	c.record(tm.TypeURL, true)
-	c.walkTypedMessageBody(tm)
-}
-
-func (c *typeAliasCollector) walkTypedMessageBody(tm *ir.TypedMessage) {
-	if tm == nil {
-		return
-	}
-	for _, fe := range tm.Fields {
-		c.walkValue(fe.Value)
-	}
-	c.walkPassthrough(tm.Passthrough)
-}
-
-func (c *typeAliasCollector) walkRawExtension(ext *ir.RawExtension) {
-	if ext == nil {
-		return
-	}
-	c.record(ext.TypeURL, true)
-	if ext.Encoding != ir.EncodingWireBytes {
-		for _, fe := range ext.JSONFields {
-			c.walkValue(fe.Value)
-		}
-	}
-}
-
-func (c *typeAliasCollector) walkValue(val ir.Value) {
-	switch v := val.(type) {
-	case *ir.SDSRefValue:
-		c.walkSDSRef(v)
-	case *ir.ListValue:
-		if v == nil {
-			return
-		}
-		for _, el := range v.Elements {
-			c.walkValue(el)
-		}
-	case *ir.ObjectValue:
-		if v == nil {
-			return
-		}
-		for _, fe := range v.Entries {
-			c.walkValue(fe.Value)
-		}
-	case *ir.TypedMessageValue:
-		if v != nil && v.Message != nil {
-			c.walkTypedBlock(v.Message)
-		}
-	case *ir.RawExtensionValue:
-		if v != nil && v.Extension != nil {
-			c.walkRawExtension(v.Extension)
-		}
-	}
-}
-
-func (c *typeAliasCollector) walkSDSRef(ref *ir.SDSRefValue) {
-	if ref != nil && ref.SDSConfig != nil {
-		c.walkTypedBlock(ref.SDSConfig)
-	}
-}
-
-func (c *typeAliasCollector) walkDataSourceItem(ds *ir.DataSource) {
-	if ds == nil || !ds.UseBlockForm {
-		return
-	}
-	if ds.WatchedDirectory != nil {
-		c.walkTypedMessageBody(ds.WatchedDirectory)
-	}
-	c.walkPassthrough(ds.Passthrough)
-}
-
-func (c *typeAliasCollector) walkAddressItem(addr *ir.AddressSpec) {
-	if addr == nil {
-		return
-	}
-	if _, ok := formatAddressShorthand(addr); ok {
-		return
-	}
-	c.walkPassthrough(addr.Passthrough)
-}
-
-func (c *typeAliasCollector) walkHeaderMutations(hm *ir.HeaderMutationsSpec) {
-	if hm == nil {
-		return
-	}
-	if !(hm.UseShorthand && len(hm.Options) > 0) {
-		for _, opt := range hm.Options {
-			if opt != nil {
-				c.walkPassthrough(opt.Passthrough)
-			}
-		}
-	}
-	c.walkPassthrough(hm.Passthrough)
-}
-
-func (c *typeAliasCollector) walkTypedPerFilterConfig(exts []*ir.NamedExtension) {
-	for _, ext := range exts {
-		if ext == nil {
-			continue
-		}
-		if ext.Typed != nil {
-			c.walkTypedBlock(ext.Typed)
-		} else if ext.Raw != nil {
-			c.walkRawExtension(ext.Raw)
-		}
-	}
-}
-
-func (c *typeAliasCollector) walkBootstrap(bn *ir.BootstrapNode) {
-	if bn.Node != nil {
-		if bn.Node.Locality != nil {
-			c.walkPassthrough(bn.Node.Locality.Passthrough)
-		}
-		if bn.Node.Metadata != nil {
-			c.walkValue(bn.Node.Metadata)
-		}
-		c.walkPassthrough(bn.Node.Passthrough)
-	}
-	if bn.Admin != nil {
-		c.walkAddressItem(bn.Admin.Address)
-		for _, al := range bn.Admin.AccessLogs {
-			c.walkAccessLog(al)
-		}
-		c.walkPassthrough(bn.Admin.Passthrough)
-	}
-	if bn.DynamicResources != nil {
-		c.walkTypedMessageBody(bn.DynamicResources.LDSConfig)
-		c.walkTypedMessageBody(bn.DynamicResources.CDSConfig)
-		c.walkTypedMessageBody(bn.DynamicResources.ADSConfig)
-		c.walkPassthrough(bn.DynamicResources.Passthrough)
-	}
-	if bn.LayeredRuntime != nil {
-		c.walkTypedMessageBody(bn.LayeredRuntime)
-	}
-	for _, sink := range bn.StatsSinks {
-		if sink == nil {
-			continue
-		}
-		if sink.Typed != nil {
-			c.walkTypedBlock(sink.Typed)
-		} else if sink.Raw != nil {
-			c.walkRawExtension(sink.Raw)
-		}
-		c.walkPassthrough(sink.Passthrough)
-	}
-	for _, ext := range bn.BootstrapExtensions {
-		if ext == nil {
-			continue
-		}
-		if ext.Typed != nil {
-			c.walkTypedBlock(ext.Typed)
-		} else if ext.Raw != nil {
-			c.walkRawExtension(ext.Raw)
-		}
-		c.walkPassthrough(ext.Passthrough)
-	}
-	if bn.OverloadManager != nil {
-		c.walkTypedMessageBody(bn.OverloadManager)
-	}
-	c.walkPassthrough(bn.Passthrough)
-}
-
-func (c *typeAliasCollector) walkResource(res *ir.ResourceNode) {
-	switch res.Kind {
-	case ir.KindListener:
-		if spec, ok := res.Spec.(*ir.ListenerSpec); ok && spec != nil {
-			c.walkListener(spec)
-		}
-	case ir.KindRouteConfig:
-		if spec, ok := res.Spec.(*ir.RouteConfigSpec); ok && spec != nil {
-			c.walkRouteConfig(spec)
-		}
-	case ir.KindCluster:
-		if spec, ok := res.Spec.(*ir.ClusterSpec); ok && spec != nil {
-			c.walkCluster(spec)
-		}
-	case ir.KindEndpoints:
-		if spec, ok := res.Spec.(*ir.EndpointsSpec); ok && spec != nil {
-			c.walkEndpoints(spec)
-		}
-	case ir.KindSecret:
-		if spec, ok := res.Spec.(*ir.SecretSpec); ok && spec != nil {
-			c.walkSecret(spec)
-		}
-	case ir.KindTypedResource:
-		if tm, ok := res.Spec.(*ir.TypedMessage); ok && tm != nil {
-			c.walkTypedBlock(tm)
-		}
-	}
-}
-
-func (c *typeAliasCollector) walkListener(l *ir.ListenerSpec) {
-	c.walkAddressItem(l.Address)
-	for _, aa := range l.AdditionalAddresses {
-		c.walkAddressItem(aa)
-	}
-	if l.InternalListener != nil {
-		c.walkPassthrough(l.InternalListener.Passthrough)
-	}
-	for _, al := range l.AccessLogs {
-		c.walkAccessLog(al)
-	}
-	for _, lf := range l.ListenerFilters {
-		c.walkListenerFilter(lf)
-	}
-	for _, fc := range l.FilterChains {
-		c.walkFilterChain(fc)
-	}
-	if l.DefaultFilterChain != nil {
-		c.walkFilterChain(l.DefaultFilterChain)
-	}
-	c.walkPassthrough(l.Passthrough)
-}
-
-func (c *typeAliasCollector) walkListenerFilter(lf *ir.ListenerFilterSpec) {
-	if lf == nil {
-		return
-	}
-	if lf.Typed != nil {
-		if lf.ShortName != "" {
-			c.walkTypedMessageBody(lf.Typed)
-		} else {
-			c.walkTypedBlock(lf.Typed)
-		}
-	} else if lf.Raw != nil {
-		c.walkRawExtension(lf.Raw)
-	}
-	if lf.FilterDisabled != nil {
-		c.walkTypedMessageBody(lf.FilterDisabled)
-	}
-	c.walkPassthrough(lf.Passthrough)
-}
-
-func (c *typeAliasCollector) walkFilterChain(fc *ir.FilterChainSpec) {
-	if fc == nil {
-		return
-	}
-	if fc.Match != nil {
-		for _, cr := range fc.Match.PrefixRanges {
-			if cr != nil {
-				c.walkPassthrough(cr.Passthrough)
-			}
-		}
-		for _, cr := range fc.Match.SourcePrefixRanges {
-			if cr != nil {
-				c.walkPassthrough(cr.Passthrough)
-			}
-		}
-		c.walkPassthrough(fc.Match.Passthrough)
-	}
-	if fc.TransportSocket != nil {
-		c.walkTransportSocket(fc.TransportSocket)
-	}
-	for _, nf := range fc.Filters {
-		c.walkNetworkFilter(nf)
-	}
-	c.walkPassthrough(fc.Passthrough)
-}
-
-func (c *typeAliasCollector) walkTransportSocket(ts *ir.TransportSocketSpec) {
-	if ts == nil {
-		return
-	}
-	if ts.TLS != nil {
-		c.walkTlsContext(ts.TLS)
-		return
-	}
-	if ts.Typed != nil {
-		c.walkTypedBlock(ts.Typed)
-	} else if ts.Raw != nil {
-		c.walkRawExtension(ts.Raw)
-	}
-	c.walkPassthrough(ts.Passthrough)
-}
-
-func (c *typeAliasCollector) walkTlsContext(tc *ir.TlsContextSpec) {
-	if tc == nil {
-		return
-	}
-	for _, cert := range tc.Certificates {
-		c.walkTlsCertificate(cert)
-	}
-	for _, ref := range tc.CertificateSDS {
-		c.walkSDSRef(ref)
-	}
-	if tc.Validation != nil {
-		c.walkValidationContext(tc.Validation)
-	}
-	c.walkSDSRef(tc.ValidationSDS)
-	if tc.CombinedValidation != nil {
-		if tc.CombinedValidation.DefaultValidation != nil {
-			c.walkValidationContext(tc.CombinedValidation.DefaultValidation)
-		}
-		c.walkSDSRef(tc.CombinedValidation.ValidationSDS)
-		c.walkPassthrough(tc.CombinedValidation.Passthrough)
-	}
-	c.walkPassthrough(tc.Passthrough)
-}
-
-func (c *typeAliasCollector) walkTlsCertificate(cert *ir.TlsCertificateSpec) {
-	if cert == nil {
-		return
-	}
-	c.walkDataSourceItem(cert.Chain)
-	c.walkDataSourceItem(cert.PrivateKey)
-	c.walkDataSourceItem(cert.Password)
-	c.walkDataSourceItem(cert.OCSPStaple)
-	if cert.WatchedDirectory != nil {
-		c.walkTypedMessageBody(cert.WatchedDirectory)
-	}
-	c.walkPassthrough(cert.Passthrough)
-}
-
-func (c *typeAliasCollector) walkValidationContext(vc *ir.ValidationContextSpec) {
-	if vc == nil {
-		return
-	}
-	c.walkDataSourceItem(vc.TrustedCA)
-	c.walkDataSourceItem(vc.CRL)
-	for _, san := range vc.MatchTypedSubjectAltNames {
-		c.walkTypedMessageBody(san)
-	}
-	if vc.WatchedDirectory != nil {
-		c.walkTypedMessageBody(vc.WatchedDirectory)
-	}
-	c.walkPassthrough(vc.Passthrough)
-}
-
-func (c *typeAliasCollector) walkNetworkFilter(nf *ir.NetworkFilterSpec) {
-	if nf == nil {
-		return
-	}
-	switch nf.Kind {
-	case ir.NetworkFilterHCM:
-		if nf.HCM != nil {
-			c.walkHCM(nf.HCM)
-			return
-		}
-	case ir.NetworkFilterTcpProxy:
-		if nf.TcpProxy != nil {
-			c.walkTcpProxy(nf.TcpProxy)
-			return
-		}
-	}
-	if nf.Typed != nil {
-		c.walkTypedBlock(nf.Typed)
-	} else if nf.Raw != nil {
-		c.walkRawExtension(nf.Raw)
-	}
-	c.walkPassthrough(nf.Passthrough)
-}
-
-func (c *typeAliasCollector) walkHCM(hcm *ir.HttpConnectionManagerSpec) {
-	for _, al := range hcm.AccessLogs {
-		c.walkAccessLog(al)
-	}
-	if hcm.RouteConfig != nil {
-		c.walkRouteConfig(hcm.RouteConfig)
-	}
-	if hcm.RDS != nil {
-		c.walkTypedMessageBody(hcm.RDS.ConfigSource)
-		c.walkPassthrough(hcm.RDS.Passthrough)
-	}
-	for _, hf := range hcm.HttpFilters {
-		c.walkHttpFilter(hf)
-	}
-	for _, uc := range hcm.UpgradeConfigs {
-		if uc == nil {
-			continue
-		}
-		for _, hf := range uc.Filters {
-			c.walkHttpFilter(hf)
-		}
-		c.walkPassthrough(uc.Passthrough)
-	}
-	if hcm.CommonHttpProtocolOptions != nil {
-		c.walkTypedMessageBody(hcm.CommonHttpProtocolOptions)
-	}
-	if hcm.Http2 != nil {
-		c.walkPassthrough(hcm.Http2.Passthrough)
-	}
-	if hcm.Tracing != nil {
-		if hcm.Tracing.Provider != nil {
-			if hcm.Tracing.Provider.Typed != nil {
-				c.walkTypedBlock(hcm.Tracing.Provider.Typed)
-			} else if hcm.Tracing.Provider.Raw != nil {
-				c.walkRawExtension(hcm.Tracing.Provider.Raw)
-			}
-			c.walkPassthrough(hcm.Tracing.Provider.Passthrough)
-		}
-		c.walkPassthrough(hcm.Tracing.Passthrough)
-	}
-	c.walkPassthrough(hcm.Passthrough)
-}
-
-func (c *typeAliasCollector) walkAccessLog(al *ir.AccessLogSpec) {
-	if al == nil {
-		return
-	}
-	if al.LogFormat != nil {
-		c.walkTypedMessageBody(al.LogFormat)
-	}
-	if al.Typed != nil {
-		c.walkTypedBlock(al.Typed)
-	} else if al.Raw != nil {
-		c.walkRawExtension(al.Raw)
-	}
-	if al.Filter != nil {
-		c.walkTypedMessageBody(al.Filter)
-	}
-	c.walkPassthrough(al.Passthrough)
-}
-
-func (c *typeAliasCollector) walkHttpFilter(hf *ir.HttpFilterSpec) {
-	if hf == nil {
-		return
-	}
-	if hf.ShortName != "" {
-		if hf.Typed != nil {
-			c.walkTypedMessageBody(hf.Typed)
-		}
-		c.walkPassthrough(hf.Passthrough)
-		return
-	}
-	if hf.Typed != nil {
-		c.walkTypedBlock(hf.Typed)
-	} else if hf.Raw != nil {
-		c.walkRawExtension(hf.Raw)
-	}
-	c.walkPassthrough(hf.Passthrough)
-}
-
-func (c *typeAliasCollector) walkTcpProxy(tp *ir.TcpProxySpec) {
-	for _, wc := range tp.WeightedClusters {
-		c.walkWeightedCluster(wc)
-	}
-	for _, al := range tp.AccessLogs {
-		c.walkAccessLog(al)
-	}
-	if tp.TunnelingConfig != nil {
-		c.walkHeaderMutations(tp.TunnelingConfig.HeadersToAdd)
-		c.walkPassthrough(tp.TunnelingConfig.Passthrough)
-	}
-	c.walkPassthrough(tp.Passthrough)
-}
-
-func (c *typeAliasCollector) walkRouteConfig(rc *ir.RouteConfigSpec) {
-	for _, vh := range rc.VirtualHosts {
-		c.walkVirtualHost(vh)
-	}
-	c.walkHeaderMutations(rc.RequestHeaders)
-	c.walkHeaderMutations(rc.ResponseHeaders)
-	c.walkPassthrough(rc.Passthrough)
-}
-
-func (c *typeAliasCollector) walkVirtualHost(vh *ir.VirtualHostSpec) {
-	if vh == nil {
-		return
-	}
-	for _, r := range vh.Routes {
-		c.walkRoute(r)
-	}
-	c.walkHeaderMutations(vh.RequestHeaders)
-	c.walkHeaderMutations(vh.ResponseHeaders)
-	if vh.RetryPolicy != nil {
-		c.walkPassthrough(vh.RetryPolicy.Passthrough)
-	}
-	c.walkTypedPerFilterConfig(vh.TypedPerFilterConfig)
-	c.walkPassthrough(vh.Passthrough)
-}
-
-func (c *typeAliasCollector) walkRoute(r *ir.RouteSpec) {
-	if r == nil {
-		return
-	}
-	if r.Match != nil {
-		if r.Match.PathKind == ir.PathMatchConnectMatcher && r.Match.ConnectMatcher != nil {
-			c.walkPassthrough(r.Match.ConnectMatcher.Passthrough)
-		}
-		for _, h := range r.Match.Headers {
-			c.walkTypedMessageBody(h)
-		}
-		for _, qp := range r.Match.QueryParams {
-			c.walkTypedMessageBody(qp)
-		}
-		if r.Match.Grpc != nil {
-			c.walkPassthrough(r.Match.Grpc.Passthrough)
-		}
-		c.walkPassthrough(r.Match.Passthrough)
-	}
-	switch r.ActionKind {
-	case ir.RouteActionForward:
-		if r.Forward != nil {
-			for _, wc := range r.Forward.WeightedClusters {
-				c.walkWeightedCluster(wc)
-			}
-			if r.Forward.RetryPolicy != nil {
-				c.walkPassthrough(r.Forward.RetryPolicy.Passthrough)
-			}
-			for _, uc := range r.Forward.UpgradeConfigs {
-				if uc == nil {
-					continue
-				}
-				if uc.ConnectConfig != nil {
-					c.walkPassthrough(uc.ConnectConfig.Passthrough)
-				}
-				c.walkPassthrough(uc.Passthrough)
-			}
-			c.walkPassthrough(r.Forward.Passthrough)
-		}
-	case ir.RouteActionRedirect:
-		if r.Redirect != nil {
-			c.walkPassthrough(r.Redirect.Passthrough)
-		}
-	case ir.RouteActionDirectResponse:
-		if r.DirectResponse != nil {
-			c.walkDataSourceItem(r.DirectResponse.Body)
-			c.walkPassthrough(r.DirectResponse.Passthrough)
-		}
-	}
-	c.walkHeaderMutations(r.RequestHeaders)
-	c.walkHeaderMutations(r.ResponseHeaders)
-	c.walkTypedPerFilterConfig(r.TypedPerFilterConfig)
-	if r.Metadata != nil {
-		c.walkValue(r.Metadata)
-	}
-	c.walkPassthrough(r.Passthrough)
-}
-
-func (c *typeAliasCollector) walkWeightedCluster(wc *ir.WeightedClusterSpec) {
-	if wc == nil {
-		return
-	}
-	c.walkHeaderMutations(wc.RequestHeaders)
-	c.walkHeaderMutations(wc.ResponseHeaders)
-	c.walkTypedPerFilterConfig(wc.TypedPerFilterConfig)
-	c.walkPassthrough(wc.Passthrough)
-}
-
-func (c *typeAliasCollector) walkCluster(cl *ir.ClusterSpec) {
-	if cl.CustomClusterType != nil {
-		c.walkTypedMessageBody(cl.CustomClusterType)
-	}
-	if cl.CircuitBreakers != nil {
-		for _, th := range cl.CircuitBreakers.Thresholds {
-			if th != nil {
-				c.walkPassthrough(th.Passthrough)
-			}
-		}
-		c.walkPassthrough(cl.CircuitBreakers.Passthrough)
-	}
-	if cl.OutlierDetection != nil {
-		c.walkPassthrough(cl.OutlierDetection.Passthrough)
-	}
-	for _, hc := range cl.HealthChecks {
-		if hc == nil {
-			continue
-		}
-		switch hc.Kind {
-		case ir.HealthCheckHTTP:
-			if hc.HTTP != nil {
-				for _, r := range hc.HTTP.ExpectedStatuses {
-					if r != nil {
-						c.walkPassthrough(r.Passthrough)
-					}
-				}
-				c.walkPassthrough(hc.HTTP.Passthrough)
-			}
-		case ir.HealthCheckTCP:
-			if hc.TCP != nil {
-				if hc.TCP.Send != nil {
-					c.walkPassthrough(hc.TCP.Send.Passthrough)
-				}
-				for _, r := range hc.TCP.Receive {
-					if r != nil {
-						c.walkPassthrough(r.Passthrough)
-					}
-				}
-				c.walkPassthrough(hc.TCP.Passthrough)
-			}
-		case ir.HealthCheckGRPC:
-			if hc.GRPC != nil {
-				c.walkPassthrough(hc.GRPC.Passthrough)
-			}
-		case ir.HealthCheckCustom:
-			if hc.Custom != nil {
-				c.walkTypedMessageBody(hc.Custom)
-			}
-		}
-		c.walkPassthrough(hc.Passthrough)
-	}
-	if cl.TransportSocket != nil {
-		c.walkTransportSocket(cl.TransportSocket)
-	}
-	if cl.Endpoints != nil {
-		c.walkEndpoints(cl.Endpoints)
-	}
-	if cl.EDS != nil {
-		c.walkTypedMessageBody(cl.EDS.EDSConfig)
-		c.walkPassthrough(cl.EDS.Passthrough)
-	}
-	if cl.Http2 != nil {
-		c.walkPassthrough(cl.Http2.Passthrough)
-	}
-	if cl.UpstreamProtocolOptions != nil {
-		c.walkTypedMessageBody(cl.UpstreamProtocolOptions)
-	}
-	for _, po := range cl.ProtocolOptions {
-		if po == nil {
-			continue
-		}
-		c.record(po.Key, false)
-		if po.Typed != nil {
-			c.walkTypedBlock(po.Typed)
-		} else if po.Raw != nil {
-			c.walkRawExtension(po.Raw)
-		}
-	}
-	c.walkPassthrough(cl.Passthrough)
-}
-
-func (c *typeAliasCollector) walkEndpoints(ep *ir.EndpointsSpec) {
-	for _, loc := range ep.Localities {
-		if loc == nil {
-			continue
-		}
-		for _, e := range loc.Endpoints {
-			if e == nil {
-				continue
-			}
-			c.walkAddressItem(e.Address)
-			if e.Metadata != nil {
-				c.walkValue(e.Metadata)
-			}
-			c.walkPassthrough(e.Passthrough)
-		}
-		c.walkPassthrough(loc.Passthrough)
-	}
-	if ep.Policy != nil {
-		c.walkTypedMessageBody(ep.Policy)
-	}
-	c.walkPassthrough(ep.Passthrough)
-}
-
-func (c *typeAliasCollector) walkSecret(s *ir.SecretSpec) {
-	switch s.Kind {
-	case ir.SecretTlsCertificate:
-		c.walkTlsCertificate(s.TlsCertificate)
-	case ir.SecretValidationContext:
-		c.walkValidationContext(s.ValidationContext)
-	case ir.SecretSessionTicketKeys:
-		for _, k := range s.SessionTicketKeys {
-			c.walkDataSourceItem(k)
-		}
-	case ir.SecretGenericSecret:
-		c.walkDataSourceItem(s.GenericSecret)
-	}
-	c.walkPassthrough(s.Passthrough)
 }

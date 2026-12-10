@@ -15,40 +15,38 @@ import (
 	"github.com/envoy-little-lang/ell/internal/envoyio"
 )
 
-// DiagnosticRenderer formats diagnostics to w using optional loaded source
+// diagnosticRenderer formats diagnostics to w using optional loaded source
 // buffers for snippet display.
-type DiagnosticRenderer interface {
+type diagnosticRenderer interface {
 	Render(w io.Writer, diags []diag.Diagnostic, sources map[string][]byte) error
 }
 
-// NewDiagnosticRenderer constructs a text, JSON, or SARIF v2.1.0 diagnostic
-// renderer.
-func NewDiagnosticRenderer(format DiagFormat, color ColorMode, isTTY bool, env func(string) string, build BuildInfo) (DiagnosticRenderer, error) {
+func newDiagnosticRenderer(format diagFormat, color colorMode, isTTY bool, env func(string) string, build BuildInfo) (diagnosticRenderer, error) {
 	if env == nil {
 		env = func(string) string { return "" }
 	}
 	if build.Version == "" {
-		build = DefaultBuildInfo()
+		build = defaultBuildInfo()
 	}
 
 	switch format {
-	case "", DiagFormatText:
+	case "", diagFormatText:
 		useColor := shouldUseColor(color, isTTY, env)
 		return &textRenderer{useColor: useColor}, nil
-	case DiagFormatJSON:
+	case diagFormatJSON:
 		return &jsonRenderer{}, nil
-	case DiagFormatSARIF:
+	case diagFormatSARIF:
 		return &sarifRenderer{build: build}, nil
 	default:
 		return nil, fmt.Errorf("unsupported diagnostic format %q", format)
 	}
 }
 
-func shouldUseColor(mode ColorMode, isTTY bool, env func(string) string) bool {
+func shouldUseColor(mode colorMode, isTTY bool, env func(string) string) bool {
 	switch mode {
-	case ColorAlways:
+	case colorAlways:
 		return true
-	case ColorNever:
+	case colorNever:
 		return false
 	default:
 		if !isTTY {

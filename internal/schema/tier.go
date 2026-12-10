@@ -1,8 +1,11 @@
 package schema
 
 import (
+	"slices"
 	"sort"
 	"strings"
+
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // SupportTier classifies every protobuf message type URL under the ADR-003
@@ -39,6 +42,18 @@ type TypeInfo struct {
 }
 
 const typeURLPrefix = "type.googleapis.com/"
+
+// Canonical Envoy v3 top-level resource protobuf full names.
+const (
+	BootstrapFullName   = "envoy.config.bootstrap.v3.Bootstrap"
+	ListenerFullName    = "envoy.config.listener.v3.Listener"
+	RouteConfigFullName = "envoy.config.route.v3.RouteConfiguration"
+	ClusterFullName     = "envoy.config.cluster.v3.Cluster"
+	EndpointsFullName   = "envoy.config.endpoint.v3.ClusterLoadAssignment"
+	SecretFullName      = "envoy.extensions.transport_sockets.tls.v3.Secret"
+	ScopedRouteFullName = "envoy.config.route.v3.ScopedRouteConfiguration"
+	ConfigDumpFullName  = "envoy.admin.v3.ConfigDump"
+)
 
 // tier1FullNames is the curated set of Envoy v3 protobuf full names classified
 // as Tier1Sugared per Component 2 Proposal §2.3.2.
@@ -84,18 +99,25 @@ var explicitTier2TypedStructs = map[string]struct{}{
 	"udpa.type.v1.TypedStruct": {},
 }
 
+// ExtensionCategory classifies canonical Envoy v3 extensions in canonicalExtensionTable.
+type ExtensionCategory uint8
+
+const (
+	ExtOther ExtensionCategory = iota
+	ExtListenerFilter
+	ExtNetworkFilter
+	ExtHTTPFilter
+	ExtAccessLogger
+	ExtTransportSocket
+)
+
 // ExtensionMapping records a bidirectional mapping between an ELL short name,
 // canonical Envoy v3 extension name, and protobuf full name.
 type ExtensionMapping struct {
 	ShortName     string
 	CanonicalName string
 	FullName      string
-}
-
-type extensionMapping struct {
-	shortName     string
-	canonicalName string
-	fullName      string
+	Category      ExtensionCategory
 }
 
 // Tier1FullNames returns the sorted list of canonical Envoy v3 protobuf full
@@ -111,12 +133,27 @@ func Tier1FullNames() []string {
 
 // CanonicalExtensions returns a copy of the canonical extension mapping table.
 func CanonicalExtensions() []ExtensionMapping {
-	out := make([]ExtensionMapping, len(canonicalExtensionTable))
-	for i, m := range canonicalExtensionTable {
-		out[i] = ExtensionMapping{
-			ShortName:     m.shortName,
-			CanonicalName: m.canonicalName,
-			FullName:      m.fullName,
+	return slices.Clone(canonicalExtensionTable)
+}
+
+// ExtensionsByCategory returns all canonical extensions matching cat.
+func ExtensionsByCategory(cat ExtensionCategory) []ExtensionMapping {
+	var out []ExtensionMapping
+	for _, m := range canonicalExtensionTable {
+		if m.Category == cat {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// Tier1ExtensionsByCategory returns all extensions matching cat that have an
+// ELL Tier-1 short name.
+func Tier1ExtensionsByCategory(cat ExtensionCategory) []ExtensionMapping {
+	var out []ExtensionMapping
+	for _, m := range canonicalExtensionTable {
+		if m.Category == cat && m.ShortName != "" {
+			out = append(out, m)
 		}
 	}
 	return out
@@ -125,93 +162,93 @@ func CanonicalExtensions() []ExtensionMapping {
 // canonicalExtensionTable is the single source of truth for bidirectional
 // mapping between ELL short names, canonical Envoy v3 extension names, and
 // protobuf type URLs (§2.3.3).
-var canonicalExtensionTable = []extensionMapping{
+var canonicalExtensionTable = []ExtensionMapping{
 	// Listener filters (Tier 1)
-	{shortName: "tls_inspector", canonicalName: "envoy.filters.listener.tls_inspector", fullName: "envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector"},
-	{shortName: "http_inspector", canonicalName: "envoy.filters.listener.http_inspector", fullName: "envoy.extensions.filters.listener.http_inspector.v3.HttpInspector"},
-	{shortName: "proxy_protocol", canonicalName: "envoy.filters.listener.proxy_protocol", fullName: "envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol"},
+	{ShortName: "tls_inspector", CanonicalName: "envoy.filters.listener.tls_inspector", FullName: "envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector", Category: ExtListenerFilter},
+	{ShortName: "http_inspector", CanonicalName: "envoy.filters.listener.http_inspector", FullName: "envoy.extensions.filters.listener.http_inspector.v3.HttpInspector", Category: ExtListenerFilter},
+	{ShortName: "proxy_protocol", CanonicalName: "envoy.filters.listener.proxy_protocol", FullName: "envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol", Category: ExtListenerFilter},
 
 	// Network filters (Tier 1)
-	{shortName: "http_connection_manager", canonicalName: "envoy.filters.network.http_connection_manager", fullName: "envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager"},
-	{shortName: "tcp_proxy", canonicalName: "envoy.filters.network.tcp_proxy", fullName: "envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy"},
+	{ShortName: "http_connection_manager", CanonicalName: "envoy.filters.network.http_connection_manager", FullName: "envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager", Category: ExtNetworkFilter},
+	{ShortName: "tcp_proxy", CanonicalName: "envoy.filters.network.tcp_proxy", FullName: "envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy", Category: ExtNetworkFilter},
 
 	// HTTP filters (11 Tier 1)
-	{shortName: "router", canonicalName: "envoy.filters.http.router", fullName: "envoy.extensions.filters.http.router.v3.Router"},
-	{shortName: "cors", canonicalName: "envoy.filters.http.cors", fullName: "envoy.extensions.filters.http.cors.v3.Cors"},
-	{shortName: "rbac", canonicalName: "envoy.filters.http.rbac", fullName: "envoy.extensions.filters.http.rbac.v3.RBAC"},
-	{shortName: "ext_authz", canonicalName: "envoy.filters.http.ext_authz", fullName: "envoy.extensions.filters.http.ext_authz.v3.ExtAuthz"},
-	{shortName: "jwt_authn", canonicalName: "envoy.filters.http.jwt_authn", fullName: "envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication"},
-	{shortName: "local_ratelimit", canonicalName: "envoy.filters.http.local_ratelimit", fullName: "envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit"},
-	{shortName: "lua", canonicalName: "envoy.filters.http.lua", fullName: "envoy.extensions.filters.http.lua.v3.Lua"},
-	{shortName: "compressor", canonicalName: "envoy.filters.http.compressor", fullName: "envoy.extensions.filters.http.compressor.v3.Compressor"},
-	{shortName: "fault", canonicalName: "envoy.filters.http.fault", fullName: "envoy.extensions.filters.http.fault.v3.HTTPFault"},
-	{shortName: "health_check", canonicalName: "envoy.filters.http.health_check", fullName: "envoy.extensions.filters.http.health_check.v3.HealthCheck"},
-	{shortName: "grpc_web", canonicalName: "envoy.filters.http.grpc_web", fullName: "envoy.extensions.filters.http.grpc_web.v3.GrpcWeb"},
+	{ShortName: "router", CanonicalName: "envoy.filters.http.router", FullName: "envoy.extensions.filters.http.router.v3.Router", Category: ExtHTTPFilter},
+	{ShortName: "cors", CanonicalName: "envoy.filters.http.cors", FullName: "envoy.extensions.filters.http.cors.v3.Cors", Category: ExtHTTPFilter},
+	{ShortName: "rbac", CanonicalName: "envoy.filters.http.rbac", FullName: "envoy.extensions.filters.http.rbac.v3.RBAC", Category: ExtHTTPFilter},
+	{ShortName: "ext_authz", CanonicalName: "envoy.filters.http.ext_authz", FullName: "envoy.extensions.filters.http.ext_authz.v3.ExtAuthz", Category: ExtHTTPFilter},
+	{ShortName: "jwt_authn", CanonicalName: "envoy.filters.http.jwt_authn", FullName: "envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication", Category: ExtHTTPFilter},
+	{ShortName: "local_ratelimit", CanonicalName: "envoy.filters.http.local_ratelimit", FullName: "envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit", Category: ExtHTTPFilter},
+	{ShortName: "lua", CanonicalName: "envoy.filters.http.lua", FullName: "envoy.extensions.filters.http.lua.v3.Lua", Category: ExtHTTPFilter},
+	{ShortName: "compressor", CanonicalName: "envoy.filters.http.compressor", FullName: "envoy.extensions.filters.http.compressor.v3.Compressor", Category: ExtHTTPFilter},
+	{ShortName: "fault", CanonicalName: "envoy.filters.http.fault", FullName: "envoy.extensions.filters.http.fault.v3.HTTPFault", Category: ExtHTTPFilter},
+	{ShortName: "health_check", CanonicalName: "envoy.filters.http.health_check", FullName: "envoy.extensions.filters.http.health_check.v3.HealthCheck", Category: ExtHTTPFilter},
+	{ShortName: "grpc_web", CanonicalName: "envoy.filters.http.grpc_web", FullName: "envoy.extensions.filters.http.grpc_web.v3.GrpcWeb", Category: ExtHTTPFilter},
 
 	// Access loggers (Tier 1)
-	{shortName: "file", canonicalName: "envoy.access_loggers.file", fullName: "envoy.extensions.access_loggers.file.v3.FileAccessLog"},
-	{shortName: "stdout", canonicalName: "envoy.access_loggers.stdout", fullName: "envoy.extensions.access_loggers.stream.v3.StdoutAccessLog"},
-	{shortName: "stderr", canonicalName: "envoy.access_loggers.stderr", fullName: "envoy.extensions.access_loggers.stream.v3.StderrAccessLog"},
+	{ShortName: "file", CanonicalName: "envoy.access_loggers.file", FullName: "envoy.extensions.access_loggers.file.v3.FileAccessLog", Category: ExtAccessLogger},
+	{ShortName: "stdout", CanonicalName: "envoy.access_loggers.stdout", FullName: "envoy.extensions.access_loggers.stream.v3.StdoutAccessLog", Category: ExtAccessLogger},
+	{ShortName: "stderr", CanonicalName: "envoy.access_loggers.stderr", FullName: "envoy.extensions.access_loggers.stream.v3.StderrAccessLog", Category: ExtAccessLogger},
 
 	// Transport sockets (Tier 1 TLS + Tier 2 raw_buffer)
-	{shortName: "downstream_tls", canonicalName: "envoy.transport_sockets.tls", fullName: "envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext"},
-	{shortName: "upstream_tls", canonicalName: "envoy.transport_sockets.tls", fullName: "envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext"},
-	{shortName: "raw_buffer", canonicalName: "envoy.transport_sockets.raw_buffer", fullName: "envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer"},
+	{ShortName: "downstream_tls", CanonicalName: "envoy.transport_sockets.tls", FullName: "envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext", Category: ExtTransportSocket},
+	{ShortName: "upstream_tls", CanonicalName: "envoy.transport_sockets.tls", FullName: "envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext", Category: ExtTransportSocket},
+	{ShortName: "raw_buffer", CanonicalName: "envoy.transport_sockets.raw_buffer", FullName: "envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer", Category: ExtTransportSocket},
 
 	// Well-known Tier-2 Envoy extensions (no ELL short name; canonical Envoy v3 name lookup)
-	{canonicalName: "envoy.filters.http.buffer", fullName: "envoy.extensions.filters.http.buffer.v3.Buffer"},
-	{canonicalName: "envoy.filters.http.decompressor", fullName: "envoy.extensions.filters.http.decompressor.v3.Decompressor"},
-	{canonicalName: "envoy.filters.http.ratelimit", fullName: "envoy.extensions.filters.http.ratelimit.v3.RateLimit"},
-	{canonicalName: "envoy.filters.http.ext_proc", fullName: "envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor"},
-	{canonicalName: "envoy.filters.http.dynamic_forward_proxy", fullName: "envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig"},
-	{canonicalName: "envoy.filters.http.grpc_json_transcoder", fullName: "envoy.extensions.filters.http.grpc_json_transcoder.v3.GrpcJsonTranscoder"},
-	{canonicalName: "envoy.filters.http.grpc_stats", fullName: "envoy.extensions.filters.http.grpc_stats.v3.FilterConfig"},
-	{canonicalName: "envoy.filters.http.header_to_metadata", fullName: "envoy.extensions.filters.http.header_to_metadata.v3.Config"},
-	{canonicalName: "envoy.filters.http.header_mutation", fullName: "envoy.extensions.filters.http.header_mutation.v3.HeaderMutation"},
-	{canonicalName: "envoy.filters.http.ip_tagging", fullName: "envoy.extensions.filters.http.ip_tagging.v3.IPTagging"},
-	{canonicalName: "envoy.filters.http.oauth2", fullName: "envoy.extensions.filters.http.oauth2.v3.OAuth2"},
-	{canonicalName: "envoy.filters.http.basic_auth", fullName: "envoy.extensions.filters.http.basic_auth.v3.BasicAuth"},
-	{canonicalName: "envoy.filters.http.api_key_auth", fullName: "envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuth"},
-	{canonicalName: "envoy.filters.http.csrf", fullName: "envoy.extensions.filters.http.csrf.v3.CsrfPolicy"},
-	{canonicalName: "envoy.filters.http.tap", fullName: "envoy.extensions.filters.http.tap.v3.Tap"},
-	{canonicalName: "envoy.filters.http.wasm", fullName: "envoy.extensions.filters.http.wasm.v3.Wasm"},
-	{canonicalName: "envoy.filters.http.bandwidth_limit", fullName: "envoy.extensions.filters.http.bandwidth_limit.v3.BandwidthLimit"},
-	{canonicalName: "envoy.filters.http.admission_control", fullName: "envoy.extensions.filters.http.admission_control.v3.AdmissionControl"},
-	{canonicalName: "envoy.filters.http.adaptive_concurrency", fullName: "envoy.extensions.filters.http.adaptive_concurrency.v3.AdaptiveConcurrency"},
-	{canonicalName: "envoy.filters.http.custom_response", fullName: "envoy.extensions.filters.http.custom_response.v3.CustomResponse"},
-	{canonicalName: "envoy.filters.http.set_metadata", fullName: "envoy.extensions.filters.http.set_metadata.v3.Config"},
-	{canonicalName: "envoy.filters.http.stateful_session", fullName: "envoy.extensions.filters.http.stateful_session.v3.StatefulSession"},
-	{canonicalName: "envoy.filters.http.upstream_codec", fullName: "envoy.extensions.filters.http.upstream_codec.v3.UpstreamCodec"},
-	{canonicalName: "envoy.filters.http.composite", fullName: "envoy.extensions.filters.http.composite.v3.Composite"},
-	{canonicalName: "envoy.filters.network.direct_response", fullName: "envoy.extensions.filters.network.direct_response.v3.Config"},
-	{canonicalName: "envoy.filters.network.echo", fullName: "envoy.extensions.filters.network.echo.v3.Echo"},
-	{canonicalName: "envoy.filters.network.ext_authz", fullName: "envoy.extensions.filters.network.ext_authz.v3.ExtAuthz"},
-	{canonicalName: "envoy.filters.network.local_ratelimit", fullName: "envoy.extensions.filters.network.local_ratelimit.v3.LocalRateLimit"},
-	{canonicalName: "envoy.filters.network.ratelimit", fullName: "envoy.extensions.filters.network.ratelimit.v3.RateLimit"},
-	{canonicalName: "envoy.filters.network.rbac", fullName: "envoy.extensions.filters.network.rbac.v3.RBAC"},
-	{canonicalName: "envoy.filters.network.redis_proxy", fullName: "envoy.extensions.filters.network.redis_proxy.v3.RedisProxy"},
-	{canonicalName: "envoy.filters.network.sni_cluster", fullName: "envoy.extensions.filters.network.sni_cluster.v3.SniCluster"},
-	{canonicalName: "envoy.filters.network.sni_dynamic_forward_proxy", fullName: "envoy.extensions.filters.network.sni_dynamic_forward_proxy.v3.FilterConfig"},
-	{canonicalName: "envoy.filters.network.wasm", fullName: "envoy.extensions.filters.network.wasm.v3.Wasm"},
-	{canonicalName: "envoy.filters.network.connection_limit", fullName: "envoy.extensions.filters.network.connection_limit.v3.ConnectionLimit"},
-	{canonicalName: "envoy.filters.listener.original_dst", fullName: "envoy.extensions.filters.listener.original_dst.v3.OriginalDst"},
-	{canonicalName: "envoy.filters.listener.original_src", fullName: "envoy.extensions.filters.listener.original_src.v3.OriginalSrc"},
-	{canonicalName: "envoy.filters.listener.local_ratelimit", fullName: "envoy.extensions.filters.listener.local_ratelimit.v3.LocalRateLimit"},
-	{canonicalName: "envoy.access_loggers.http_grpc", fullName: "envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig"},
-	{canonicalName: "envoy.access_loggers.tcp_grpc", fullName: "envoy.extensions.access_loggers.grpc.v3.TcpGrpcAccessLogConfig"},
-	{canonicalName: "envoy.access_loggers.fluentd", fullName: "envoy.extensions.access_loggers.fluentd.v3.FluentdAccessLogConfig"},
-	{canonicalName: "envoy.access_loggers.wasm", fullName: "envoy.extensions.access_loggers.wasm.v3.WasmAccessLog"},
-	{canonicalName: "envoy.compression.gzip.compressor", fullName: "envoy.extensions.compression.gzip.compressor.v3.Gzip"},
-	{canonicalName: "envoy.compression.gzip.decompressor", fullName: "envoy.extensions.compression.gzip.decompressor.v3.Gzip"},
-	{canonicalName: "envoy.compression.brotli.compressor", fullName: "envoy.extensions.compression.brotli.compressor.v3.Brotli"},
-	{canonicalName: "envoy.compression.brotli.decompressor", fullName: "envoy.extensions.compression.brotli.decompressor.v3.Brotli"},
-	{canonicalName: "envoy.compression.zstd.compressor", fullName: "envoy.extensions.compression.zstd.compressor.v3.Zstd"},
-	{canonicalName: "envoy.compression.zstd.decompressor", fullName: "envoy.extensions.compression.zstd.decompressor.v3.Zstd"},
-	{canonicalName: "envoy.transport_sockets.upstream_proxy_protocol", fullName: "envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport"},
-	{canonicalName: "envoy.transport_sockets.quic", fullName: "envoy.extensions.transport_sockets.quic.v3.QuicDownstreamTransport"},
-	{canonicalName: "envoy.transport_sockets.starttls", fullName: "envoy.extensions.transport_sockets.starttls.v3.StartTlsConfig"},
-	{canonicalName: "envoy.transport_sockets.tap", fullName: "envoy.extensions.transport_sockets.tap.v3.Tap"},
-	{canonicalName: "envoy.extensions.upstreams.http.v3.HttpProtocolOptions", fullName: "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"},
+	{CanonicalName: "envoy.filters.http.buffer", FullName: "envoy.extensions.filters.http.buffer.v3.Buffer", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.decompressor", FullName: "envoy.extensions.filters.http.decompressor.v3.Decompressor", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.ratelimit", FullName: "envoy.extensions.filters.http.ratelimit.v3.RateLimit", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.ext_proc", FullName: "envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.dynamic_forward_proxy", FullName: "envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.grpc_json_transcoder", FullName: "envoy.extensions.filters.http.grpc_json_transcoder.v3.GrpcJsonTranscoder", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.grpc_stats", FullName: "envoy.extensions.filters.http.grpc_stats.v3.FilterConfig", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.header_to_metadata", FullName: "envoy.extensions.filters.http.header_to_metadata.v3.Config", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.header_mutation", FullName: "envoy.extensions.filters.http.header_mutation.v3.HeaderMutation", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.ip_tagging", FullName: "envoy.extensions.filters.http.ip_tagging.v3.IPTagging", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.oauth2", FullName: "envoy.extensions.filters.http.oauth2.v3.OAuth2", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.basic_auth", FullName: "envoy.extensions.filters.http.basic_auth.v3.BasicAuth", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.api_key_auth", FullName: "envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuth", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.csrf", FullName: "envoy.extensions.filters.http.csrf.v3.CsrfPolicy", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.tap", FullName: "envoy.extensions.filters.http.tap.v3.Tap", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.wasm", FullName: "envoy.extensions.filters.http.wasm.v3.Wasm", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.bandwidth_limit", FullName: "envoy.extensions.filters.http.bandwidth_limit.v3.BandwidthLimit", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.admission_control", FullName: "envoy.extensions.filters.http.admission_control.v3.AdmissionControl", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.adaptive_concurrency", FullName: "envoy.extensions.filters.http.adaptive_concurrency.v3.AdaptiveConcurrency", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.custom_response", FullName: "envoy.extensions.filters.http.custom_response.v3.CustomResponse", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.set_metadata", FullName: "envoy.extensions.filters.http.set_metadata.v3.Config", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.stateful_session", FullName: "envoy.extensions.filters.http.stateful_session.v3.StatefulSession", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.upstream_codec", FullName: "envoy.extensions.filters.http.upstream_codec.v3.UpstreamCodec", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.http.composite", FullName: "envoy.extensions.filters.http.composite.v3.Composite", Category: ExtHTTPFilter},
+	{CanonicalName: "envoy.filters.network.direct_response", FullName: "envoy.extensions.filters.network.direct_response.v3.Config", Category: ExtNetworkFilter},
+	{CanonicalName: "envoy.filters.network.echo", FullName: "envoy.extensions.filters.network.echo.v3.Echo", Category: ExtNetworkFilter},
+	{CanonicalName: "envoy.filters.network.ext_authz", FullName: "envoy.extensions.filters.network.ext_authz.v3.ExtAuthz", Category: ExtNetworkFilter},
+	{CanonicalName: "envoy.filters.network.local_ratelimit", FullName: "envoy.extensions.filters.network.local_ratelimit.v3.LocalRateLimit", Category: ExtNetworkFilter},
+	{CanonicalName: "envoy.filters.network.ratelimit", FullName: "envoy.extensions.filters.network.ratelimit.v3.RateLimit", Category: ExtNetworkFilter},
+	{CanonicalName: "envoy.filters.network.rbac", FullName: "envoy.extensions.filters.network.rbac.v3.RBAC", Category: ExtNetworkFilter},
+	{CanonicalName: "envoy.filters.network.redis_proxy", FullName: "envoy.extensions.filters.network.redis_proxy.v3.RedisProxy", Category: ExtNetworkFilter},
+	{CanonicalName: "envoy.filters.network.sni_cluster", FullName: "envoy.extensions.filters.network.sni_cluster.v3.SniCluster", Category: ExtNetworkFilter},
+	{CanonicalName: "envoy.filters.network.sni_dynamic_forward_proxy", FullName: "envoy.extensions.filters.network.sni_dynamic_forward_proxy.v3.FilterConfig", Category: ExtNetworkFilter},
+	{CanonicalName: "envoy.filters.network.wasm", FullName: "envoy.extensions.filters.network.wasm.v3.Wasm", Category: ExtNetworkFilter},
+	{CanonicalName: "envoy.filters.network.connection_limit", FullName: "envoy.extensions.filters.network.connection_limit.v3.ConnectionLimit", Category: ExtNetworkFilter},
+	{CanonicalName: "envoy.filters.listener.original_dst", FullName: "envoy.extensions.filters.listener.original_dst.v3.OriginalDst", Category: ExtListenerFilter},
+	{CanonicalName: "envoy.filters.listener.original_src", FullName: "envoy.extensions.filters.listener.original_src.v3.OriginalSrc", Category: ExtListenerFilter},
+	{CanonicalName: "envoy.filters.listener.local_ratelimit", FullName: "envoy.extensions.filters.listener.local_ratelimit.v3.LocalRateLimit", Category: ExtListenerFilter},
+	{CanonicalName: "envoy.access_loggers.http_grpc", FullName: "envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig", Category: ExtAccessLogger},
+	{CanonicalName: "envoy.access_loggers.tcp_grpc", FullName: "envoy.extensions.access_loggers.grpc.v3.TcpGrpcAccessLogConfig", Category: ExtAccessLogger},
+	{CanonicalName: "envoy.access_loggers.fluentd", FullName: "envoy.extensions.access_loggers.fluentd.v3.FluentdAccessLogConfig", Category: ExtAccessLogger},
+	{CanonicalName: "envoy.access_loggers.wasm", FullName: "envoy.extensions.access_loggers.wasm.v3.WasmAccessLog", Category: ExtAccessLogger},
+	{CanonicalName: "envoy.compression.gzip.compressor", FullName: "envoy.extensions.compression.gzip.compressor.v3.Gzip", Category: ExtOther},
+	{CanonicalName: "envoy.compression.gzip.decompressor", FullName: "envoy.extensions.compression.gzip.decompressor.v3.Gzip", Category: ExtOther},
+	{CanonicalName: "envoy.compression.brotli.compressor", FullName: "envoy.extensions.compression.brotli.compressor.v3.Brotli", Category: ExtOther},
+	{CanonicalName: "envoy.compression.brotli.decompressor", FullName: "envoy.extensions.compression.brotli.decompressor.v3.Brotli", Category: ExtOther},
+	{CanonicalName: "envoy.compression.zstd.compressor", FullName: "envoy.extensions.compression.zstd.compressor.v3.Zstd", Category: ExtOther},
+	{CanonicalName: "envoy.compression.zstd.decompressor", FullName: "envoy.extensions.compression.zstd.decompressor.v3.Zstd", Category: ExtOther},
+	{CanonicalName: "envoy.transport_sockets.upstream_proxy_protocol", FullName: "envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport", Category: ExtTransportSocket},
+	{CanonicalName: "envoy.transport_sockets.quic", FullName: "envoy.extensions.transport_sockets.quic.v3.QuicDownstreamTransport", Category: ExtTransportSocket},
+	{CanonicalName: "envoy.transport_sockets.starttls", FullName: "envoy.extensions.transport_sockets.starttls.v3.StartTlsConfig", Category: ExtTransportSocket},
+	{CanonicalName: "envoy.transport_sockets.tap", FullName: "envoy.extensions.transport_sockets.tap.v3.Tap", Category: ExtTransportSocket},
+	{CanonicalName: "envoy.extensions.upstreams.http.v3.HttpProtocolOptions", FullName: "envoy.extensions.upstreams.http.v3.HttpProtocolOptions", Category: ExtOther},
 }
 
 var (
@@ -225,19 +262,19 @@ func init() {
 	fullNameToCanonName = make(map[string]string, len(canonicalExtensionTable))
 	fullNameToShortNames = make(map[string][]string, len(canonicalExtensionTable))
 	for _, m := range canonicalExtensionTable {
-		if m.canonicalName != "" {
-			fullNameToCanonName[m.fullName] = m.canonicalName
+		if m.CanonicalName != "" {
+			fullNameToCanonName[m.FullName] = m.CanonicalName
 		}
-		if m.shortName != "" {
-			shortNameToTypeURL[m.shortName] = typeURLPrefix + m.fullName
-			fullNameToShortNames[m.fullName] = append(fullNameToShortNames[m.fullName], m.shortName)
+		if m.ShortName != "" {
+			shortNameToTypeURL[m.ShortName] = typeURLPrefix + m.FullName
+			fullNameToShortNames[m.FullName] = append(fullNameToShortNames[m.FullName], m.ShortName)
 		}
 	}
 }
 
-// extractFullName strips any type URL prefix (up to and including the last '/')
+// ExtractFullName strips any type URL prefix (up to and including the last '/')
 // and any leading '.' without allocating when no trimming is needed.
-func extractFullName(nameOrURL string) string {
+func ExtractFullName(nameOrURL string) string {
 	s := strings.TrimSpace(nameOrURL)
 	if idx := strings.LastIndexByte(s, '/'); idx >= 0 {
 		s = s[idx+1:]
@@ -246,10 +283,34 @@ func extractFullName(nameOrURL string) string {
 	return s
 }
 
+// NormalizeTypeURL ensures a canonical "type.googleapis.com/<full_name>" URL.
+// Custom prefixes (e.g., "type.googleprod.com/...") and bare full names are
+// normalized cleanly to the canonical prefix.
+func NormalizeTypeURL(nameOrURL string) string {
+	fullName := ExtractFullName(nameOrURL)
+	if fullName == "" {
+		return ""
+	}
+	return typeURLPrefix + fullName
+}
+
+// NormalizeTypeURLPreservingDomain normalizes a type name or URL while
+// preserving any explicit domain prefix ("<domain>/<full_name>") verbatim.
+func NormalizeTypeURLPreservingDomain(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "/") {
+		return s
+	}
+	return typeURLPrefix + strings.TrimPrefix(s, ".")
+}
+
 // ClassifyType classifies a protobuf type URL or full name into Tier1Sugared,
 // Tier2SchemaDriven, or Tier3Opaque per ADR-003 and §2.3.2.
 func (r *SchemaRegistry) ClassifyType(typeURL string) SupportTier {
-	fullName := extractFullName(typeURL)
+	fullName := ExtractFullName(typeURL)
 	if fullName == "" {
 		return Tier3Opaque
 	}
@@ -260,7 +321,7 @@ func (r *SchemaRegistry) ClassifyType(typeURL string) SupportTier {
 		return Tier2SchemaDriven
 	}
 	if r != nil {
-		if _, ok := r.FindMessageByName(protoreflectFullName(fullName)); ok {
+		if _, ok := r.FindMessageByName(protoreflect.FullName(fullName)); ok {
 			return Tier2SchemaDriven
 		}
 	}
@@ -271,8 +332,13 @@ func (r *SchemaRegistry) ClassifyType(typeURL string) SupportTier {
 // "envoy.filters.http.router", "envoy.transport_sockets.tls") for a given
 // protobuf type URL or full name.
 func (r *SchemaRegistry) CanonicalFilterName(typeURL string) (string, bool) {
-	fullName := extractFullName(typeURL)
-	name, ok := fullNameToCanonName[fullName]
+	return CanonicalExtensionName(typeURL)
+}
+
+// CanonicalExtensionName returns the canonical Envoy v3 extension name for a
+// protobuf type URL or full name without requiring a SchemaRegistry receiver.
+func CanonicalExtensionName(typeURL string) (string, bool) {
+	name, ok := fullNameToCanonName[ExtractFullName(typeURL)]
 	return name, ok
 }
 
@@ -280,6 +346,253 @@ func (r *SchemaRegistry) CanonicalFilterName(typeURL string) (string, bool) {
 // an ELL Tier-1/well-known short name (e.g., "router", "tls_inspector",
 // "downstream_tls", "upstream_tls", "raw_buffer").
 func (r *SchemaRegistry) TypeURLForShortName(shortName string) (string, bool) {
+	return TypeURLForExtensionShortName(shortName)
+}
+
+// TypeURLForExtensionShortName returns the canonical "type.googleapis.com/..."
+// URL for an ELL short name without requiring a SchemaRegistry receiver.
+func TypeURLForExtensionShortName(shortName string) (string, bool) {
 	u, ok := shortNameToTypeURL[shortName]
 	return u, ok
+}
+
+// ReservedTier1Keys returns a deep copy of the Tier-1 reserved keyword table
+// mapping Envoy v3 protobuf full names to reserved ELL block/attribute names.
+func ReservedTier1Keys() map[string]map[string]bool {
+	out := make(map[string]map[string]bool, len(reservedTier1Keys))
+	for msg, keys := range reservedTier1Keys {
+		cp := make(map[string]bool, len(keys))
+		for k, v := range keys {
+			cp[k] = v
+		}
+		out[string(msg)] = cp
+	}
+	return out
+}
+
+// IsReservedTier1Key reports whether fieldName is reserved by Tier-1 ELL sugar
+// (or universal escape blocks "raw"/"unknown_fields") on msgFullName.
+func IsReservedTier1Key(msgFullName protoreflect.FullName, fieldName string) bool {
+	if fieldName == "raw" || fieldName == "unknown_fields" {
+		return true
+	}
+	if m, ok := reservedTier1Keys[msgFullName]; ok {
+		return m[fieldName]
+	}
+	return false
+}
+
+// reservedTier1Keys maps each Tier-1 Envoy v3 protobuf message full name to the
+// set of ELL attribute/block names reserved by Tier-1 sugar. Any residual proto
+// field whose name is NOT in this set is emitted as a schema-native Tier-2 field
+// (Passthrough.ExtraFields); colliding residual fields are routed to raw { ... }.
+var reservedTier1Keys = map[protoreflect.FullName]map[string]bool{
+	"envoy.config.bootstrap.v3.Bootstrap": {
+		"node": true, "admin": true, "dynamic_resources": true, "layered_runtime": true,
+		"stats_sinks": true, "stats_sink": true, "bootstrap_extension": true, "overload_manager": true,
+	},
+	"envoy.config.core.v3.Node": {
+		"id": true, "cluster": true, "locality": true, "metadata": true,
+	},
+	"envoy.config.bootstrap.v3.Admin": {
+		"address": true, "access_log": true, "access_log_path": true, "profile_path": true,
+	},
+	"envoy.config.bootstrap.v3.Bootstrap.DynamicResources": {
+		"lds_config": true, "cds_config": true, "ads_config": true,
+	},
+	"envoy.config.listener.v3.Listener": {
+		"stat_prefix": true, "address": true, "additional_address": true,
+		"internal_listener": true, "listener_filters_timeout": true,
+		"continue_on_listener_filters_timeout": true, "access_log": true,
+		"per_connection_buffer_limit": true, "per_connection_buffer_limit_bytes": true,
+		"enable_reuse_port": true, "transparent": true, "freebind": true,
+		"listener_filter": true, "filter_chain": true, "default_filter_chain": true,
+	},
+	"envoy.config.listener.v3.ListenerFilter": {
+		"filter_name": true, "typed": true, "any": true, "any_raw": true, "filter_disabled": true,
+	},
+	"envoy.config.listener.v3.FilterChain": {
+		"name": true, "match": true, "tls": true, "transport_socket": true,
+		"http_connection_manager": true, "tcp_proxy": true, "network_filter": true,
+	},
+	"envoy.config.listener.v3.FilterChainMatch": {
+		"destination_port": true, "server_names": true, "transport_protocol": true,
+		"application_protocols": true, "source_ports": true, "address_suffix": true,
+		"suffix_len": true, "prefix_range": true, "source_prefix_range": true,
+	},
+	"envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext": {
+		"name": true, "socket_name": true, "sni": true, "alpn_protocols": true,
+		"min_version": true, "max_version": true, "cipher_suites": true,
+		"require_client_certificate": true, "allow_renegotiation": true,
+		"certificate_sds": true, "certificates_sds": true, "validation_sds": true,
+		"certificate": true, "validation": true, "combined_validation_context": true,
+	},
+	"envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext": {
+		"name": true, "socket_name": true, "sni": true, "alpn_protocols": true,
+		"min_version": true, "max_version": true, "cipher_suites": true,
+		"require_client_certificate": true, "allow_renegotiation": true,
+		"certificate_sds": true, "certificates_sds": true, "validation_sds": true,
+		"certificate": true, "validation": true, "combined_validation_context": true,
+	},
+	"envoy.extensions.transport_sockets.tls.v3.CommonTlsContext.CombinedCertificateValidationContext": {
+		"default_validation_context": true, "validation_context_sds_secret_config": true,
+	},
+	"envoy.extensions.transport_sockets.tls.v3.TlsCertificate": {
+		"chain": true, "certificate_chain": true, "private_key": true, "password": true, "ocsp_staple": true,
+		"watched_directory": true,
+	},
+	"envoy.extensions.transport_sockets.tls.v3.CertificateValidationContext": {
+		"trusted_ca": true, "crl": true, "only_verify_leaf_cert_crl": true,
+		"match_typed_subject_alt_name": true, "match_typed_subject_alt_names": true,
+		"watched_directory": true,
+	},
+	"envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager": {
+		"filter_name": true, "stat_prefix": true, "codec_type": true,
+		"use_remote_address": true, "xff_num_trusted_hops": true,
+		"stream_idle_timeout": true, "request_timeout": true, "request_headers_timeout": true,
+		"drain_timeout": true, "delayed_close_timeout": true, "server_name": true,
+		"generate_request_id": true, "route_config": true, "rds": true,
+		"access_log": true, "http_filters": true, "upgrade_config": true,
+		"upgrade_configs": true, "common_http_protocol_options": true,
+		"http2_protocol_options": true, "tracing": true,
+	},
+	"envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.Tracing": {
+		"random_sampling": true, "provider": true,
+	},
+	"envoy.extensions.filters.network.http_connection_manager.v3.Rds": {
+		"route_config_name": true, "config_source": true,
+	},
+	"envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.UpgradeConfig": {
+		"upgrade_type": true, "enabled": true, "filters": true, "http_filters": true,
+	},
+	"envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy": {
+		"filter_name": true, "stat_prefix": true, "cluster": true, "idle_timeout": true,
+		"max_connect_attempts": true, "weighted_clusters": true, "weighted_cluster": true,
+		"access_log": true, "tunneling_config": true,
+	},
+	"envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy.TunnelingConfig": {
+		"hostname": true, "use_post": true, "headers_to_add": true,
+		"propagate_response_headers": true, "post_path": true,
+	},
+	"envoy.config.route.v3.RouteConfiguration": {
+		"virtual_host": true, "request_headers": true, "response_headers": true,
+		"internal_only_headers": true, "validate_clusters": true,
+	},
+	"envoy.config.route.v3.VirtualHost": {
+		"domains": true, "route": true, "request_headers": true, "response_headers": true,
+		"retry_policy": true, "typed_per_filter_config": true,
+	},
+	"envoy.config.route.v3.Route": {
+		"name": true, "match": true, "forward": true, "redirect": true, "direct_response": true,
+		"request_headers": true, "response_headers": true, "typed_per_filter_config": true,
+		"metadata": true,
+	},
+	"envoy.config.route.v3.RouteMatch": {
+		"prefix": true, "exact": true, "path": true, "regex": true, "safe_regex": true,
+		"path_separated_prefix": true, "connect_matcher": true, "case_sensitive": true,
+		"header": true, "query_param": true, "query_parameter": true, "grpc": true,
+	},
+	"envoy.config.route.v3.RouteAction": {
+		"cluster": true, "cluster_header": true, "prefix_rewrite": true,
+		"host_rewrite": true, "host_rewrite_literal": true, "timeout": true,
+		"idle_timeout": true, "priority": true, "weighted_clusters": true,
+		"weighted_cluster": true, "retry_policy": true, "upgrade_config": true,
+	},
+	"envoy.config.route.v3.RouteAction.UpgradeConfig": {
+		"upgrade_type": true, "enabled": true, "connect_config": true,
+	},
+	"envoy.config.route.v3.WeightedCluster.ClusterWeight": {
+		"name": true, "weight": true, "request_headers": true,
+		"response_headers": true, "typed_per_filter_config": true,
+	},
+	"envoy.config.route.v3.RedirectAction": {
+		"host_redirect": true, "path_redirect": true, "prefix_rewrite": true,
+		"response_code": true, "https_redirect": true, "scheme_redirect": true,
+		"strip_query": true, "port_redirect": true,
+	},
+	"envoy.config.route.v3.DirectResponseAction": {
+		"status": true, "body": true,
+	},
+	"envoy.config.route.v3.RetryPolicy": {
+		"retry_on": true, "num_retries": true, "per_try_timeout": true,
+		"retriable_status_codes": true,
+	},
+	"envoy.config.cluster.v3.Cluster": {
+		"type": true, "connect_timeout": true, "lb_policy": true,
+		"per_connection_buffer_limit": true, "per_connection_buffer_limit_bytes": true,
+		"dns_refresh_rate": true, "respect_dns_ttl": true,
+		"cluster_type": true, "custom_cluster_type": true,
+		"circuit_breakers": true, "outlier_detection": true, "health_check": true,
+		"tls": true, "transport_socket": true, "endpoints": true, "eds": true,
+		"http2": true, "upstream_protocol_options": true, "protocol_option": true,
+	},
+	"envoy.config.cluster.v3.Cluster.EdsClusterConfig": {
+		"service_name": true, "eds_config": true, "config_source": true,
+	},
+	"envoy.config.cluster.v3.CircuitBreakers": {
+		"default": true, "high": true, "threshold": true,
+	},
+	"envoy.config.cluster.v3.CircuitBreakers.Thresholds": {
+		"priority": true, "max_connections": true, "max_pending_requests": true,
+		"max_requests": true, "max_retries": true, "track_remaining": true,
+	},
+	"envoy.config.cluster.v3.OutlierDetection": {
+		"consecutive_5xx": true, "interval": true, "base_ejection_time": true,
+		"max_ejection_percent": true, "enforcing_consecutive_5xx": true,
+		"success_rate_minimum_hosts": true, "success_rate_request_volume": true,
+	},
+	"envoy.config.core.v3.HealthCheck": {
+		"timeout": true, "interval": true, "unhealthy_threshold": true,
+		"healthy_threshold": true, "initial_jitter": true, "interval_jitter": true,
+		"no_traffic_interval": true, "reuse_connection": true,
+		"http": true, "tcp": true, "grpc": true, "custom": true,
+	},
+	"envoy.config.core.v3.HealthCheck.HttpHealthCheck": {
+		"host": true, "path": true, "service_name": true, "codec_client_type": true, "expected_statuses": true,
+	},
+	"envoy.config.core.v3.HealthCheck.TcpHealthCheck": {
+		"send": true, "receive": true,
+	},
+	"envoy.config.core.v3.HealthCheck.GrpcHealthCheck": {
+		"service_name": true, "authority": true,
+	},
+	"envoy.config.core.v3.Http2ProtocolOptions": {
+		"max_concurrent_streams": true, "initial_stream_window_size": true,
+		"initial_connection_window_size": true, "allow_connect": true,
+	},
+	"envoy.config.endpoint.v3.ClusterLoadAssignment": {
+		"cluster_name": true, "locality": true, "policy": true,
+	},
+	"envoy.config.endpoint.v3.LocalityLbEndpoints": {
+		"region": true, "zone": true, "sub_zone": true,
+		"priority": true, "load_balancing_weight": true, "weight": true, "endpoint": true,
+	},
+	"envoy.config.endpoint.v3.LbEndpoint": {
+		"address": true, "hostname": true, "health_status": true,
+		"weight": true, "load_balancing_weight": true, "metadata": true,
+	},
+	"envoy.extensions.transport_sockets.tls.v3.Secret": {
+		"name": true, "tls_certificate": true, "certificate": true,
+		"validation_context": true, "validation": true,
+		"session_ticket_keys": true, "generic_secret": true,
+	},
+	"envoy.config.core.v3.Address": {
+		"ip": true, "address": true, "port": true, "port_value": true,
+		"named_port": true, "protocol": true, "ipv4_compat": true, "resolver_name": true,
+		"pipe": true, "path": true, "mode": true,
+		"envoy_internal": true, "server_listener_name": true, "endpoint_id": true,
+	},
+	"envoy.config.core.v3.CidrRange": {
+		"address_prefix": true, "prefix_len": true,
+	},
+	"envoy.config.core.v3.DataSource": {
+		"filename": true, "inline_string": true, "inline_bytes": true,
+		"environment_variable": true, "watched_directory": true,
+	},
+	"envoy.config.core.v3.HeaderValueOption": {
+		"value": true, "append_action": true, "append": true, "keep_empty_value": true,
+	},
+	"envoy.config.core.v3.Locality": {
+		"region": true, "zone": true, "sub_zone": true,
+	},
 }

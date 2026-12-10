@@ -3,7 +3,6 @@ package equiv
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/envoy-little-lang/ell/internal/diag"
 	"github.com/envoy-little-lang/ell/internal/schema"
@@ -64,66 +63,6 @@ type DiffEntry struct {
 	Left     string        `json:"left"`
 	Right    string        `json:"right"`
 	Severity diag.Severity `json:"severity"`
-}
-
-// MarshalJSON encodes DiffEntry with lowercase canonical severity names
-// ("error", "warning", "info") matching `ell diff --json`.
-func (d DiffEntry) MarshalJSON() ([]byte, error) {
-	type wireDiffEntry struct {
-		Path     string   `json:"path"`
-		Kind     DiffKind `json:"kind"`
-		Left     string   `json:"left"`
-		Right    string   `json:"right"`
-		Severity string   `json:"severity"`
-	}
-	return json.Marshal(wireDiffEntry{
-		Path:     d.Path,
-		Kind:     d.Kind,
-		Left:     d.Left,
-		Right:    d.Right,
-		Severity: d.Severity.String(),
-	})
-}
-
-// UnmarshalJSON decodes a DiffEntry from JSON, accepting string or numeric severity.
-func (d *DiffEntry) UnmarshalJSON(data []byte) error {
-	type wireDiffEntry struct {
-		Path     string          `json:"path"`
-		Kind     DiffKind        `json:"kind"`
-		Left     string          `json:"left"`
-		Right    string          `json:"right"`
-		Severity json.RawMessage `json:"severity"`
-	}
-	var w wireDiffEntry
-	if err := json.Unmarshal(data, &w); err != nil {
-		return err
-	}
-	d.Path = w.Path
-	d.Kind = w.Kind
-	d.Left = w.Left
-	d.Right = w.Right
-	if len(w.Severity) > 0 {
-		var sevStr string
-		if err := json.Unmarshal(w.Severity, &sevStr); err == nil {
-			switch strings.ToLower(sevStr) {
-			case "error":
-				d.Severity = diag.SeverityError
-			case "warning":
-				d.Severity = diag.SeverityWarning
-			case "info":
-				d.Severity = diag.SeverityInfo
-			default:
-				d.Severity = 0
-			}
-		} else {
-			var sevNum uint8
-			if err := json.Unmarshal(w.Severity, &sevNum); err != nil {
-				return err
-			}
-			d.Severity = diag.Severity(sevNum)
-		}
-	}
-	return nil
 }
 
 // EquivError wraps a fatal E6xxx diag.Diagnostic returned as an error by

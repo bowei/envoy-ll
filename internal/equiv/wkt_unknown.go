@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/envoy-little-lang/ell/internal/diag"
+	"github.com/envoy-little-lang/ell/internal/schema"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
@@ -39,20 +40,7 @@ var bigOneBillion = big.NewInt(1_000_000_000)
 // isWrapperType reports whether fullName is one of the 9 google.protobuf.*Value
 // well-known wrapper message types (Rule 4).
 func isWrapperType(fullName protoreflect.FullName) bool {
-	switch fullName {
-	case "google.protobuf.BoolValue",
-		"google.protobuf.Int32Value",
-		"google.protobuf.Int64Value",
-		"google.protobuf.UInt32Value",
-		"google.protobuf.UInt64Value",
-		"google.protobuf.FloatValue",
-		"google.protobuf.DoubleValue",
-		"google.protobuf.StringValue",
-		"google.protobuf.BytesValue":
-		return true
-	default:
-		return false
-	}
+	return schema.IsWrapperType(fullName)
 }
 
 // wrapperInnerZero reports whether a populated wrapper message holds the Go
@@ -151,21 +139,26 @@ func (c *comparator) compareWrapperField(
 	return c.compareWrapperMessages(leftParent.Get(fd).Message(), rightParent.Get(fd).Message(), displayPath)
 }
 
-func (c *comparator) compareWrapperMessages(left, right protoreflect.Message, displayPath string) error {
+func (c *comparator) compareWrapperScalar(left, right protoreflect.Message, displayPath string) {
 	valFD := left.Descriptor().Fields().ByNumber(1)
-	if valFD != nil {
-		lv := left.Get(valFD)
-		rv := right.Get(valFD)
-		if !scalarsEqual(valFD, lv, rv) {
-			c.addDiff(DiffEntry{
-				Path:     displayPath,
-				Kind:     DiffValueChanged,
-				Left:     formatScalarValue(valFD, lv),
-				Right:    formatScalarValue(valFD, rv),
-				Severity: diag.SeverityError,
-			})
-		}
+	if valFD == nil {
+		return
 	}
+	lv := left.Get(valFD)
+	rv := right.Get(valFD)
+	if !scalarsEqual(valFD, lv, rv) {
+		c.addDiff(DiffEntry{
+			Path:     displayPath,
+			Kind:     DiffValueChanged,
+			Left:     formatScalarValue(valFD, lv),
+			Right:    formatScalarValue(valFD, rv),
+			Severity: diag.SeverityError,
+		})
+	}
+}
+
+func (c *comparator) compareWrapperMessages(left, right protoreflect.Message, displayPath string) error {
+	c.compareWrapperScalar(left, right, displayPath)
 	if c.opts.CheckUnknownFields {
 		return c.compareUnknownFields(left.GetUnknown(), right.GetUnknown(), displayPath)
 	}
@@ -228,7 +221,7 @@ func formatDurationNanos(total *big.Int) string {
 	return sign + secs.String() + "." + frac + "s"
 }
 
-func (c *comparator) compareDuration(left, right protoreflect.Message, displayPath string) error {
+func (c *comparator) compareDurationBody(left, right protoreflect.Message, displayPath string) error {
 	lTotal, err := readDuration(left, displayPath)
 	if err != nil {
 		return err
@@ -245,9 +238,6 @@ func (c *comparator) compareDuration(left, right protoreflect.Message, displayPa
 			Right:    formatDurationNanos(rTotal),
 			Severity: diag.SeverityError,
 		})
-	}
-	if c.opts.CheckUnknownFields {
-		return c.compareUnknownFields(left.GetUnknown(), right.GetUnknown(), displayPath)
 	}
 	return nil
 }
@@ -279,7 +269,7 @@ func formatTimestamp(secs int64, nanos int32) string {
 	return time.Unix(secs, int64(nanos)).UTC().Format(time.RFC3339Nano)
 }
 
-func (c *comparator) compareTimestamp(left, right protoreflect.Message, displayPath string) error {
+func (c *comparator) compareTimestampBody(left, right protoreflect.Message, displayPath string) error {
 	lSecs, lNanos, err := readTimestamp(left, displayPath)
 	if err != nil {
 		return err
@@ -297,103 +287,92 @@ func (c *comparator) compareTimestamp(left, right protoreflect.Message, displayP
 			Severity: diag.SeverityError,
 		})
 	}
-	if c.opts.CheckUnknownFields {
-		return c.compareUnknownFields(left.GetUnknown(), right.GetUnknown(), displayPath)
-	}
 	return nil
 }
 
-func (c *comparator) compareStruct(
+func (c *comparator) compareStructBody(
 	left, right protoreflect.Message,
 	displayPath, leftRelPath, rightRelPath string,
 	depth int,
 ) error {
 	fieldsFD := left.Descriptor().Fields().ByNumber(1) // map<string, Value> fields
-	if fieldsFD != nil {
-		if err := c.compareMapField(
-			left, right, fieldsFD,
-			joinField(displayPath, string(fieldsFD.Name())),
-			joinField(leftRelPath, string(fieldsFD.Name())),
-			joinField(rightRelPath, string(fieldsFD.Name())),
-			depth+1,
-		); err != nil {
-			return err
-		}
+	if fieldsFD == nil {
+		return nil
 	}
-	if c.opts.CheckUnknownFields {
-		return c.compareUnknownFields(left.GetUnknown(), right.GetUnknown(), displayPath)
-	}
-	return nil
+	return c.compareMapField(
+		left, right, fieldsFD,
+		joinField(displayPath, string(fieldsFD.Name())),
+		joinField(leftRelPath, string(fieldsFD.Name())),
+		joinField(rightRelPath, string(fieldsFD.Name())),
+		depth+1,
+	)
 }
 
-func (c *comparator) compareStructValue(
+func (c *comparator) compareStructValueBody(
 	left, right protoreflect.Message,
 	displayPath, leftRelPath, rightRelPath string,
 	depth int,
 ) error {
 	kindOneof := left.Descriptor().Oneofs().ByName("kind")
-	if kindOneof != nil {
-		lWhich := left.WhichOneof(kindOneof)
-		rWhich := right.WhichOneof(kindOneof)
-		switch {
-		case lWhich == nil && rWhich == nil:
-			// Both unset google.protobuf.Value.
-		case lWhich == nil && rWhich != nil:
-			c.addDiff(DiffEntry{
-				Path:     displayPath,
-				Kind:     DiffMissingLeft,
-				Left:     "<unset>",
-				Right:    formatStructValueSummary(rWhich, right.Get(rWhich)),
-				Severity: diag.SeverityError,
-			})
-		case lWhich != nil && rWhich == nil:
-			c.addDiff(DiffEntry{
-				Path:     displayPath,
-				Kind:     DiffMissingRight,
-				Left:     formatStructValueSummary(lWhich, left.Get(lWhich)),
-				Right:    "<unset>",
-				Severity: diag.SeverityError,
-			})
-		case lWhich.Number() != rWhich.Number():
-			c.addDiff(DiffEntry{
-				Path:     displayPath,
-				Kind:     DiffTypeChanged,
-				Left:     string(lWhich.Name()),
-				Right:    string(rWhich.Name()),
-				Severity: diag.SeverityError,
-			})
-		default:
-			switch lWhich.Kind() {
-			case protoreflect.MessageKind:
-				if err := c.compareMessage(
-					left.Get(lWhich).Message(),
-					right.Get(rWhich).Message(),
-					displayPath,
-					leftRelPath,
-					rightRelPath,
-					depth+1,
-				); err != nil {
-					return err
-				}
-			default:
-				lv := left.Get(lWhich)
-				rv := right.Get(rWhich)
-				if !scalarsEqual(lWhich, lv, rv) {
-					c.addDiff(DiffEntry{
-						Path:     displayPath,
-						Kind:     DiffValueChanged,
-						Left:     formatScalarValue(lWhich, lv),
-						Right:    formatScalarValue(rWhich, rv),
-						Severity: diag.SeverityError,
-					})
-				}
-			}
+	if kindOneof == nil {
+		return nil
+	}
+	lWhich := left.WhichOneof(kindOneof)
+	rWhich := right.WhichOneof(kindOneof)
+	switch {
+	case lWhich == nil && rWhich == nil:
+		return nil
+	case lWhich == nil && rWhich != nil:
+		c.addDiff(DiffEntry{
+			Path:     displayPath,
+			Kind:     DiffMissingLeft,
+			Left:     "<unset>",
+			Right:    formatStructValueSummary(rWhich, right.Get(rWhich)),
+			Severity: diag.SeverityError,
+		})
+		return nil
+	case lWhich != nil && rWhich == nil:
+		c.addDiff(DiffEntry{
+			Path:     displayPath,
+			Kind:     DiffMissingRight,
+			Left:     formatStructValueSummary(lWhich, left.Get(lWhich)),
+			Right:    "<unset>",
+			Severity: diag.SeverityError,
+		})
+		return nil
+	case lWhich.Number() != rWhich.Number():
+		c.addDiff(DiffEntry{
+			Path:     displayPath,
+			Kind:     DiffTypeChanged,
+			Left:     string(lWhich.Name()),
+			Right:    string(rWhich.Name()),
+			Severity: diag.SeverityError,
+		})
+		return nil
+	default:
+		if lWhich.Kind() == protoreflect.MessageKind {
+			return c.compareMessage(
+				left.Get(lWhich).Message(),
+				right.Get(rWhich).Message(),
+				displayPath,
+				leftRelPath,
+				rightRelPath,
+				depth+1,
+			)
 		}
+		lv := left.Get(lWhich)
+		rv := right.Get(rWhich)
+		if !scalarsEqual(lWhich, lv, rv) {
+			c.addDiff(DiffEntry{
+				Path:     displayPath,
+				Kind:     DiffValueChanged,
+				Left:     formatScalarValue(lWhich, lv),
+				Right:    formatScalarValue(rWhich, rv),
+				Severity: diag.SeverityError,
+			})
+		}
+		return nil
 	}
-	if c.opts.CheckUnknownFields {
-		return c.compareUnknownFields(left.GetUnknown(), right.GetUnknown(), displayPath)
-	}
-	return nil
 }
 
 func formatStructValueSummary(fd protoreflect.FieldDescriptor, v protoreflect.Value) string {
@@ -409,98 +388,46 @@ func formatStructValueSummary(fd protoreflect.FieldDescriptor, v protoreflect.Va
 	}
 }
 
-func (c *comparator) compareListValue(
+func (c *comparator) compareSingleListWKTBody(
 	left, right protoreflect.Message,
 	displayPath, leftRelPath, rightRelPath string,
 	depth int,
 ) error {
-	valsFD := left.Descriptor().Fields().ByNumber(1) // repeated Value values
-	if valsFD != nil {
-		if err := c.compareListField(
-			left, right, valsFD,
-			joinField(displayPath, string(valsFD.Name())),
-			joinField(leftRelPath, string(valsFD.Name())),
-			joinField(rightRelPath, string(valsFD.Name())),
-			depth+1,
-		); err != nil {
-			return err
-		}
+	listFD := left.Descriptor().Fields().ByNumber(1)
+	if listFD == nil {
+		return nil
 	}
-	if c.opts.CheckUnknownFields {
-		return c.compareUnknownFields(left.GetUnknown(), right.GetUnknown(), displayPath)
-	}
-	return nil
-}
-
-func (c *comparator) compareFieldMask(
-	left, right protoreflect.Message,
-	displayPath, leftRelPath, rightRelPath string,
-	depth int,
-) error {
-	pathsFD := left.Descriptor().Fields().ByNumber(1) // repeated string paths
-	if pathsFD != nil {
-		if err := c.compareListField(
-			left, right, pathsFD,
-			joinField(displayPath, string(pathsFD.Name())),
-			joinField(leftRelPath, string(pathsFD.Name())),
-			joinField(rightRelPath, string(pathsFD.Name())),
-			depth+1,
-		); err != nil {
-			return err
-		}
-	}
-	if c.opts.CheckUnknownFields {
-		return c.compareUnknownFields(left.GetUnknown(), right.GetUnknown(), displayPath)
-	}
-	return nil
+	return c.compareListField(
+		left, right, listFD,
+		joinField(displayPath, string(listFD.Name())),
+		joinField(leftRelPath, string(listFD.Name())),
+		joinField(rightRelPath, string(listFD.Name())),
+		depth+1,
+	)
 }
 
 // --- Rule 10: Unknown Wire Fields ---
 
-type rawUnknownField struct {
-	Number     protowire.Number
-	Type       protowire.Type
-	ValueBytes []byte
-}
+type rawUnknownField = schema.UnknownWireField
 
 func parseUnknownWireFields(raw protoreflect.RawFields, displayPath string) (map[protowire.Number][]rawUnknownField, error) {
-	if len(raw) == 0 {
+	fields, err := schema.ParseUnknownWireFields(raw)
+	if err != nil {
+		return nil, newEquivError(
+			"E6008",
+			displayPath,
+			"ensure unknown wire fields contain valid protobuf wire framing",
+			err,
+			"%v",
+			err,
+		)
+	}
+	if len(fields) == 0 {
 		return nil, nil
 	}
 	grouped := make(map[protowire.Number][]rawUnknownField)
-	b := []byte(raw)
-	for len(b) > 0 {
-		num, typ, tagLen := protowire.ConsumeTag(b)
-		if tagLen < 0 {
-			perr := protowire.ParseError(tagLen)
-			return nil, newEquivError(
-				"E6008",
-				displayPath,
-				"ensure unknown wire fields contain valid protobuf wire framing",
-				perr,
-				"malformed unknown protobuf wire tag: %v",
-				perr,
-			)
-		}
-		valLen := protowire.ConsumeFieldValue(num, typ, b[tagLen:])
-		if valLen < 0 {
-			perr := protowire.ParseError(valLen)
-			return nil, newEquivError(
-				"E6008",
-				displayPath,
-				"ensure unknown wire fields contain valid protobuf wire framing",
-				perr,
-				"malformed unknown protobuf wire value for field %d (wire_type=%d): %v",
-				num, typ, perr,
-			)
-		}
-		valBytes := b[tagLen : tagLen+valLen]
-		grouped[num] = append(grouped[num], rawUnknownField{
-			Number:     num,
-			Type:       typ,
-			ValueBytes: valBytes,
-		})
-		b = b[tagLen+valLen:]
+	for _, f := range fields {
+		grouped[f.Number] = append(grouped[f.Number], f)
 	}
 	return grouped, nil
 }

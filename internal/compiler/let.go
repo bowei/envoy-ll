@@ -574,16 +574,13 @@ func (e *letExpander) expandExpr(expr syntax.Expr, depth int) syntax.Expr {
 	}
 }
 
-func (e *letExpander) expandVarRefExpr(ref *syntax.VarRefExpr, depth int) syntax.Expr {
-	if e.nodeLimitHit {
-		return &syntax.BadExpr{Span: ref.Span}
-	}
-	origName := ref.VarName()
-	origSpan := ref.Span
-
-	curName := origName
-	curSpan := origSpan
-	var curNode syntax.Node = ref
+// resolveLetChain follows a chain of %let $a = $b aliases starting from
+// (startName, startSpan, startNode), validating existence, cycles, bad values,
+// and maximum expansion depth.
+func (e *letExpander) resolveLetChain(startName string, startSpan diag.Span, startNode syntax.Node, depth int) (*letEntry, int, bool) {
+	curName := startName
+	curSpan := startSpan
+	curNode := startNode
 	curDepth := depth
 
 	for {
@@ -592,11 +589,11 @@ func (e *letExpander) expandVarRefExpr(ref *syntax.VarRefExpr, depth int) syntax
 			if !e.reportedUndef[curNode] {
 				e.reportUndefined(curName, curSpan)
 			}
-			return &syntax.BadExpr{Span: origSpan}
+			return nil, curDepth, false
 		}
 		entry.used = true
 		if entry.inCycle || entry.bad {
-			return &syntax.BadExpr{Span: origSpan}
+			return nil, curDepth, false
 		}
 		curDepth++
 		if curDepth > maxLetExpansionDepth {
@@ -608,21 +605,33 @@ func (e *letExpander) expandVarRefExpr(ref *syntax.VarRefExpr, depth int) syntax
 				"%%let expansion depth exceeds maximum (%d)",
 				maxLetExpansionDepth,
 			)
-			return &syntax.BadExpr{Span: origSpan}
+			return nil, curDepth, false
 		}
-
 		if nextRef, isAlias := entry.decl.Value.(*syntax.VarRefExpr); isAlias {
 			curName = nextRef.VarName()
 			curSpan = nextRef.Span
 			curNode = nextRef
 			continue
 		}
-
-		if bb, isBody := entry.decl.Value.(*syntax.BlockBodyExpr); isBody {
-			return e.convertBlockBodyToObject(bb, origName, origSpan, curDepth)
-		}
-		return e.expandExpr(entry.decl.Value, curDepth)
+		return entry, curDepth, true
 	}
+}
+
+func (e *letExpander) expandVarRefExpr(ref *syntax.VarRefExpr, depth int) syntax.Expr {
+	if e.nodeLimitHit {
+		return &syntax.BadExpr{Span: ref.Span}
+	}
+	origName := ref.VarName()
+	origSpan := ref.Span
+
+	entry, curDepth, ok := e.resolveLetChain(origName, origSpan, ref, depth)
+	if !ok {
+		return &syntax.BadExpr{Span: origSpan}
+	}
+	if bb, isBody := entry.decl.Value.(*syntax.BlockBodyExpr); isBody {
+		return e.convertBlockBodyToObject(bb, origName, origSpan, curDepth)
+	}
+	return e.expandExpr(entry.decl.Value, curDepth)
 }
 
 func (e *letExpander) convertBlockBodyToObject(bb *syntax.BlockBodyExpr, varName string, refSpan diag.Span, depth int) syntax.Expr {
@@ -688,80 +697,48 @@ func (e *letExpander) expandBodyRef(bodyRef syntax.Token, ownerNode syntax.Node,
 	origName := syntax.VarName(bodyRef)
 	origSpan := bodyRef.Span
 
-	curName := origName
-	curSpan := origSpan
-	curNode := ownerNode
-	curDepth := depth
+	entry, curDepth, ok := e.resolveLetChain(origName, origSpan, ownerNode, depth)
+	if !ok {
+		return nil, syntax.Token{}, syntax.Token{}, false
+	}
 
-	for {
-		entry, ok := e.decls[curName]
-		if !ok {
-			if !e.reportedUndef[curNode] {
-				e.reportUndefined(curName, curSpan)
-			}
+	switch val := entry.decl.Value.(type) {
+	case *syntax.BlockBodyExpr:
+		items := e.expandItems(val.Items, curDepth)
+		if e.nodeLimitHit {
 			return nil, syntax.Token{}, syntax.Token{}, false
 		}
-		entry.used = true
-		if entry.inCycle || entry.bad {
-			return nil, syntax.Token{}, syntax.Token{}, false
-		}
-		curDepth++
-		if curDepth > maxLetExpansionDepth {
-			e.l.diags.errf(
-				CodeInvalidLet,
-				curSpan,
-				"",
-				"reduce %let reference nesting depth to 32 or fewer",
-				"%%let expansion depth exceeds maximum (%d)",
-				maxLetExpansionDepth,
-			)
-			return nil, syntax.Token{}, syntax.Token{}, false
-		}
+		return items, ensureLBrace(cloneLetToken(val.LBrace)), ensureRBrace(cloneLetToken(val.RBrace)), true
 
-		switch val := entry.decl.Value.(type) {
-		case *syntax.VarRefExpr:
-			curName = val.VarName()
-			curSpan = val.Span
-			curNode = val
-			continue
-
-		case *syntax.BlockBodyExpr:
-			items := e.expandItems(val.Items, curDepth)
+	case *syntax.ObjectExpr:
+		items := make([]syntax.Item, 0, len(val.Entries))
+		for i := range val.Entries {
 			if e.nodeLimitHit {
 				return nil, syntax.Token{}, syntax.Token{}, false
 			}
-			return items, ensureLBrace(cloneLetToken(val.LBrace)), ensureRBrace(cloneLetToken(val.RBrace)), true
-
-		case *syntax.ObjectExpr:
-			items := make([]syntax.Item, 0, len(val.Entries))
-			for i := range val.Entries {
-				if e.nodeLimitHit {
-					return nil, syntax.Token{}, syntax.Token{}, false
-				}
-				ent := &val.Entries[i]
-				if !e.countNode(ent.Span) {
-					return nil, syntax.Token{}, syntax.Token{}, false
-				}
-				items = append(items, &syntax.Attribute{
-					Key:    cloneLetToken(ent.Key),
-					Equals: cloneLetToken(ent.Equals),
-					Value:  e.expandExpr(ent.Value, curDepth),
-					Span:   ent.Span,
-				})
+			ent := &val.Entries[i]
+			if !e.countNode(ent.Span) {
+				return nil, syntax.Token{}, syntax.Token{}, false
 			}
-			return items, ensureLBrace(cloneLetToken(val.LBrace)), ensureRBrace(cloneLetToken(val.RBrace)), true
-
-		default:
-			e.l.diags.errf(
-				CodeInvalidLet,
-				origSpan,
-				"",
-				"bind %let $"+origName+" = { ... } to use it as a block body",
-				"block body reference $%s must bind a { ... } structure",
-				origName,
-			)
-			return nil, syntax.Token{}, syntax.Token{}, false
+			items = append(items, &syntax.Attribute{
+				Key:    cloneLetToken(ent.Key),
+				Equals: cloneLetToken(ent.Equals),
+				Value:  e.expandExpr(ent.Value, curDepth),
+				Span:   ent.Span,
+			})
 		}
+		return items, ensureLBrace(cloneLetToken(val.LBrace)), ensureRBrace(cloneLetToken(val.RBrace)), true
+
+	default:
+		e.l.diags.errf(
+			CodeInvalidLet,
+			origSpan,
+			"",
+			"bind %let $"+origName+" = { ... } to use it as a block body",
+			"block body reference $%s must bind a { ... } structure",
+			origName,
+		)
+		return nil, syntax.Token{}, syntax.Token{}, false
 	}
 }
 
@@ -804,22 +781,11 @@ func ensureRBrace(tok syntax.Token) syntax.Token {
 }
 
 func cloneLetTrivia(src []syntax.Trivia) []syntax.Trivia {
-	if len(src) == 0 {
-		return nil
-	}
-	dst := make([]syntax.Trivia, len(src))
-	copy(dst, src)
-	return dst
+	return syntax.CloneTrivia(src)
 }
 
 func cloneLetToken(tok syntax.Token) syntax.Token {
-	return syntax.Token{
-		Kind:     tok.Kind,
-		Raw:      tok.Raw,
-		Leading:  cloneLetTrivia(tok.Leading),
-		Trailing: cloneLetTrivia(tok.Trailing),
-		Span:     tok.Span,
-	}
+	return syntax.CloneToken(tok)
 }
 
 func cloneLetTokens(src []syntax.Token) []syntax.Token {

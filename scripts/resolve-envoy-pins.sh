@@ -26,6 +26,10 @@ WRITE_FILE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --release)
+      if [[ $# -lt 2 ]]; then
+        echo "Missing argument for --release" >&2
+        exit 2
+      fi
       RELEASE_TAG="$2"
       shift 2
       ;;
@@ -77,12 +81,16 @@ def read_existing_env(path):
     kv = {}
     if not os.path.exists(path):
         return kv
-    for line in open(path):
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        kv[k.strip()] = v.strip()
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            kv[k.strip()] = v
     return kv
 
 existing = read_existing_env(os.path.join(repo_root, "build", "envoy-version.env"))
@@ -225,7 +233,7 @@ PROTOC_SHA256_DARWIN_X86_64={sha_darwin_x86}
 
 if write_flag:
     out_path = os.path.join(repo_root, "build", "envoy-version.env")
-    with open(out_path, "w") as f:
+    with open(out_path, "w", encoding="utf-8") as f:
         f.write(rendered)
     print(f"Wrote {out_path}", file=sys.stderr)
 else:

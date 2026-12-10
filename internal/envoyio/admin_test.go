@@ -73,8 +73,8 @@ func TestNewAdminClientValidation(t *testing.T) {
 			if ioErr.Diagnostic.Code != tc.wantCode {
 				t.Fatalf("code = %q, want %q (msg: %s)", ioErr.Diagnostic.Code, tc.wantCode, ioErr.Diagnostic.Message)
 			}
-			if ioErr.Category != CategoryUsage {
-				t.Fatalf("category = %v, want CategoryUsage", ioErr.Category)
+			if !IsUsageCode(ioErr.Diagnostic.Code) {
+				t.Fatalf("expected IsUsageCode(%q) == true", ioErr.Diagnostic.Code)
 			}
 		})
 	}
@@ -120,8 +120,8 @@ func TestAdminClientURLConstruction(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewAdminClient error: %v", err)
 			}
-			if got := c.EndpointURL(); got != tc.wantURL {
-				t.Fatalf("EndpointURL() = %q, want %q", got, tc.wantURL)
+			if got := c.endpointURL; got != tc.wantURL {
+				t.Fatalf("endpointURL = %q, want %q", got, tc.wantURL)
 			}
 		})
 	}
@@ -220,8 +220,8 @@ func TestAdminClientNon200StatusE5102(t *testing.T) {
 	if len(diags) != 1 || diags[0].Code != CodeAdminHTTPStatus {
 		t.Fatalf("expected E5102, got %v", diags)
 	}
-	if ClassifyDiagnostics(diags) != CategoryEnvoyFailure {
-		t.Fatalf("expected CategoryEnvoyFailure for E5102")
+	if !IsEnvoyFailureCode(diags[0].Code) {
+		t.Fatalf("expected envoy failure code for E5102")
 	}
 	if !strings.Contains(diags[0].Message, "500") || !strings.Contains(diags[0].Message, "internal error") {
 		t.Fatalf("expected status and sanitized body in message, got %q", diags[0].Message)
@@ -252,8 +252,8 @@ func TestAdminClientBodyTooLargeE5103(t *testing.T) {
 	if len(diags) != 1 || diags[0].Code != CodeAdminBodyTooLarge {
 		t.Fatalf("expected E5103, got %v", diags)
 	}
-	if ClassifyDiagnostics(diags) != CategoryEnvoyFailure {
-		t.Fatalf("expected CategoryEnvoyFailure for E5103")
+	if !IsEnvoyFailureCode(diags[0].Code) {
+		t.Fatalf("expected envoy failure code for E5103")
 	}
 }
 
@@ -284,8 +284,8 @@ func TestAdminClientTimeoutE5104(t *testing.T) {
 	if len(diags) != 1 || diags[0].Code != CodeAdminTimeout {
 		t.Fatalf("expected E5104, got %v", diags)
 	}
-	if ClassifyDiagnostics(diags) != CategoryEnvoyFailure {
-		t.Fatalf("expected CategoryEnvoyFailure for E5104")
+	if !IsEnvoyFailureCode(diags[0].Code) {
+		t.Fatalf("expected envoy failure code for E5104")
 	}
 }
 
@@ -312,8 +312,8 @@ func TestAdminClientConnectionErrorE5101(t *testing.T) {
 	if len(diags) != 1 || diags[0].Code != CodeAdminConnError {
 		t.Fatalf("expected E5101, got %v", diags)
 	}
-	if ClassifyDiagnostics(diags) != CategoryEnvoyFailure {
-		t.Fatalf("expected CategoryEnvoyFailure for E5101")
+	if !IsEnvoyFailureCode(diags[0].Code) {
+		t.Fatalf("expected envoy failure code for E5101")
 	}
 }
 

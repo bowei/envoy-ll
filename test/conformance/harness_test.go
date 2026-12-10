@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"sync"
 	"testing"
 
+	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
+	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	"github.com/envoy-little-lang/ell/internal/compiler"
 	"github.com/envoy-little-lang/ell/internal/decompiler"
 	"github.com/envoy-little-lang/ell/internal/diag"
@@ -31,6 +34,90 @@ func hasDiagCode(diags []diag.Diagnostic, code string) bool {
 		}
 	}
 	return false
+}
+
+// decompileAndCompile runs Decompile(or DecompileEnvelopes) -> Parse -> Compile
+// without mutating testing.T (safe for concurrent goroutines).
+func decompileAndCompile(
+	ctx context.Context,
+	reg *schema.SchemaRegistry,
+	name string,
+	origEnvs []*schema.XDSMessage,
+	rawInput []byte,
+	detectedFmt schema.WireFormat,
+	compileFmt schema.WireFormat,
+	validateProto bool,
+	skipEncode bool,
+) (*decompiler.DecompileResult, *compiler.CompileResult, error) {
+	dOpts := decompiler.DefaultDecompileOptions()
+	dOpts.Registry = reg
+	dOpts.Format = detectedFmt
+
+	var (
+		dRes  *decompiler.DecompileResult
+		dDiag []diag.Diagnostic
+	)
+	if rawInput != nil {
+		dRes, dDiag = decompiler.Decompile(ctx, rawInput, dOpts)
+	} else {
+		dRes, dDiag = decompiler.DecompileEnvelopes(ctx, origEnvs, dOpts)
+	}
+	if diag.HasErrors(dDiag) {
+		return nil, nil, fmt.Errorf("decompile failed: %v", dDiag)
+	}
+	parsed, pDiag := syntax.Parse(name+".ell", dRes.Source)
+	if diag.HasErrors(pDiag) {
+		return nil, nil, fmt.Errorf("parse failed: %v", pDiag)
+	}
+	cRes, cDiag := compiler.Compile(ctx, []*syntax.File{parsed}, compiler.CompileOptions{
+		Registry:        reg,
+		Format:          compileFmt,
+		ValidateProto:   validateProto,
+		AllowUnresolved: true,
+		SkipEncode:      skipEncode,
+	})
+	if diag.HasErrors(cDiag) {
+		return nil, nil, fmt.Errorf("compile failed: %v", cDiag)
+	}
+	return dRes, cRes, nil
+}
+
+func assertELLMatchesYAML(t *testing.T, ctx context.Context, reg *schema.SchemaRegistry, ellPath, yamlPath string, requireComments bool) {
+	t.Helper()
+	ellBytes, err := os.ReadFile(ellPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", ellPath, err)
+	}
+	yamlBytes, err := os.ReadFile(yamlPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", yamlPath, err)
+	}
+	if requireComments && !bytes.Contains(ellBytes, []byte("#")) {
+		t.Fatalf("expected %s to contain # comments", ellPath)
+	}
+	file, pDiags := syntax.Parse(filepath.Base(ellPath), ellBytes)
+	if diag.HasErrors(pDiags) {
+		t.Fatalf("Parse %s: %v", ellPath, pDiags)
+	}
+	compRes, cDiags := compiler.Compile(ctx, []*syntax.File{file}, compiler.CompileOptions{
+		Registry:        reg,
+		Format:          schema.FormatBootstrapYAML,
+		ValidateProto:   true,
+		AllowUnresolved: true,
+	})
+	if diag.HasErrors(cDiags) {
+		t.Fatalf("Compile %s: %v", ellPath, cDiags)
+	}
+	if bytes.Contains(compRes.Output, []byte("#")) {
+		t.Fatalf("C-4 violation: compiled YAML contains '#' comment pollution:\n%s", string(compRes.Output))
+	}
+	rep, err := equiv.CompareSerialized(yamlBytes, schema.FormatBootstrapYAML, compRes.Output, schema.FormatBootstrapYAML, equiv.DefaultCompareOptions(reg))
+	if err != nil {
+		t.Fatalf("CompareSerialized: %v", err)
+	}
+	if !rep.Equivalent {
+		t.Fatalf("%s compiled output != %s: %s (%+v)", ellPath, yamlPath, rep.Summary, rep.Differences)
+	}
 }
 
 // runRoundTripMode executes C-1a/C-1b (equiv), C-2a (decompile idempotence),
@@ -100,16 +187,17 @@ func runRoundTripMode(
 	}
 
 	// Step 2: Compile D(x) -> C(D(x)).
+	compileFmt := f.compileFormat()
 	cOpts := compiler.CompileOptions{
 		Registry:        reg,
-		Format:          f.compileFormat,
-		ValidateProto:   f.validateProto,
+		Format:          compileFmt,
+		ValidateProto:   f.validateProto(),
 		AllowUnresolved: true,
 		SkipEncode:      f.skipEncode,
 	}
 	c1, cDiag1 := compiler.Compile(ctx, []*syntax.File{parsed1}, cOpts)
 	if diag.HasErrors(cDiag1) {
-		t.Fatalf("Compile(noSugar=%v, fmt=%s) failed: %v\n--- ELL ---\n%s", noSugar, f.compileFormat, cDiag1, string(d1.Source))
+		t.Fatalf("Compile(noSugar=%v, fmt=%s) failed: %v\n--- ELL ---\n%s", noSugar, compileFmt, cDiag1, string(d1.Source))
 	}
 
 	// C-1a / C-1b: Verify C(D(x)) ≡_xDS x via independent equiv.CompareEnvelopes.
@@ -124,27 +212,27 @@ func runRoundTripMode(
 
 	// Cross-check serialized YAML <-> JSON equivalence for output-encoded wire fixtures.
 	if !f.skipEncode && rawInput != nil && f.format != schema.FormatConfigDump && !noSugar {
-		serRep, serErr := equiv.CompareSerialized(rawInput, f.format, c1.Output, f.compileFormat, eqOpts)
+		serRep, serErr := equiv.CompareSerialized(rawInput, f.format, c1.Output, compileFmt, eqOpts)
 		if serErr != nil {
-			t.Fatalf("CompareSerialized(%s vs %s) fatal error: %v", f.format, f.compileFormat, serErr)
+			t.Fatalf("CompareSerialized(%s vs %s) fatal error: %v", f.format, compileFmt, serErr)
 		}
 		if !serRep.Equivalent {
-			t.Fatalf("CompareSerialized(%s vs %s) failed: %s\ndiffs: %+v", f.format, f.compileFormat, serRep.Summary, serRep.Differences)
+			t.Fatalf("CompareSerialized(%s vs %s) failed: %s\ndiffs: %+v", f.format, compileFmt, serRep.Summary, serRep.Differences)
 		}
 
-		if altFmt, ok := pairedAltWireFormat(f.compileFormat); ok {
+		if altFmt, ok := compileFmt.AlternateEncoding(); ok {
 			altOpts := cOpts
 			altOpts.Format = altFmt
 			cAlt, altDiags := compiler.Compile(ctx, []*syntax.File{parsed1}, altOpts)
 			if diag.HasErrors(altDiags) {
 				t.Fatalf("Compile(altFormat=%s) failed: %v", altFmt, altDiags)
 			}
-			altRep, altErr := equiv.CompareSerialized(c1.Output, f.compileFormat, cAlt.Output, altFmt, eqOpts)
+			altRep, altErr := equiv.CompareSerialized(c1.Output, compileFmt, cAlt.Output, altFmt, eqOpts)
 			if altErr != nil {
-				t.Fatalf("CompareSerialized(%s vs %s) fatal error: %v", f.compileFormat, altFmt, altErr)
+				t.Fatalf("CompareSerialized(%s vs %s) fatal error: %v", compileFmt, altFmt, altErr)
 			}
 			if !altRep.Equivalent {
-				t.Fatalf("CompareSerialized(%s vs %s) mismatch: %s\ndiffs: %+v", f.compileFormat, altFmt, altRep.Summary, altRep.Differences)
+				t.Fatalf("CompareSerialized(%s vs %s) mismatch: %s\ndiffs: %+v", compileFmt, altFmt, altRep.Summary, altRep.Differences)
 			}
 		}
 	}
@@ -216,41 +304,12 @@ func TestConformanceMatrix(t *testing.T) {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
-						dOpts := decompiler.DefaultDecompileOptions()
-						dOpts.Registry = reg
-						dOpts.Format = detectedFmt
-
-						var (
-							dRes  *decompiler.DecompileResult
-							dDiag []diag.Diagnostic
-						)
-						if rawInput != nil {
-							dRes, dDiag = decompiler.Decompile(ctx, rawInput, dOpts)
-						} else {
-							dRes, dDiag = decompiler.DecompileEnvelopes(ctx, origEnvs, dOpts)
-						}
-						if diag.HasErrors(dDiag) {
-							errs[i] = "decompile failed: " + dDiag[0].String()
+						dRes, cRes, err := decompileAndCompile(ctx, reg, f.name, origEnvs, rawInput, detectedFmt, f.compileFormat(), f.validateProto(), f.skipEncode)
+						if err != nil {
+							errs[i] = err.Error()
 							return
 						}
 						decompHashes[i] = sha256.Sum256(dRes.Source)
-
-						parsed, pDiag := syntax.Parse(f.name+".ell", dRes.Source)
-						if diag.HasErrors(pDiag) {
-							errs[i] = "parse failed: " + pDiag[0].String()
-							return
-						}
-						cRes, cDiag := compiler.Compile(ctx, []*syntax.File{parsed}, compiler.CompileOptions{
-							Registry:        reg,
-							Format:          f.compileFormat,
-							ValidateProto:   f.validateProto,
-							AllowUnresolved: true,
-							SkipEncode:      f.skipEncode,
-						})
-						if diag.HasErrors(cDiag) {
-							errs[i] = "compile failed: " + cDiag[0].String()
-							return
-						}
 						if !f.skipEncode {
 							compileHashes[i] = sha256.Sum256(cRes.Output)
 						} else {
@@ -306,75 +365,11 @@ func TestConformanceC4Fidelity(t *testing.T) {
 	tierC := filepath.Join("corpus", "tier_c_control_plane")
 
 	t.Run("zero_comment_pollution_and_gateway_ell_fidelity", func(t *testing.T) {
-		ellBytes, err := os.ReadFile(filepath.Join(tierA, "gateway.ell"))
-		if err != nil {
-			t.Fatalf("read gateway.ell: %v", err)
-		}
-		yamlBytes, err := os.ReadFile(filepath.Join(tierA, "gateway.yaml"))
-		if err != nil {
-			t.Fatalf("read gateway.yaml: %v", err)
-		}
-		if !bytes.Contains(ellBytes, []byte("#")) {
-			t.Fatal("expected gateway.ell to contain # comments")
-		}
-
-		file, pDiags := syntax.Parse("gateway.ell", ellBytes)
-		if diag.HasErrors(pDiags) {
-			t.Fatalf("Parse gateway.ell: %v", pDiags)
-		}
-		compRes, cDiags := compiler.Compile(ctx, []*syntax.File{file}, compiler.CompileOptions{
-			Registry:        reg,
-			Format:          schema.FormatBootstrapYAML,
-			ValidateProto:   true,
-			AllowUnresolved: true,
-		})
-		if diag.HasErrors(cDiags) {
-			t.Fatalf("Compile gateway.ell: %v", cDiags)
-		}
-		if bytes.Contains(compRes.Output, []byte("#")) {
-			t.Fatalf("C-4 violation: compiled YAML contains '#' comment pollution:\n%s", string(compRes.Output))
-		}
-		rep, err := equiv.CompareSerialized(yamlBytes, schema.FormatBootstrapYAML, compRes.Output, schema.FormatBootstrapYAML, equiv.DefaultCompareOptions(reg))
-		if err != nil {
-			t.Fatalf("CompareSerialized: %v", err)
-		}
-		if !rep.Equivalent {
-			t.Fatalf("gateway.ell compiled output != gateway.yaml: %s (%+v)", rep.Summary, rep.Differences)
-		}
+		assertELLMatchesYAML(t, ctx, reg, filepath.Join(tierA, "gateway.ell"), filepath.Join(tierA, "gateway.yaml"), true)
 	})
 
 	t.Run("raw_recursive_submessage_merge_in_tls", func(t *testing.T) {
-		ellBytes, err := os.ReadFile(filepath.Join(tierA, "raw_nested_and_merge.ell"))
-		if err != nil {
-			t.Fatalf("read raw_nested_and_merge.ell: %v", err)
-		}
-		yamlBytes, err := os.ReadFile(filepath.Join(tierA, "raw_nested_and_merge.yaml"))
-		if err != nil {
-			t.Fatalf("read raw_nested_and_merge.yaml: %v", err)
-		}
-		file, pDiags := syntax.Parse("raw_nested_and_merge.ell", ellBytes)
-		if diag.HasErrors(pDiags) {
-			t.Fatalf("Parse raw_nested_and_merge.ell: %v", pDiags)
-		}
-		compRes, cDiags := compiler.Compile(ctx, []*syntax.File{file}, compiler.CompileOptions{
-			Registry:        reg,
-			Format:          schema.FormatBootstrapYAML,
-			ValidateProto:   true,
-			AllowUnresolved: true,
-		})
-		if diag.HasErrors(cDiags) {
-			t.Fatalf("Compile raw_nested_and_merge.ell failed: %v", cDiags)
-		}
-		if bytes.Contains(compRes.Output, []byte("#")) {
-			t.Fatalf("C-4 violation: compiled output contains comment bytes")
-		}
-		rep, err := equiv.CompareSerialized(yamlBytes, schema.FormatBootstrapYAML, compRes.Output, schema.FormatBootstrapYAML, equiv.DefaultCompareOptions(reg))
-		if err != nil {
-			t.Fatalf("CompareSerialized: %v", err)
-		}
-		if !rep.Equivalent {
-			t.Fatalf("raw_nested_and_merge.ell mismatch vs yaml: %s (%+v)", rep.Summary, rep.Differences)
-		}
+		assertELLMatchesYAML(t, ctx, reg, filepath.Join(tierA, "raw_nested_and_merge.ell"), filepath.Join(tierA, "raw_nested_and_merge.yaml"), false)
 	})
 
 	t.Run("all_9_wrapper_types_strict_zero_presence", func(t *testing.T) {
@@ -409,24 +404,15 @@ func TestConformanceC4Fidelity(t *testing.T) {
 		mt, _ := wReg.FindMessageByURL("type.googleapis.com/acme.test.v1.AllWrappers")
 		wrapperFields := []string{"w_bool", "w_int32", "w_int64", "w_uint32", "w_uint64", "w_float", "w_double", "w_string", "w_bytes"}
 		for _, fieldName := range wrapperFields {
-			mutated := proto.Clone(cRes.Envelopes[0].Message)
-			bs := mutated.ProtoReflect()
-			sr := bs.Get(bs.Descriptor().Fields().ByName("static_resources")).Message()
-			lis := sr.Get(sr.Descriptor().Fields().ByName("listeners")).List().Get(0).Message()
-			fc := lis.Get(lis.Descriptor().Fields().ByName("filter_chains")).List().Get(0).Message()
-			nf := fc.Get(fc.Descriptor().Fields().ByName("filters")).List().Get(0).Message()
-			hcmAny := nf.Get(nf.Descriptor().Fields().ByName("typed_config")).Message()
-			var hcmBytes []byte
-			hcmBytes = hcmAny.Get(hcmAny.Descriptor().Fields().ByName("value")).Bytes()
-			hcmMT, _ := wReg.FindMessageByURL("type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager")
-			hcmMsg := hcmMT.New()
-			if err := proto.Unmarshal(hcmBytes, hcmMsg.Interface()); err != nil {
+			mutated := proto.Clone(cRes.Envelopes[0].Message).(*bootstrapv3.Bootstrap)
+			nf := mutated.StaticResources.Listeners[0].FilterChains[0].Filters[0]
+			hcm := &hcmv3.HttpConnectionManager{}
+			if err := nf.GetTypedConfig().UnmarshalTo(hcm); err != nil {
 				t.Fatalf("unmarshal hcm: %v", err)
 			}
-			hf := hcmMsg.Get(hcmMsg.Descriptor().Fields().ByName("http_filters")).List().Get(0).Message()
-			wAny := hf.Get(hf.Descriptor().Fields().ByName("typed_config")).Message()
+			wAny := hcm.HttpFilters[0].GetTypedConfig()
 			dm := dynamicpb.NewMessage(mt.Descriptor())
-			if err := proto.Unmarshal(wAny.Get(wAny.Descriptor().Fields().ByName("value")).Bytes(), dm); err != nil {
+			if err := proto.Unmarshal(wAny.Value, dm); err != nil {
 				t.Fatalf("unmarshal AllWrappers: %v", err)
 			}
 			dm.Clear(mt.Descriptor().Fields().ByName(protoreflect.Name(fieldName)))
@@ -434,12 +420,8 @@ func TestConformanceC4Fidelity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("marshal mutated AllWrappers: %v", err)
 			}
-			wAny.Set(wAny.Descriptor().Fields().ByName("value"), protoreflect.ValueOfBytes(newWBytes))
-			newHCMBytes, err := proto.Marshal(hcmMsg.Interface())
-			if err != nil {
-				t.Fatalf("marshal mutated HCM: %v", err)
-			}
-			hcmAny.Set(hcmAny.Descriptor().Fields().ByName("value"), protoreflect.ValueOfBytes(newHCMBytes))
+			wAny.Value = newWBytes
+			nf.GetTypedConfig().Value = mustPackAny(t, hcm).Value
 
 			mRep, mErr := equiv.CompareEnvelopes(orig, []*schema.XDSMessage{{Message: mutated}}, equiv.DefaultCompareOptions(wReg))
 			if mErr != nil {
@@ -702,36 +684,12 @@ func TestConformanceC5EnvoyOracle(t *testing.T) {
 		}
 		t.Run(f.name, func(t *testing.T) {
 			origEnvs, rawInput, detectedFmt := f.loadInput(t, reg)
-			dOpts := decompiler.DefaultDecompileOptions()
-			dOpts.Registry = reg
-			dOpts.Format = detectedFmt
-
-			var (
-				dRes  *decompiler.DecompileResult
-				dDiag []diag.Diagnostic
-			)
-			if rawInput != nil {
-				dRes, dDiag = decompiler.Decompile(ctx, rawInput, dOpts)
-			} else {
-				dRes, dDiag = decompiler.DecompileEnvelopes(ctx, origEnvs, dOpts)
+			compileFmt := f.compileFormat()
+			_, cRes, err := decompileAndCompile(ctx, reg, f.name, origEnvs, rawInput, detectedFmt, compileFmt, true, false)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if diag.HasErrors(dDiag) {
-				t.Fatalf("Decompile failed: %v", dDiag)
-			}
-			parsed, pDiag := syntax.Parse(f.name+".ell", dRes.Source)
-			if diag.HasErrors(pDiag) {
-				t.Fatalf("Parse failed: %v", pDiag)
-			}
-			cRes, cDiag := compiler.Compile(ctx, []*syntax.File{parsed}, compiler.CompileOptions{
-				Registry:        reg,
-				Format:          f.compileFormat,
-				ValidateProto:   true,
-				AllowUnresolved: true,
-			})
-			if diag.HasErrors(cDiag) {
-				t.Fatalf("Compile failed: %v", cDiag)
-			}
-			vDiags := validator.Validate(ctx, cRes.Output, f.compileFormat)
+			vDiags := validator.Validate(ctx, cRes.Output, compileFmt)
 			if diag.HasErrors(vDiags) {
 				t.Fatalf("C-5 envoy --mode validate failed for %s: %v", f.name, vDiags)
 			}

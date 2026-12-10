@@ -340,7 +340,7 @@ func TestConfigDumpExtractionDedupAndOverlayRebasing(t *testing.T) {
 	// [11] Secret "s_static"
 	if len(envs) != 12 {
 		for i, e := range envs {
-			t.Logf("env[%d]: %s name=%q overlays=%+v", i, e.Message.ProtoReflect().Descriptor().FullName(), extractResourceName(e.Message), e.UnregisteredAnys)
+			t.Logf("env[%d]: %s name=%q overlays=%+v", i, e.Message.ProtoReflect().Descriptor().FullName(), ExtractResourceName(e.Message), e.UnregisteredAnys)
 		}
 		t.Fatalf("expected 12 normalized envelopes, got %d", len(envs))
 	}

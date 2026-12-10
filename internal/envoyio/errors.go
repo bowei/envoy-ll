@@ -6,11 +6,13 @@
 package envoyio
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/envoy-little-lang/ell/internal/diag"
 )
@@ -44,42 +46,10 @@ const (
 	CodeInfoValidateOK      = "I5201"
 )
 
-// ErrorCategory classifies an envoyio diagnostic or error so internal/cli can
-// map it deterministically to canonical exit codes (1, 2, or 4).
-type ErrorCategory uint8
-
-const (
-	// CategoryNone indicates no error (success, warning, or info).
-	CategoryNone ErrorCategory = iota
-	// CategoryUsage maps to CLI exit code 2 (invalid URL/TLS/NodeID/format).
-	CategoryUsage
-	// CategoryConfigRejection maps to CLI exit code 1 (Envoy rejected config).
-	CategoryConfigRejection
-	// CategoryEnvoyFailure maps to CLI exit code 4 (network/timeout/missing-binary/crash).
-	CategoryEnvoyFailure
-)
-
-// String returns the canonical human-readable name of the error category.
-func (c ErrorCategory) String() string {
-	switch c {
-	case CategoryNone:
-		return "none"
-	case CategoryUsage:
-		return "usage"
-	case CategoryConfigRejection:
-		return "config_rejection"
-	case CategoryEnvoyFailure:
-		return "envoy_failure"
-	default:
-		return "unknown"
-	}
-}
-
-// IOError wraps a structured diag.Diagnostic (E5xxx) alongside its exit-code
-// classification category and optional underlying cause.
+// IOError wraps a structured diag.Diagnostic (E5xxx) alongside an optional
+// underlying cause error.
 type IOError struct {
 	Diagnostic diag.Diagnostic
-	Category   ErrorCategory
 	Cause      error
 }
 
@@ -99,78 +69,38 @@ func (e *IOError) Unwrap() error {
 	return e.Cause
 }
 
-// ClassifyCode maps an envoyio diagnostic code to its ErrorCategory.
-func ClassifyCode(code string) ErrorCategory {
-	switch code {
-	case CodeInvalidAdminURL, CodeInvalidTLSConfig, CodeMissingNodeID, CodeValidatorFormatError:
-		return CategoryUsage
-	case CodeValidatorRejected:
-		return CategoryConfigRejection
-	case CodeAdminConnError, CodeAdminHTTPStatus, CodeAdminBodyTooLarge, CodeAdminTimeout,
-		CodeADSStreamError, CodeADSTimeout,
-		CodeValidatorBinNotFound, CodeValidatorTimeout, CodeValidatorExecError:
-		return CategoryEnvoyFailure
-	default:
-		return CategoryNone
+func newIOError(code, message, hint string, cause error) *IOError {
+	return &IOError{
+		Diagnostic: diag.Diagnostic{
+			Code:     code,
+			Severity: diag.SeverityError,
+			Message:  message,
+			Hint:     hint,
+		},
+		Cause: cause,
 	}
 }
 
 // IsUsageCode reports whether code maps to CLI exit code 2.
 func IsUsageCode(code string) bool {
-	return ClassifyCode(code) == CategoryUsage
-}
-
-// IsConfigRejectionCode reports whether code maps to CLI exit code 1.
-func IsConfigRejectionCode(code string) bool {
-	return ClassifyCode(code) == CategoryConfigRejection
+	switch code {
+	case CodeInvalidAdminURL, CodeInvalidTLSConfig, CodeMissingNodeID, CodeValidatorFormatError:
+		return true
+	default:
+		return false
+	}
 }
 
 // IsEnvoyFailureCode reports whether code maps to CLI exit code 4.
 func IsEnvoyFailureCode(code string) bool {
-	return ClassifyCode(code) == CategoryEnvoyFailure
-}
-
-// ClassifyDiagnostics returns the highest-precedence ErrorCategory present in
-// diags following Proposal 05 §2.2 exit-code precedence:
-// CategoryUsage (exit 2) > CategoryEnvoyFailure (exit 4) > CategoryConfigRejection (exit 1).
-func ClassifyDiagnostics(diags []diag.Diagnostic) ErrorCategory {
-	var hasEnvoyFailure bool
-	var hasConfigRejection bool
-	for _, d := range diags {
-		if d.Severity != diag.SeverityError {
-			continue
-		}
-		switch ClassifyCode(d.Code) {
-		case CategoryUsage:
-			return CategoryUsage
-		case CategoryEnvoyFailure:
-			hasEnvoyFailure = true
-		case CategoryConfigRejection:
-			hasConfigRejection = true
-		}
+	switch code {
+	case CodeAdminConnError, CodeAdminHTTPStatus, CodeAdminBodyTooLarge, CodeAdminTimeout,
+		CodeADSStreamError, CodeADSTimeout,
+		CodeValidatorBinNotFound, CodeValidatorTimeout, CodeValidatorExecError:
+		return true
+	default:
+		return false
 	}
-	if hasEnvoyFailure {
-		return CategoryEnvoyFailure
-	}
-	if hasConfigRejection {
-		return CategoryConfigRejection
-	}
-	return CategoryNone
-}
-
-// ClassifyError extracts the ErrorCategory from an error (if it is an *IOError).
-func ClassifyError(err error) ErrorCategory {
-	if err == nil {
-		return CategoryNone
-	}
-	var ioErr *IOError
-	if errors.As(err, &ioErr) {
-		if ioErr.Category != CategoryNone {
-			return ioErr.Category
-		}
-		return ClassifyCode(ioErr.Diagnostic.Code)
-	}
-	return CategoryNone
 }
 
 // buildTLSConfig constructs a TLS 1.2+ configuration, optionally loading a custom
@@ -184,29 +114,41 @@ func buildTLSConfig(caCertPath string) (*tls.Config, error) {
 	}
 	pemBytes, err := os.ReadFile(caCertPath)
 	if err != nil {
-		return nil, &IOError{
-			Diagnostic: diag.Diagnostic{
-				Code:     CodeInvalidTLSConfig,
-				Severity: diag.SeverityError,
-				Message:  fmt.Sprintf("failed to read CA certificate file %q: %v", caCertPath, err),
-				Hint:     "verify that --ca-cert points to a readable PEM certificate bundle",
-			},
-			Category: CategoryUsage,
-			Cause:    err,
-		}
+		return nil, newIOError(
+			CodeInvalidTLSConfig,
+			fmt.Sprintf("failed to read CA certificate file %q: %v", caCertPath, err),
+			"verify that --ca-cert points to a readable PEM certificate bundle",
+			err,
+		)
 	}
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(pemBytes) {
-		return nil, &IOError{
-			Diagnostic: diag.Diagnostic{
-				Code:     CodeInvalidTLSConfig,
-				Severity: diag.SeverityError,
-				Message:  fmt.Sprintf("CA certificate file %q contains no valid PEM certificates", caCertPath),
-				Hint:     "provide a valid PEM-encoded CA certificate bundle via --ca-cert",
-			},
-			Category: CategoryUsage,
-		}
+		return nil, newIOError(
+			CodeInvalidTLSConfig,
+			fmt.Sprintf("CA certificate file %q contains no valid PEM certificates", caCertPath),
+			"provide a valid PEM-encoded CA certificate bundle via --ca-cert",
+			nil,
+		)
 	}
 	cfg.RootCAs = pool
 	return cfg, nil
+}
+
+func isDeadlineExceeded(err error, ctx context.Context) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	return ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)
+}
+
+func isTLSError(err error) bool {
+	var certErr x509.UnknownAuthorityError
+	var hostErr x509.HostnameError
+	var invErr x509.CertificateInvalidError
+	var recErr tls.RecordHeaderError
+	if errors.As(err, &certErr) || errors.As(err, &hostErr) || errors.As(err, &invErr) || errors.As(err, &recErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "x509:") || strings.Contains(msg, "tls:")
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/envoy-little-lang/ell/internal/diag"
 	"github.com/envoy-little-lang/ell/internal/ir"
+	"github.com/envoy-little-lang/ell/internal/schema"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -241,6 +242,10 @@ func (e *emitter) assignMapField(msg protoreflect.Message, fd protoreflect.Field
 		e.dc.errf(CodeTypeMismatch, span, fieldPath, "", "expected object { ... } for map field %q", fd.Name())
 		return false
 	}
+	return e.assignMapEntries(msg, fd, ov, fieldPath, nil, "")
+}
+
+func (e *emitter) assignMapEntries(msg protoreflect.Message, fd protoreflect.FieldDescriptor, ov *ir.ObjectValue, fieldPath string, pop *populatedTree, rawFieldName string) bool {
 	m := msg.Mutable(fd).Map()
 	keyDesc := fd.MapKey()
 	valDesc := fd.MapValue()
@@ -255,6 +260,20 @@ func (e *emitter) assignMapField(msg protoreflect.Message, fd protoreflect.Field
 	allOK := true
 	for _, kv := range entries {
 		elemPath := joinProtoMapKey(fieldPath, keyDesc.Kind(), kv.Name)
+		if pop != nil && pop.mapKeys != nil && pop.mapKeys[fd.Number()] != nil {
+			if prevSpan, exists := pop.mapKeys[fd.Number()][kv.Name]; exists {
+				e.dc.errf(
+					CodeRawCollision,
+					kv.Span,
+					elemPath,
+					"remove conflicting map key or the entry at "+formatSpanLocation(prevSpan),
+					"raw map key %q on field %q collides with key already set at %s",
+					kv.Name, rawFieldName, formatSpanLocation(prevSpan),
+				)
+				allOK = false
+				continue
+			}
+		}
 		mk, ok := e.parseMapKey(keyDesc.Kind(), kv.Name, kv.Span, elemPath)
 		if !ok {
 			allOK = false
@@ -267,6 +286,9 @@ func (e *emitter) assignMapField(msg protoreflect.Message, fd protoreflect.Field
 			continue
 		}
 		m.Set(mk, mv)
+		if pop != nil {
+			pop.markMapKey(fd.Number(), kv.Name, kv.Span)
+		}
 	}
 	return allOK
 }
@@ -291,81 +313,29 @@ func (e *emitter) buildMapValue(m protoreflect.Map, valDesc protoreflect.FieldDe
 }
 
 func (e *emitter) parseMapKey(kind protoreflect.Kind, raw string, span diag.Span, protoPath string) (protoreflect.MapKey, bool) {
-	switch kind {
-	case protoreflect.StringKind:
-		return protoreflect.ValueOfString(raw).MapKey(), true
-	case protoreflect.BoolKind:
-		b, err := strconv.ParseBool(raw)
-		if err != nil {
-			e.dc.errf(CodeTypeMismatch, span, protoPath, "use \"true\" or \"false\"", "invalid boolean map key %q", raw)
-			return protoreflect.MapKey{}, false
+	mk, err := schema.ParseProtoMapKey(kind, raw)
+	if err != nil {
+		code := CodeTypeMismatch
+		if ne, ok := err.(*strconv.NumError); ok && ne.Err == strconv.ErrRange {
+			code = CodeRangeOverflow
 		}
-		return protoreflect.ValueOfBool(b).MapKey(), true
-	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
-		v, err := strconv.ParseInt(raw, 10, 32)
-		if err != nil {
-			code := CodeTypeMismatch
-			if _, ok := err.(*strconv.NumError); ok && err.(*strconv.NumError).Err == strconv.ErrRange {
-				code = CodeRangeOverflow
-			}
-			e.dc.errf(code, span, protoPath, "", "invalid int32 map key %q: %v", raw, err)
-			return protoreflect.MapKey{}, false
+		hint := ""
+		if kind == protoreflect.BoolKind {
+			hint = `use "true" or "false"`
 		}
-		return protoreflect.ValueOfInt32(int32(v)).MapKey(), true
-	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
-		v, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
-			code := CodeTypeMismatch
-			if ne, ok := err.(*strconv.NumError); ok && ne.Err == strconv.ErrRange {
-				code = CodeRangeOverflow
-			}
-			e.dc.errf(code, span, protoPath, "", "invalid int64 map key %q: %v", raw, err)
-			return protoreflect.MapKey{}, false
-		}
-		return protoreflect.ValueOfInt64(v).MapKey(), true
-	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
-		v, err := strconv.ParseUint(raw, 10, 32)
-		if err != nil {
-			code := CodeTypeMismatch
-			if ne, ok := err.(*strconv.NumError); ok && ne.Err == strconv.ErrRange {
-				code = CodeRangeOverflow
-			}
-			e.dc.errf(code, span, protoPath, "", "invalid uint32 map key %q: %v", raw, err)
-			return protoreflect.MapKey{}, false
-		}
-		return protoreflect.ValueOfUint32(uint32(v)).MapKey(), true
-	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
-		v, err := strconv.ParseUint(raw, 10, 64)
-		if err != nil {
-			code := CodeTypeMismatch
-			if ne, ok := err.(*strconv.NumError); ok && ne.Err == strconv.ErrRange {
-				code = CodeRangeOverflow
-			}
-			e.dc.errf(code, span, protoPath, "", "invalid uint64 map key %q: %v", raw, err)
-			return protoreflect.MapKey{}, false
-		}
-		return protoreflect.ValueOfUint64(v).MapKey(), true
-	default:
-		e.dc.errf(CodeTypeMismatch, span, protoPath, "", "unsupported protobuf map key kind %v", kind)
+		e.dc.errf(code, span, protoPath, hint, "invalid %v map key %q: %v", kind, raw, err)
 		return protoreflect.MapKey{}, false
 	}
+	return mk, true
 }
 
 func (e *emitter) populateSubMessage(sub protoreflect.Message, md protoreflect.MessageDescriptor, val ir.Value, protoPath string, span diag.Span) bool {
 	fullName := md.FullName()
 
-	switch fullName {
-	case "google.protobuf.BoolValue",
-		"google.protobuf.Int32Value",
-		"google.protobuf.Int64Value",
-		"google.protobuf.UInt32Value",
-		"google.protobuf.UInt64Value",
-		"google.protobuf.FloatValue",
-		"google.protobuf.DoubleValue",
-		"google.protobuf.StringValue",
-		"google.protobuf.BytesValue":
+	if schema.IsWrapperType(fullName) {
 		return e.populateWrapperMessage(sub, md, val, protoPath, span)
-
+	}
+	switch fullName {
 	case "google.protobuf.Duration":
 		return e.populateDurationMessage(sub, md, val, protoPath, span)
 
@@ -397,16 +367,7 @@ func (e *emitter) populateSubMessage(sub protoreflect.Message, md protoreflect.M
 			if dsMsg == nil {
 				return false
 			}
-			raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(dsMsg)
-			if err != nil {
-				e.dc.errf(CodeEncodeFailed, span, protoPath, "", "failed to marshal DataSource: %v", err)
-				return false
-			}
-			if err := proto.Unmarshal(raw, sub.Interface()); err != nil {
-				e.dc.errf(CodeEncodeFailed, span, protoPath, "", "failed to populate DataSource: %v", err)
-				return false
-			}
-			return true
+			return copyProtoIntoReflect(dsMsg, sub, protoPath, span, e)
 		}
 	}
 
@@ -470,7 +431,7 @@ func (e *emitter) populateDurationMessage(sub protoreflect.Message, md protorefl
 	nanosFD := md.Fields().ByName("nanos")
 	switch x := val.(type) {
 	case *ir.DurationValue:
-		if x.Seconds < minProtoDurationSec || x.Seconds > maxProtoDurationSec || x.Nanos < -999999999 || x.Nanos > 999999999 || (x.Seconds > 0 && x.Nanos < 0) || (x.Seconds < 0 && x.Nanos > 0) {
+		if x.Validate() != nil {
 			e.dc.errf(CodeRangeOverflow, span, protoPath, "", "duration out of google.protobuf.Duration range")
 			return false
 		}
@@ -613,7 +574,7 @@ func buildValuePB(val ir.Value) (*structpb.Value, error) {
 	case *ir.ByteSizeValue:
 		return structpb.NewNumberValue(float64(x.Bytes)), nil
 	case *ir.DurationValue:
-		return structpb.NewStringValue(formatProtoJSONDuration(x.Seconds, x.Nanos)), nil
+		return structpb.NewStringValue(x.FormatProtoJSON()), nil
 	case *ir.EnumValue:
 		if x.IsExplicitNumber {
 			return structpb.NewNumberValue(float64(x.Number)), nil
@@ -723,18 +684,7 @@ func (e *emitter) populateAnyMessage(sub protoreflect.Message, val ir.Value, pro
 }
 
 func writeAnyToReflect(msg protoreflect.Message, typeURL string, val []byte) {
-	if a, ok := msg.Interface().(*anypb.Any); ok {
-		a.TypeUrl = typeURL
-		a.Value = val
-		return
-	}
-	fields := msg.Descriptor().Fields()
-	if fd := fields.ByName("type_url"); fd != nil {
-		msg.Set(fd, protoreflect.ValueOfString(typeURL))
-	}
-	if fd := fields.ByName("value"); fd != nil && len(val) > 0 {
-		msg.Set(fd, protoreflect.ValueOfBytes(val))
-	}
+	schema.WriteAnyFields(msg, typeURL, val)
 }
 
 func (e *emitter) convertEnumValue(ed protoreflect.EnumDescriptor, val ir.Value, protoPath string, span diag.Span) (protoreflect.EnumNumber, bool) {

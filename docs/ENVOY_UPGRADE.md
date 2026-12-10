@@ -63,7 +63,7 @@ make gen-envoy
 This runs four steps in order:
 1. `cmd/gen-envoy-pins` → updates `internal/envoyver/version_gen.go` and version chips in `docs/language-reference.html`.
 2. `cmd/gen-envoyv3init` → regenerates `internal/schema/envoyv3init/init.go` with all newly added compatible Envoy v3 & CNCF xDS packages.
-   - *If it fails with an unapproved external dependency*: decide whether to add that module to `go.mod` or add its prefix with justification to `ExcludedExternalModulePrefixes` in `internal/envoyver/packages.go`.
+   - *If it fails with an unapproved external dependency*: decide whether to add that module to `go.mod` or add its prefix with justification to `ExcludedExternalModulePrefixes` in `internal/envoyver/pinning/packages.go`.
 3. `scripts/gen-protodocs.sh` → fetches pinned `.proto` repos and SHA-256-verified `protoc` (with bundled WKTs), verifies 1:1 field and enum parity via `--verify-registry-match`, and writes `internal/protodocs/envoy_v3_docs.json.gz`.
    - *If `--verify-registry-match` fails*: `ENVOY_PROTO_COMMIT` or one of the transitive proto commits does not match the descriptors in `go.mod`. Correct the commit SHA in `build/envoy-version.env` and re-run.
 4. `make gen-examples` → rebuilds `bin/ell` and regenerates `examples/diff/diff.html`.
@@ -80,9 +80,9 @@ Include this report in the PR description and audit every section:
 
 1. **Build Breakages (`go build ./...`)**: Fix any Go struct field renames or removals in `internal/compiler/emit_tier1.go` and `internal/decompiler/tier1_*.go`.
 2. **Tier-1 Message Impact**: Review added, removed, type-changed, or newly deprecated fields on the 29 Tier-1 message types.
-3. **Reserved Keyword Collisions**: If a newly added Envoy field on a Tier-1 message collides with `reservedTier1Keys` (`internal/decompiler/accounting.go`), verify `raw {}` routing and `internal/cli/html_docs.go` handling.
-4. **Deprecations & Sugar Docs**: Check whether any newly deprecated field affects canonical Tier-1 decompilation, conformance fixtures (`W3003`/`W4002`), or `internal/cli/html_docs_sugar.go`.
-5. **Curated Tables**: Optionally add prominent new extensions to `canonicalExtensionTable` (`internal/schema/tier.go`) and any new non-`_bytes` byte-count fields to `byteSizeCuratedFields` (`internal/schema/bytesize.go`, plus `BYTE_SIZE_CURATED` in `internal/cli/assets/doc_inspector.js`).
+3. **Reserved Keyword Collisions**: If a newly added Envoy field on a Tier-1 message collides with `reservedTier1Keys` (`internal/schema/tier.go`), verify `raw {}` routing and `internal/htmlview/html_docs.go` handling.
+4. **Deprecations & Sugar Docs**: Check whether any newly deprecated field affects canonical Tier-1 decompilation, conformance fixtures (`W3003`/`W4002`), or `internal/htmlview/html_docs_sugar.go` / `internal/htmlview/assets/sugar_docs.json`.
+5. **Curated Tables**: Optionally add prominent new extensions to `canonicalExtensionTable` (`internal/schema/tier.go`) and any new non-`_bytes` byte-count fields to `byteSizeCuratedFields` (`internal/schema/bytesize.go`, automatically propagated to the HTML doc inspector via `FieldDoc.ByteSize`).
 
 ---
 

@@ -1,8 +1,9 @@
-package cli
+package htmlview
 
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -75,24 +76,20 @@ type dfEdge struct {
 // Existing symbol anchors from htmlSymbolIndex / diffSymbolIndex are reused when present;
 // sub-nodes without a symbol definition receive deterministic "df-..." IDs.
 type dfAnchorRegistry struct {
-	itemAnchor         map[*elldiff.ItemDiff]string
-	blockAnchor        map[*syntax.Block]string
-	attrAnchor         map[*syntax.Attribute]string
-	entryAnchor        map[*syntax.ObjectEntry]string
-	objEntryDiffAnchor map[*elldiff.ObjectEntryDiff]string
+	itemAnchor  map[*elldiff.ItemDiff]string
+	blockAnchor map[*syntax.Block]string
+	attrAnchor  map[*syntax.Attribute]string
+	entryAnchor map[*syntax.ObjectEntry]string
 
-	usedIDs map[string]int
-	seq     int
+	seq int
 }
 
 func newDFAnchorRegistry() *dfAnchorRegistry {
 	return &dfAnchorRegistry{
-		itemAnchor:         make(map[*elldiff.ItemDiff]string),
-		blockAnchor:        make(map[*syntax.Block]string),
-		attrAnchor:         make(map[*syntax.Attribute]string),
-		entryAnchor:        make(map[*syntax.ObjectEntry]string),
-		objEntryDiffAnchor: make(map[*elldiff.ObjectEntryDiff]string),
-		usedIDs:            make(map[string]int),
+		itemAnchor:  make(map[*elldiff.ItemDiff]string),
+		blockAnchor: make(map[*syntax.Block]string),
+		attrAnchor:  make(map[*syntax.Attribute]string),
+		entryAnchor: make(map[*syntax.ObjectEntry]string),
 	}
 }
 
@@ -127,13 +124,6 @@ func (a *dfAnchorRegistry) lookupEntry(ent *syntax.ObjectEntry) string {
 		return ""
 	}
 	return a.entryAnchor[ent]
-}
-
-func (a *dfAnchorRegistry) lookupObjEntryDiff(ed *elldiff.ObjectEntryDiff) string {
-	if a == nil || ed == nil {
-		return ""
-	}
-	return a.objEntryDiffAnchor[ed]
 }
 
 // dfEntry unifies a CST item (view mode or Unchanged/Added/Removed diff subtree)
@@ -248,16 +238,67 @@ func (e dfEntry) children() []dfEntry {
 	return out
 }
 
+// symbolAnchorLookup abstracts existing definition anchor resolution across
+// View (htmlSymbolIndex) and Diff (diffSymbolIndex) symbol tables.
+type symbolAnchorLookup interface {
+	lookupSymbolAnchor(diff *elldiff.ItemDiff, blk *syntax.Block, attr *syntax.Attribute) string
+}
+
+func (idx *htmlSymbolIndex) lookupSymbolAnchor(_ *elldiff.ItemDiff, blk *syntax.Block, attr *syntax.Attribute) string {
+	if idx == nil {
+		return ""
+	}
+	if blk != nil {
+		if id := idx.blockAnchor[blk]; id != "" {
+			return id
+		}
+	}
+	if attr != nil {
+		if id := idx.attrAnchor[attr]; id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func (idx *diffSymbolIndex) lookupSymbolAnchor(diff *elldiff.ItemDiff, blk *syntax.Block, attr *syntax.Attribute) string {
+	if idx == nil {
+		return ""
+	}
+	if diff != nil {
+		if d := idx.itemDef[diff]; d != nil && d.anchor != "" {
+			return d.anchor
+		}
+	}
+	if blk != nil {
+		if d := idx.blockDef[blk]; d != nil && d.anchor != "" {
+			return d.anchor
+		}
+	}
+	if attr != nil {
+		if d := idx.attrDef[attr]; d != nil && d.anchor != "" {
+			return d.anchor
+		}
+	}
+	return ""
+}
+
+func selectByChange[T any](ch elldiff.ChangeKind, left, right T) T {
+	if ch == elldiff.Removed {
+		return left
+	}
+	return right
+}
+
 // dfExtractor builds a dataflowGraph and dfAnchorRegistry for either View or Diff mode.
 type dfExtractor struct {
-	mode      string
-	viewSyms  *htmlSymbolIndex
-	diffSyms  *diffSymbolIndex
-	anchors   *dfAnchorRegistry
-	graph     *dataflowGraph
-	nodeSeq   int
-	subSeq    int
-	edgeSeq   int
+	mode    string
+	syms    symbolAnchorLookup
+	anchors *dfAnchorRegistry
+	graph   *dataflowGraph
+	nodeSeq int
+	subSeq  int
+	edgeSeq int
 
 	leftLets     map[string]*syntax.LetDecl
 	rightLets    map[string]*syntax.LetDecl
@@ -294,11 +335,10 @@ type dfIndexedTop struct {
 	node  *dfNode
 }
 
-func newDFExtractor(mode string, viewSyms *htmlSymbolIndex, diffSyms *diffSymbolIndex) *dfExtractor {
+func newDFExtractor(mode string, syms symbolAnchorLookup) *dfExtractor {
 	return &dfExtractor{
 		mode:         mode,
-		viewSyms:     viewSyms,
-		diffSyms:     diffSyms,
+		syms:         syms,
 		anchors:      newDFAnchorRegistry(),
 		graph:        &dataflowGraph{Mode: mode},
 		leftLets:     make(map[string]*syntax.LetDecl),
@@ -313,7 +353,7 @@ func newDFExtractor(mode string, viewSyms *htmlSymbolIndex, diffSyms *diffSymbol
 }
 
 func extractFileDataflow(file *syntax.File, syms *htmlSymbolIndex) (*dataflowGraph, *dfAnchorRegistry) {
-	ext := newDFExtractor("view", syms, nil)
+	ext := newDFExtractor("view", syms)
 	if file == nil {
 		return ext.graph, ext.anchors
 	}
@@ -332,7 +372,7 @@ func extractFileDataflow(file *syntax.File, syms *htmlSymbolIndex) (*dataflowGra
 }
 
 func extractDiffDataflow(diff *elldiff.DocumentDiff, syms *diffSymbolIndex) (*dataflowGraph, *dfAnchorRegistry) {
-	ext := newDFExtractor("diff", nil, syms)
+	ext := newDFExtractor("diff", syms)
 	if diff == nil {
 		return ext.graph, ext.anchors
 	}
@@ -421,33 +461,9 @@ func (x *dfExtractor) addEdge(e *dfEdge) {
 // anchorFor returns (and lazily mints) the unique DOM id for e.
 func (x *dfExtractor) anchorFor(e dfEntry, kind string) string {
 	// 1. Reuse existing symbol anchor if present.
-	if x.viewSyms != nil {
-		if blk := e.authBlock(); blk != nil {
-			if id := x.viewSyms.blockAnchor[blk]; id != "" {
-				return id
-			}
-		}
-		if attr := e.authAttr(); attr != nil {
-			if id := x.viewSyms.attrAnchor[attr]; id != "" {
-				return id
-			}
-		}
-	}
-	if x.diffSyms != nil {
-		if e.diff != nil {
-			if d := x.diffSyms.itemDef[e.diff]; d != nil && d.anchor != "" {
-				return d.anchor
-			}
-		}
-		if blk := e.authBlock(); blk != nil {
-			if d := x.diffSyms.blockDef[blk]; d != nil && d.anchor != "" {
-				return d.anchor
-			}
-		}
-		if attr := e.authAttr(); attr != nil {
-			if d := x.diffSyms.attrDef[attr]; d != nil && d.anchor != "" {
-				return d.anchor
-			}
+	if x.syms != nil {
+		if id := x.syms.lookupSymbolAnchor(e.diff, e.authBlock(), e.authAttr()); id != "" {
+			return id
 		}
 	}
 
@@ -484,15 +500,7 @@ func (x *dfExtractor) anchorFor(e dfEntry, kind string) string {
 	return ""
 }
 
-func (x *dfExtractor) anchorForObjectEntry(ent *syntax.ObjectEntry, ed *elldiff.ObjectEntryDiff, kind string) string {
-	if ed != nil {
-		if id := x.anchors.objEntryDiffAnchor[ed]; id != "" {
-			return id
-		}
-		id := x.anchors.mint(kind)
-		x.anchors.objEntryDiffAnchor[ed] = id
-		return id
-	}
+func (x *dfExtractor) anchorForObjectEntry(ent *syntax.ObjectEntry, kind string) string {
 	if ent != nil {
 		if id := x.anchors.entryAnchor[ent]; id != "" {
 			return id
@@ -504,11 +512,7 @@ func (x *dfExtractor) anchorForObjectEntry(ent *syntax.ObjectEntry, ed *elldiff.
 	return ""
 }
 
-func (x *dfExtractor) lookupNode(kind, name string, refChange elldiff.ChangeKind) *dfNode {
-	if name == "" {
-		return nil
-	}
-	cands := x.byKindName[kind][name]
+func selectNodeByChange(cands []*dfNode, refChange elldiff.ChangeKind, fallbackFirst bool) *dfNode {
 	if len(cands) == 0 {
 		return nil
 	}
@@ -519,14 +523,12 @@ func (x *dfExtractor) lookupNode(kind, name string, refChange elldiff.ChangeKind
 				return n
 			}
 		}
-		return nil
 	case elldiff.Added:
 		for _, n := range cands {
 			if n.Diff != "removed" {
 				return n
 			}
 		}
-		return nil
 	default:
 		for _, n := range cands {
 			if n.Diff == "unchanged" || n.Diff == "modified" {
@@ -540,12 +542,23 @@ func (x *dfExtractor) lookupNode(kind, name string, refChange elldiff.ChangeKind
 		}
 		return cands[0]
 	}
+	if fallbackFirst {
+		return cands[0]
+	}
+	return nil
+}
+
+func (x *dfExtractor) lookupNode(kind, name string, refChange elldiff.ChangeKind) *dfNode {
+	if name == "" {
+		return nil
+	}
+	return selectNodeByChange(x.byKindName[kind][name], refChange, false)
 }
 
 func (x *dfExtractor) getOrCreateExternal(kind, name, refAnchor string, refChange elldiff.ChangeKind) *dfNode {
 	key := kind + ":" + name
 	if existing, ok := x.extNodes[key]; ok {
-		if refAnchor != "" && !containsString(existing.RefAnchors, refAnchor) {
+		if refAnchor != "" && !slices.Contains(existing.RefAnchors, refAnchor) {
 			existing.RefAnchors = append(existing.RefAnchors, refAnchor)
 		}
 		// If referenced from both sides (or changed), reconcile diff status.
@@ -592,7 +605,7 @@ func (x *dfExtractor) getOrCreateDrop(refAnchor string, refChange elldiff.Change
 		}
 		x.graph.Nodes = append(x.graph.Nodes, x.dropNode)
 	}
-	if refAnchor != "" && !containsString(x.dropNode.RefAnchors, refAnchor) {
+	if refAnchor != "" && !slices.Contains(x.dropNode.RefAnchors, refAnchor) {
 		x.dropNode.RefAnchors = append(x.dropNode.RefAnchors, refAnchor)
 	}
 	return x.dropNode
@@ -606,17 +619,11 @@ func (x *dfExtractor) resolveTargetNode(kind, name, refAnchor string, refChange 
 }
 
 func (x *dfExtractor) letsFor(ch elldiff.ChangeKind) map[string]*syntax.LetDecl {
-	if ch == elldiff.Removed {
-		return x.leftLets
-	}
-	return x.rightLets
+	return selectByChange(ch, x.leftLets, x.rightLets)
 }
 
 func (x *dfExtractor) aliasesFor(ch elldiff.ChangeKind) map[string]string {
-	if ch == elldiff.Removed {
-		return x.leftAliases
-	}
-	return x.rightAliases
+	return selectByChange(ch, x.leftAliases, x.rightAliases)
 }
 
 func (x *dfExtractor) indirectLetHint(blk *syntax.Block) string {
@@ -677,13 +684,44 @@ func (x *dfExtractor) run(topItems []dfEntry) {
 	x.finalize()
 }
 
+type topResourceSpec struct {
+	idPrefix string
+	subtitle string
+	badges   []string
+}
+
+var topResourceSpecs = map[string]topResourceSpec{
+	"listener":     {idPrefix: "lis"},
+	"route_config": {idPrefix: "rc", subtitle: "RDS", badges: []string{"RDS"}},
+	"cluster":      {idPrefix: "clus"},
+	"endpoints":    {idPrefix: "eds", subtitle: "EDS", badges: []string{"EDS"}},
+	"secret":       {idPrefix: "sec", subtitle: "SDS"},
+}
+
+func (x *dfExtractor) topResourceBucket(kind string) *[]dfIndexedTop {
+	switch kind {
+	case "listener":
+		return &x.listeners
+	case "route_config":
+		return &x.routeConfigs
+	case "cluster":
+		return &x.clusters
+	case "endpoints":
+		return &x.endpoints
+	case "secret":
+		return &x.secrets
+	default:
+		return nil
+	}
+}
+
 func (x *dfExtractor) indexTopEntry(it dfEntry) {
 	blk := it.authBlock()
 	if blk == nil || blk.Type.Kind == syntax.TokenDirective {
 		return
 	}
-	switch blk.Type.Raw {
-	case "bootstrap":
+	kind := blk.Type.Raw
+	if kind == "bootstrap" {
 		x.bootstraps = append(x.bootstraps, it)
 		// Also index any inline listeners/clusters/secrets placed directly inside bootstrap {}.
 		for _, ch := range it.children() {
@@ -698,91 +736,29 @@ func (x *dfExtractor) indexTopEntry(it dfEntry) {
 				}
 			}
 		}
-	case "listener":
-		name := it.firstLabel()
-		if name == "" {
-			name = fmt.Sprintf("listener_%d", len(x.listeners)+1)
-		}
-		n := &dfNode{
-			ID:        x.nextNodeID("lis"),
-			Kind:      "listener",
-			Name:      name,
-			Anchor:    x.anchorFor(it, "lis"),
-			Diff:      it.change.String(),
-			ProtoType: "envoy.config.listener.v3.Listener",
-		}
-		x.registerNode(n)
-		x.listeners = append(x.listeners, dfIndexedTop{entry: it, node: n})
-
-	case "route_config":
-		name := it.firstLabel()
-		if name == "" {
-			name = fmt.Sprintf("route_config_%d", len(x.routeConfigs)+1)
-		}
-		n := &dfNode{
-			ID:        x.nextNodeID("rc"),
-			Kind:      "route_config",
-			Name:      name,
-			Subtitle:  "RDS",
-			Anchor:    x.anchorFor(it, "rc"),
-			Diff:      it.change.String(),
-			ProtoType: "envoy.config.route.v3.RouteConfiguration",
-			Badges:    []string{"RDS"},
-		}
-		x.registerNode(n)
-		x.routeConfigs = append(x.routeConfigs, dfIndexedTop{entry: it, node: n})
-
-	case "cluster":
-		name := it.firstLabel()
-		if name == "" {
-			name = fmt.Sprintf("cluster_%d", len(x.clusters)+1)
-		}
-		n := &dfNode{
-			ID:        x.nextNodeID("clus"),
-			Kind:      "cluster",
-			Name:      name,
-			Anchor:    x.anchorFor(it, "clus"),
-			Diff:      it.change.String(),
-			ProtoType: "envoy.config.cluster.v3.Cluster",
-		}
-		x.registerNode(n)
-		x.clusters = append(x.clusters, dfIndexedTop{entry: it, node: n})
-
-	case "endpoints":
-		name := it.firstLabel()
-		if name == "" {
-			name = fmt.Sprintf("endpoints_%d", len(x.endpoints)+1)
-		}
-		n := &dfNode{
-			ID:        x.nextNodeID("eds"),
-			Kind:      "endpoints",
-			Name:      name,
-			Subtitle:  "EDS",
-			Anchor:    x.anchorFor(it, "eds"),
-			Diff:      it.change.String(),
-			ProtoType: "envoy.config.endpoint.v3.ClusterLoadAssignment",
-			Badges:    []string{"EDS"},
-		}
-		x.registerNode(n)
-		x.endpoints = append(x.endpoints, dfIndexedTop{entry: it, node: n})
-
-	case "secret":
-		name := it.firstLabel()
-		if name == "" {
-			name = fmt.Sprintf("secret_%d", len(x.secrets)+1)
-		}
-		n := &dfNode{
-			ID:        x.nextNodeID("sec"),
-			Kind:      "secret",
-			Name:      name,
-			Subtitle:  "SDS",
-			Anchor:    x.anchorFor(it, "sec"),
-			Diff:      it.change.String(),
-			ProtoType: "envoy.extensions.transport_sockets.tls.v3.Secret",
-		}
-		x.registerNode(n)
-		x.secrets = append(x.secrets, dfIndexedTop{entry: it, node: n})
+		return
 	}
+	spec, ok := topResourceSpecs[kind]
+	if !ok {
+		return
+	}
+	bucket := x.topResourceBucket(kind)
+	name := it.firstLabel()
+	if name == "" {
+		name = fmt.Sprintf("%s_%d", kind, len(*bucket)+1)
+	}
+	n := &dfNode{
+		ID:        x.nextNodeID(spec.idPrefix),
+		Kind:      kind,
+		Name:      name,
+		Subtitle:  spec.subtitle,
+		Anchor:    x.anchorFor(it, spec.idPrefix),
+		Diff:      it.change.String(),
+		ProtoType: tier1TopBlockTypes[kind],
+		Badges:    slices.Clone(spec.badges),
+	}
+	x.registerNode(n)
+	*bucket = append(*bucket, dfIndexedTop{entry: it, node: n})
 }
 
 // =============================================================================
@@ -792,6 +768,7 @@ func (x *dfExtractor) indexTopEntry(it dfEntry) {
 type dfMatcherRule struct {
 	matchKey    string
 	chainTarget string
+	subID       string
 	anchor      string
 	change      elldiff.ChangeKind
 }
@@ -882,11 +859,11 @@ func (x *dfExtractor) populateListener(it dfEntry, n *dfNode) {
 				}
 				n.SubNodes = append(n.SubNodes, rSub)
 				r.anchor = rSub.Anchor
-				// Reuse r.matchKey + rSub.ID via rule tracking:
 				matcherRules = append(matcherRules, dfMatcherRule{
 					matchKey:    r.matchKey,
 					chainTarget: r.chainTarget,
-					anchor:      rSub.ID + "\x00" + rSub.Anchor,
+					subID:       rSub.ID,
+					anchor:      rSub.Anchor,
 					change:      r.change,
 				})
 			}
@@ -944,91 +921,50 @@ func (x *dfExtractor) populateListener(it dfEntry, n *dfNode) {
 	}
 
 	// Emit dispatch edges from listener -> filter_chain(s).
-	if len(matcherRules) > 0 {
-		matchedChains := make(map[string]bool)
-		for _, r := range matcherRules {
-			parts := strings.SplitN(r.anchor, "\x00", 2)
-			subID := parts[0]
-			edgeAnchor := ""
-			if len(parts) == 2 {
-				edgeAnchor = parts[1]
-			}
-			cands := chainByName[r.chainTarget]
-			var target *dfNode
-			for _, c := range cands {
-				if r.change == elldiff.Removed && c.Diff != "added" {
-					target = c
-					break
-				}
-				if r.change == elldiff.Added && c.Diff != "removed" {
-					target = c
-					break
-				}
-				if r.change != elldiff.Removed && r.change != elldiff.Added {
-					target = c
-					break
-				}
-			}
-			if target == nil && len(cands) > 0 {
-				target = cands[0]
-			}
-			if target != nil {
-				matchedChains[target.ID] = true
-				x.addEdge(&dfEdge{
-					Kind:     "dispatch",
-					FromNode: n.ID,
-					FromSub:  subID,
-					ToNode:   target.ID,
-					Label:    fmt.Sprintf("%q", r.matchKey),
-					Anchor:   edgeAnchor,
-					Diff:     r.change.String(),
-				})
-			} else {
-				drop := x.getOrCreateDrop(edgeAnchor, r.change)
-				x.addEdge(&dfEdge{
-					Kind:     "drop",
-					FromNode: n.ID,
-					FromSub:  subID,
-					ToNode:   drop.ID,
-					Label:    fmt.Sprintf("%q", r.matchKey),
-					Anchor:   edgeAnchor,
-					Diff:     r.change.String(),
-				})
-			}
-		}
-		// Connect any filter chains not targeted by matcher (e.g., default_filter_chain).
-		for _, fc := range chainNodes {
-			if matchedChains[fc.ID] {
-				continue
-			}
-			lbl := chainMatch[fc.ID]
-			if lbl == "" && containsString(fc.Badges, "default") {
-				lbl = "default"
-			}
+	matchedChains := make(map[string]bool)
+	for _, r := range matcherRules {
+		target := selectNodeByChange(chainByName[r.chainTarget], r.change, true)
+		if target != nil {
+			matchedChains[target.ID] = true
 			x.addEdge(&dfEdge{
 				Kind:     "dispatch",
 				FromNode: n.ID,
-				ToNode:   fc.ID,
-				Label:    lbl,
-				Anchor:   chainAnchor[fc.ID],
-				Diff:     fc.Diff,
+				FromSub:  r.subID,
+				ToNode:   target.ID,
+				Label:    fmt.Sprintf("%q", r.matchKey),
+				Anchor:   r.anchor,
+				Diff:     r.change.String(),
 			})
-		}
-	} else {
-		for _, fc := range chainNodes {
-			lbl := chainMatch[fc.ID]
-			if lbl == "" && containsString(fc.Badges, "default") {
-				lbl = "default"
-			}
+		} else {
+			drop := x.getOrCreateDrop(r.anchor, r.change)
 			x.addEdge(&dfEdge{
-				Kind:     "dispatch",
+				Kind:     "drop",
 				FromNode: n.ID,
-				ToNode:   fc.ID,
-				Label:    lbl,
-				Anchor:   chainAnchor[fc.ID],
-				Diff:     fc.Diff,
+				FromSub:  r.subID,
+				ToNode:   drop.ID,
+				Label:    fmt.Sprintf("%q", r.matchKey),
+				Anchor:   r.anchor,
+				Diff:     r.change.String(),
 			})
 		}
+	}
+	// Connect all filter chains not explicitly targeted by matcher rules (or all chains when no matcher).
+	for _, fc := range chainNodes {
+		if matchedChains[fc.ID] {
+			continue
+		}
+		lbl := chainMatch[fc.ID]
+		if lbl == "" && slices.Contains(fc.Badges, "default") {
+			lbl = "default"
+		}
+		x.addEdge(&dfEdge{
+			Kind:     "dispatch",
+			FromNode: n.ID,
+			ToNode:   fc.ID,
+			Label:    lbl,
+			Anchor:   chainAnchor[fc.ID],
+			Diff:     fc.Diff,
+		})
 	}
 }
 
@@ -1125,7 +1061,7 @@ func (x *dfExtractor) populateFilterChain(it dfEntry, fc *dfNode) string {
 	if len(protocols) > 0 {
 		subParts = append(subParts, strings.Join(protocols, "/"))
 	}
-	if hasTLS && !containsString(subParts, "TLS") {
+	if hasTLS && !slices.Contains(subParts, "TLS") {
 		subParts = append(subParts, "TLS")
 	}
 	fc.Subtitle = strings.Join(subParts, " · ")
@@ -2395,66 +2331,18 @@ func (x *dfExtractor) extractFilterChainMatcher(fcm dfEntry) (string, []dfMatche
 }
 
 func (x *dfExtractor) findMatcherInputKey(blk *syntax.Block, ch elldiff.ChangeKind) string {
-	if blk == nil {
-		return ""
-	}
 	var found string
-	var walkExpr func(syntax.Expr, map[string]bool)
-	var walkItems func([]syntax.Item, map[string]bool)
-	walkItems = func(items []syntax.Item, visited map[string]bool) {
-		for _, it := range items {
-			if found != "" {
-				return
-			}
-			switch n := it.(type) {
-			case *syntax.Attribute:
-				if leafKey(n.KeyName()) == "key" {
-					if v := x.evalStringExpr(n.Value, ch); v != "" {
-						found = v
-						return
-					}
-				}
-				walkExpr(n.Value, visited)
-			case *syntax.Block:
-				walkItems(x.resolveBlockItemsVisited(n, ch, visited), visited)
-			}
-		}
-	}
-	walkExpr = func(expr syntax.Expr, visited map[string]bool) {
-		if expr == nil || found != "" {
-			return
-		}
-		switch e := expr.(type) {
-		case *syntax.ObjectExpr:
-			for i := range e.Entries {
-				ent := &e.Entries[i]
-				if leafKey(ent.KeyName()) == "key" {
-					if v := x.evalStringExpr(ent.Value, ch); v != "" {
-						found = v
-						return
-					}
-				}
-				walkExpr(ent.Value, visited)
-			}
-		case *syntax.InlineBlockExpr:
-			walkItems(x.resolveInlineItemsVisited(e, ch, visited), visited)
-		case *syntax.BlockBodyExpr:
-			walkItems(e.Items, visited)
-		case *syntax.ListExpr:
-			for _, el := range e.Elements {
-				walkExpr(el, visited)
-			}
-		case *syntax.VarRefExpr:
-			vn := e.VarName()
-			if !visited[vn] {
-				if ld := x.letsFor(ch)[vn]; ld != nil {
-					visited[vn] = true
-					walkExpr(ld.Value, visited)
+	x.walkBlockWithLets(blk, ch, dfWalkHandlers{
+		onKV: func(key string, val syntax.Expr) (bool, bool) {
+			if leafKey(key) == "key" {
+				if v := x.evalStringExpr(val, ch); v != "" {
+					found = v
+					return true, true
 				}
 			}
-		}
-	}
-	walkItems(x.resolveBlockItems(blk, ch), make(map[string]bool))
+			return false, false
+		},
+	})
 	return found
 }
 
@@ -2486,7 +2374,7 @@ func (x *dfExtractor) extractMatcherRulesFromBlock(blk *syntax.Block, ch elldiff
 							if mk != "" && target != "" {
 								anc := ""
 								if canAnchor {
-									anc = x.anchorForObjectEntry(me, nil, "fcme")
+									anc = x.anchorForObjectEntry(me, "fcme")
 								}
 								rules = append(rules, dfMatcherRule{
 									matchKey:    mk,
@@ -2576,17 +2464,17 @@ func (x *dfExtractor) extractMatcherActionTarget(expr syntax.Expr, ch elldiff.Ch
 // =============================================================================
 
 func (x *dfExtractor) resolveBlockItems(blk *syntax.Block, ch elldiff.ChangeKind) []syntax.Item {
-	return x.resolveBlockItemsVisited(blk, ch, make(map[string]bool))
-}
-
-func (x *dfExtractor) resolveBlockItemsVisited(blk *syntax.Block, ch elldiff.ChangeKind, visited map[string]bool) []syntax.Item {
 	if blk == nil {
 		return nil
 	}
-	if len(blk.Items) > 0 || blk.BodyRef.IsZero() {
-		return blk.Items
+	return x.resolveBodyItemsVisited(blk.Items, blk.BodyRef, ch, make(map[string]bool))
+}
+
+func (x *dfExtractor) resolveBodyItemsVisited(items []syntax.Item, bodyRef syntax.Token, ch elldiff.ChangeKind, visited map[string]bool) []syntax.Item {
+	if len(items) > 0 || bodyRef.IsZero() {
+		return items
 	}
-	vn := syntax.VarName(blk.BodyRef)
+	vn := syntax.VarName(bodyRef)
 	if vn == "" || visited[vn] {
 		return nil
 	}
@@ -2601,26 +2489,103 @@ func (x *dfExtractor) resolveBlockItemsVisited(blk *syntax.Block, ch elldiff.Cha
 	return nil
 }
 
-func (x *dfExtractor) resolveInlineItemsVisited(ib *syntax.InlineBlockExpr, ch elldiff.ChangeKind, visited map[string]bool) []syntax.Item {
-	if ib == nil {
-		return nil
+type dfWalkHandlers struct {
+	onKV   func(key string, val syntax.Expr) (stop, skipChildren bool)
+	onCall func(call *syntax.CallExpr) (stop bool)
+}
+
+// walkBlockWithLets walks all CST items and expressions under blk, transparently
+// expanding %let block-body and expression references with cycle protection.
+func (x *dfExtractor) walkBlockWithLets(blk *syntax.Block, ch elldiff.ChangeKind, h dfWalkHandlers) {
+	if blk == nil {
+		return
 	}
-	if len(ib.Items) > 0 || ib.BodyRef.IsZero() {
-		return ib.Items
+	visited := make(map[string]bool)
+	stopped := false
+	var walkExpr func(syntax.Expr)
+	var walkItems func([]syntax.Item)
+
+	walkItems = func(items []syntax.Item) {
+		for _, it := range items {
+			if stopped {
+				return
+			}
+			switch n := it.(type) {
+			case *syntax.Attribute:
+				if h.onKV != nil {
+					stop, skip := h.onKV(n.KeyName(), n.Value)
+					if stop {
+						stopped = true
+						return
+					}
+					if skip {
+						continue
+					}
+				}
+				walkExpr(n.Value)
+			case *syntax.Block:
+				walkItems(x.resolveBodyItemsVisited(n.Items, n.BodyRef, ch, visited))
+			}
+		}
 	}
-	vn := syntax.VarName(ib.BodyRef)
-	if vn == "" || visited[vn] {
-		return nil
+
+	walkExpr = func(expr syntax.Expr) {
+		if expr == nil || stopped {
+			return
+		}
+		switch e := expr.(type) {
+		case *syntax.ObjectExpr:
+			for i := range e.Entries {
+				if stopped {
+					return
+				}
+				ent := &e.Entries[i]
+				if h.onKV != nil {
+					stop, skip := h.onKV(ent.KeyName(), ent.Value)
+					if stop {
+						stopped = true
+						return
+					}
+					if skip {
+						continue
+					}
+				}
+				walkExpr(ent.Value)
+			}
+		case *syntax.ListExpr:
+			for _, el := range e.Elements {
+				if stopped {
+					return
+				}
+				walkExpr(el)
+			}
+		case *syntax.BlockBodyExpr:
+			walkItems(e.Items)
+		case *syntax.InlineBlockExpr:
+			walkItems(x.resolveBodyItemsVisited(e.Items, e.BodyRef, ch, visited))
+		case *syntax.CallExpr:
+			if h.onCall != nil && h.onCall(e) {
+				stopped = true
+				return
+			}
+			for _, arg := range e.Args {
+				if stopped {
+					return
+				}
+				walkExpr(arg)
+			}
+		case *syntax.VarRefExpr:
+			vn := e.VarName()
+			if vn != "" && !visited[vn] {
+				if ld := x.letsFor(ch)[vn]; ld != nil {
+					visited[vn] = true
+					walkExpr(ld.Value)
+				}
+			}
+		}
 	}
-	ld := x.letsFor(ch)[vn]
-	if ld == nil {
-		return nil
-	}
-	visited[vn] = true
-	if bb, ok := ld.Value.(*syntax.BlockBodyExpr); ok {
-		return bb.Items
-	}
-	return nil
+
+	walkItems(x.resolveBodyItemsVisited(blk.Items, blk.BodyRef, ch, visited))
 }
 
 func (x *dfExtractor) scanLeafStringRefsInBlock(blk *syntax.Block, ch elldiff.ChangeKind, targetLeafKeys ...string) []string {
@@ -2633,66 +2598,18 @@ func (x *dfExtractor) scanLeafStringRefsInBlock(blk *syntax.Block, ch elldiff.Ch
 	}
 	var found []string
 	seen := make(map[string]bool)
-	addVal := func(v string) {
-		if v != "" && !seen[v] {
-			seen[v] = true
-			found = append(found, v)
-		}
-	}
-	visited := make(map[string]bool)
-	var walkExpr func(syntax.Expr)
-	var walkItems func([]syntax.Item)
-	walkItems = func(items []syntax.Item) {
-		for _, it := range items {
-			switch n := it.(type) {
-			case *syntax.Attribute:
-				if keySet[leafKey(n.KeyName())] {
-					addVal(x.evalStringExpr(n.Value, ch))
-				} else {
-					walkExpr(n.Value)
+	x.walkBlockWithLets(blk, ch, dfWalkHandlers{
+		onKV: func(key string, val syntax.Expr) (bool, bool) {
+			if keySet[leafKey(key)] {
+				if v := x.evalStringExpr(val, ch); v != "" && !seen[v] {
+					seen[v] = true
+					found = append(found, v)
 				}
-			case *syntax.Block:
-				walkItems(x.resolveBlockItemsVisited(n, ch, visited))
+				return false, true
 			}
-		}
-	}
-	walkExpr = func(expr syntax.Expr) {
-		if expr == nil {
-			return
-		}
-		switch e := expr.(type) {
-		case *syntax.ObjectExpr:
-			for i := range e.Entries {
-				ent := &e.Entries[i]
-				if keySet[leafKey(ent.KeyName())] {
-					addVal(x.evalStringExpr(ent.Value, ch))
-				} else {
-					walkExpr(ent.Value)
-				}
-			}
-		case *syntax.ListExpr:
-			for _, el := range e.Elements {
-				walkExpr(el)
-			}
-		case *syntax.BlockBodyExpr:
-			walkItems(e.Items)
-		case *syntax.InlineBlockExpr:
-			walkItems(x.resolveInlineItemsVisited(e, ch, visited))
-		case *syntax.CallExpr:
-			for _, arg := range e.Args {
-				walkExpr(arg)
-			}
-		case *syntax.VarRefExpr:
-			vn := e.VarName()
-			if vn != "" && !visited[vn] {
-				if ld := x.letsFor(ch)[vn]; ld != nil {
-					visited[vn] = true
-					walkExpr(ld.Value)
-				}
-			}
-		}
-	}
-	walkItems(x.resolveBlockItemsVisited(blk, ch, visited))
+			return false, false
+		},
+	})
 	return found
 }
 
@@ -2702,60 +2619,17 @@ func (x *dfExtractor) scanSDSCallsInBlock(blk *syntax.Block, ch elldiff.ChangeKi
 	}
 	var found []string
 	seen := make(map[string]bool)
-	addVal := func(v string) {
-		if v != "" && !seen[v] {
-			seen[v] = true
-			found = append(found, v)
-		}
-	}
-	visited := make(map[string]bool)
-	var walkExpr func(syntax.Expr)
-	var walkItems func([]syntax.Item)
-	walkItems = func(items []syntax.Item) {
-		for _, it := range items {
-			switch n := it.(type) {
-			case *syntax.Attribute:
-				walkExpr(n.Value)
-			case *syntax.Block:
-				walkItems(x.resolveBlockItemsVisited(n, ch, visited))
-			}
-		}
-	}
-	walkExpr = func(expr syntax.Expr) {
-		if expr == nil {
-			return
-		}
-		switch e := expr.(type) {
-		case *syntax.CallExpr:
+	x.walkBlockWithLets(blk, ch, dfWalkHandlers{
+		onCall: func(e *syntax.CallExpr) bool {
 			if e.Callee.Raw == "sds" && len(e.Args) > 0 {
-				addVal(x.evalStringExpr(e.Args[0], ch))
-			}
-			for _, arg := range e.Args {
-				walkExpr(arg)
-			}
-		case *syntax.ListExpr:
-			for _, el := range e.Elements {
-				walkExpr(el)
-			}
-		case *syntax.ObjectExpr:
-			for i := range e.Entries {
-				walkExpr(e.Entries[i].Value)
-			}
-		case *syntax.BlockBodyExpr:
-			walkItems(e.Items)
-		case *syntax.InlineBlockExpr:
-			walkItems(x.resolveInlineItemsVisited(e, ch, visited))
-		case *syntax.VarRefExpr:
-			vn := e.VarName()
-			if vn != "" && !visited[vn] {
-				if ld := x.letsFor(ch)[vn]; ld != nil {
-					visited[vn] = true
-					walkExpr(ld.Value)
+				if v := x.evalStringExpr(e.Args[0], ch); v != "" && !seen[v] {
+					seen[v] = true
+					found = append(found, v)
 				}
 			}
-		}
-	}
-	walkItems(x.resolveBlockItemsVisited(blk, ch, visited))
+			return false
+		},
+	})
 	return found
 }
 
@@ -2774,13 +2648,7 @@ func (x *dfExtractor) evalStringExprVisited(expr syntax.Expr, ch elldiff.ChangeK
 		}
 		return e.Token.Raw
 	case *syntax.ConcatStringExpr:
-		var b strings.Builder
-		for _, p := range e.Parts {
-			if s, err := syntax.UnquoteString(p); err == nil {
-				b.WriteString(s)
-			}
-		}
-		return b.String()
+		return e.Value
 	case *syntax.VarRefExpr:
 		vn := e.VarName()
 		if vn != "" && !visited[vn] {
@@ -3168,22 +3036,15 @@ func shortenEnvoyFilterName(name string) string {
 }
 
 func protoTypeForListenerFilter(blockType, label string) string {
-	switch blockType {
-	case "tls_inspector":
-		return "envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector"
-	case "http_inspector":
-		return "envoy.extensions.filters.listener.http_inspector.v3.HttpInspector"
-	case "proxy_protocol":
-		return "envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol"
+	ensureSugarDocsInitialized()
+	if t := listenerFilterLabelTypes[blockType]; t != "" {
+		return t
 	}
-	switch shortenEnvoyFilterName(label) {
-	case "tls_inspector":
-		return "envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector"
-	case "http_inspector":
-		return "envoy.extensions.filters.listener.http_inspector.v3.HttpInspector"
-	case "proxy_protocol":
-		return "envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol"
-	case "original_dst":
+	short := shortenEnvoyFilterName(label)
+	if t := listenerFilterLabelTypes[short]; t != "" {
+		return t
+	}
+	if short == "original_dst" {
 		return "envoy.extensions.filters.listener.original_dst.v3.OriginalDst"
 	}
 	return "envoy.config.listener.v3.ListenerFilter"
@@ -3193,19 +3054,13 @@ func protoTypeForHTTPFilter(blk *syntax.Block, aliases map[string]string) string
 	if blk == nil {
 		return "envoy.extensions.filters.network.http_connection_manager.v3.HttpFilter"
 	}
-	if t, ok := tier1ChildBlockTypes["envoy.extensions.filters.network.http_connection_manager.v3.HttpFilter"][blk.Type.Raw]; ok && blk.Type.Raw != "filter" {
-		return t
+	ensureSugarDocsInitialized()
+	if spec, ok := tier1ChildSpecs["envoy.extensions.filters.network.http_connection_manager.v3.HttpFilter"][blk.Type.Raw]; ok && blk.Type.Raw != "filter" && spec.childType != "" {
+		return spec.childType
 	}
 	if !blk.FoldedType.IsZero() && blk.FoldedType.Raw == "typed" && len(blk.FoldedLabels) > 0 {
-		raw := blk.FoldedLabels[0].Raw
-		if dot := strings.IndexByte(raw, '.'); dot > 0 && dot < len(raw)-1 {
-			if pkg := aliases[raw[:dot]]; pkg != "" {
-				pkg = strings.TrimPrefix(pkg, "type.googleapis.com/")
-				return pkg + "." + raw[dot+1:]
-			}
-		}
-		if s, err := syntax.UnquoteString(blk.FoldedLabels[0]); err == nil && s != "" {
-			return strings.TrimPrefix(s, "type.googleapis.com/")
+		if t := resolveTypeLabel(blk.FoldedLabels[0], aliases); t != "" {
+			return t
 		}
 	}
 	return "envoy.extensions.filters.network.http_connection_manager.v3.HttpFilter"
@@ -3234,17 +3089,8 @@ func firstChange(a, b elldiff.ChangeKind) elldiff.ChangeKind {
 	return b
 }
 
-func containsString(ss []string, want string) bool {
-	for _, s := range ss {
-		if s == want {
-			return true
-		}
-	}
-	return false
-}
-
 func appendUnique(ss []string, val string) []string {
-	if val == "" || containsString(ss, val) {
+	if val == "" || slices.Contains(ss, val) {
 		return ss
 	}
 	return append(ss, val)
