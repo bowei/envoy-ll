@@ -7,8 +7,9 @@
   function bfsConnected(edges, seedIds) {
     const outAdj = Object.create(null);
     const inAdj = Object.create(null);
-    for (let i = 0; i < edges.length; i++) {
-      const e = edges[i];
+    const edgeList = edges || [];
+    for (let i = 0; i < edgeList.length; i++) {
+      const e = edgeList[i];
       if (!outAdj[e.fromNode]) outAdj[e.fromNode] = [];
       if (!inAdj[e.toNode]) inAdj[e.toNode] = [];
       outAdj[e.fromNode].push(e);
@@ -20,16 +21,25 @@
       keepNodes[seedIds[i]] = true;
     }
     function traverse(adj, nextField) {
-      const q = seedIds.slice();
+      const visited = Object.create(null);
+      const q = [];
+      for (let i = 0; i < seedIds.length; i++) {
+        const sid = seedIds[i];
+        if (!visited[sid]) {
+          visited[sid] = true;
+          q.push(sid);
+        }
+      }
       while (q.length > 0) {
         const cur = q.shift();
         const list = adj[cur] || [];
         for (let i = 0; i < list.length; i++) {
           const e = list[i];
-          if (!keepEdges[e.id]) keepEdges[e.id] = true;
+          keepEdges[e.id] = true;
           const nxt = e[nextField];
-          if (!keepNodes[nxt]) {
-            keepNodes[nxt] = true;
+          keepNodes[nxt] = true;
+          if (!visited[nxt]) {
+            visited[nxt] = true;
             q.push(nxt);
           }
         }
@@ -402,10 +412,18 @@
     };
   }
 
+  function computeConnectedSubgraph(startNodeId, edges) {
+    if (!startNodeId) {
+      return { nodes: Object.create(null), edges: Object.create(null) };
+    }
+    return bfsConnected(edges, [startNodeId]);
+  }
+
   if (typeof globalThis !== "undefined") {
     globalThis.__ellDataflowEngine = {
       filterDataflowGraph: filterDataflowGraph,
-      layoutDataflowGraph: layoutDataflowGraph
+      layoutDataflowGraph: layoutDataflowGraph,
+      computeConnectedSubgraph: computeConnectedSubgraph
     };
   }
 
@@ -437,6 +455,7 @@
   const btnSecrets = document.getElementById("btn-df-secrets");
   const btnOrphans = document.getElementById("btn-df-orphans");
   const btnCompact = document.getElementById("btn-df-compact");
+  const btnUnpin = document.getElementById("btn-df-unpin");
   const btnClearFocus = document.getElementById("btn-df-clear-focus");
   const btnZoomIn = document.getElementById("btn-df-zin");
   const btnZoomOut = document.getElementById("btn-df-zout");
@@ -459,6 +478,7 @@
     compact: false,
     search: "",
     focusNodeId: "",
+    pinnedNodeId: "",
     selectedId: "",
     expandedCards: Object.create(null),
     tx: 20,
@@ -655,9 +675,17 @@
     applyTransform();
   }
 
+  function findVisibleNodeById(id) {
+    if (!id) return null;
+    for (let i = 0; i < state.visibleNodes.length; i++) {
+      if (state.visibleNodes[i].id === id) return state.visibleNodes[i];
+    }
+    return null;
+  }
+
   function traceConnected(startNodeId) {
-    const res = bfsConnected(state.visibleEdges, [startNodeId]);
-    applyHighlight(res.nodes, res.edges);
+    const sub = computeConnectedSubgraph(startNodeId, state.visibleEdges);
+    applyHighlight(sub.nodes, sub.edges);
   }
 
   function applyHighlight(keepNodes, keepEdges) {
@@ -675,6 +703,62 @@
     svg.querySelectorAll(".df-dim").forEach(function(el) { el.classList.remove("df-dim"); });
     svg.querySelectorAll(".df-edge-hi").forEach(function(el) { el.classList.remove("df-edge-hi"); });
     hideTooltip();
+  }
+
+  function applyPinVisuals() {
+    clearHighlight();
+    const pinnedId = state.pinnedNodeId;
+    const pinnedNode = pinnedId ? findVisibleNodeById(pinnedId) : null;
+    if (pinnedId && !pinnedNode) {
+      state.pinnedNodeId = "";
+    }
+    const activeId = state.pinnedNodeId;
+
+    let keepNodes = null;
+    let keepEdges = null;
+    if (activeId) {
+      const sub = computeConnectedSubgraph(activeId, state.visibleEdges);
+      keepNodes = sub.nodes;
+      keepEdges = sub.edges;
+    }
+
+    svg.querySelectorAll(".df-node").forEach(function(el) {
+      const nid = el.getAttribute("data-node-id");
+      const isPinned = !!activeId && nid === activeId;
+      el.classList.toggle("df-pinned", isPinned);
+      el.classList.toggle("df-pin-dim", !!activeId && !keepNodes[nid]);
+    });
+
+    svg.querySelectorAll(".df-pin-btn").forEach(function(btn) {
+      const nid = btn.getAttribute("data-pin-node");
+      const isPinned = !!activeId && nid === activeId;
+      btn.classList.toggle("df-pin-active", isPinned);
+      btn.setAttribute("aria-pressed", String(isPinned));
+      const nName = btn.getAttribute("data-pin-name") || nid;
+      btn.setAttribute("aria-label", (isPinned ? "Unpin " : "Pin ") + nName + " dataflow");
+    });
+
+    svg.querySelectorAll(".df-edge").forEach(function(el) {
+      const eid = el.getAttribute("data-edge-id");
+      const hit = !!activeId && !!keepEdges[eid];
+      el.classList.toggle("df-pin-dim", !!activeId && !hit);
+      el.classList.toggle("df-pin-edge-hi", hit);
+    });
+
+    if (btnUnpin) {
+      if (activeId && pinnedNode) {
+        btnUnpin.classList.remove("hidden");
+        btnUnpin.textContent = "Pinned: " + truncate(pinnedNode.name || activeId, 20) + " ×";
+      } else {
+        btnUnpin.classList.add("hidden");
+        btnUnpin.textContent = "Unpin ×";
+      }
+    }
+  }
+
+  function togglePinNode(nodeId) {
+    state.pinnedNodeId = (state.pinnedNodeId === nodeId) ? "" : nodeId;
+    applyPinVisuals();
   }
 
   function updateLegend() {
@@ -731,6 +815,14 @@
     });
     state.visibleNodes = filtered.nodes;
     state.visibleEdges = filtered.edges;
+
+    if (state.pinnedNodeId && !findVisibleNodeById(state.pinnedNodeId)) {
+      state.pinnedNodeId = "";
+    }
+    if (btnUnpin && !state.pinnedNodeId) {
+      btnUnpin.classList.add("hidden");
+      btnUnpin.textContent = "Unpin ×";
+    }
 
     if (btnClearFocus) {
       btnClearFocus.classList.toggle("hidden", !state.focusNodeId);
@@ -888,12 +980,14 @@
         if (e.anchor) jumpToAnchor(e.anchor);
       });
       g.addEventListener("mouseenter", function(ev) {
-        const kn = Object.create(null);
-        kn[e.fromNode] = true;
-        kn[e.toNode] = true;
-        const ke = Object.create(null);
-        ke[e.id] = true;
-        applyHighlight(kn, ke);
+        if (!state.pinnedNodeId) {
+          const kn = Object.create(null);
+          kn[e.fromNode] = true;
+          kn[e.toNode] = true;
+          const ke = Object.create(null);
+          ke[e.id] = true;
+          applyHighlight(kn, ke);
+        }
         showTooltip(
           ev,
           e.kind.replace("_", " ").toUpperCase() + (e.label ? " · " + e.label : ""),
@@ -917,7 +1011,7 @@
       if (n.kind === "drop") clsParts.push("df-drop");
       if (state.selectedId === n.id) clsParts.push("df-selected");
       if (filtered.contextDim[n.id]) clsParts.push("df-ctx-muted");
-      if (!matchQ) clsParts.push("df-dim");
+      if (!matchQ) clsParts.push("df-search-dim");
 
       const g = document.createElementNS(NS, "g");
       g.setAttribute("class", clsParts.join(" "));
@@ -942,7 +1036,9 @@
       stripe.setAttribute("fill", kindStripeColor(n));
       g.appendChild(stripe);
 
-      const maxTitleChars = Math.floor((p.w - 36) / 7.3);
+      const hasDiff = !!(n.diff && n.diff !== "unchanged");
+      const titleReserve = hasDiff ? 55 : 41;
+      const maxTitleChars = Math.max(8, Math.floor((p.w - titleReserve) / 7.3));
       const title = document.createElementNS(NS, "text");
       title.setAttribute("class", "df-txt-title" + (n.diff === "removed" ? " df-txt-strike" : ""));
       title.setAttribute("x", p.x + 12);
@@ -959,9 +1055,9 @@
       sub.textContent = truncate(subStr, Math.floor((p.w - 26) / 6.2));
       g.appendChild(sub);
 
-      if (n.diff && n.diff !== "unchanged") {
+      if (hasDiff) {
         const dg = document.createElementNS(NS, "text");
-        dg.setAttribute("x", p.x + p.w - 13);
+        dg.setAttribute("x", p.x + p.w - 34);
         dg.setAttribute("y", p.y + 19);
         dg.setAttribute("text-anchor", "middle");
         dg.setAttribute("fill", diffColorVar(n.diff));
@@ -971,6 +1067,62 @@
         dg.textContent = diffGlyph(n.diff);
         g.appendChild(dg);
       }
+
+      // Pin button in top-right header corner
+      const pinX = p.x + p.w - 25;
+      const pinY = p.y + 5;
+      const pinBtn = document.createElementNS(NS, "g");
+      pinBtn.setAttribute("class", "df-pin-btn");
+      pinBtn.setAttribute("role", "button");
+      pinBtn.setAttribute("tabindex", "0");
+      pinBtn.setAttribute("data-pin-node", n.id);
+      pinBtn.setAttribute("data-pin-name", n.name || n.id);
+      pinBtn.setAttribute("aria-pressed", "false");
+      pinBtn.setAttribute("aria-label", "Pin " + (n.name || n.id) + " dataflow");
+
+      const pinBg = document.createElementNS(NS, "rect");
+      pinBg.setAttribute("class", "df-pin-bg");
+      pinBg.setAttribute("x", pinX);
+      pinBg.setAttribute("y", pinY);
+      pinBg.setAttribute("width", 20);
+      pinBg.setAttribute("height", 20);
+      pinBg.setAttribute("rx", 4);
+      pinBtn.appendChild(pinBg);
+
+      const pinIcon = document.createElementNS(NS, "path");
+      pinIcon.setAttribute("class", "df-pin-icon");
+      pinIcon.setAttribute("transform", "translate(" + (pinX + 2) + "," + (pinY + 2) + ")");
+      pinIcon.setAttribute("d", "M 5 2.5 H 11 L 10.5 6.5 L 12.5 9.5 H 3.5 L 5.5 6.5 Z M 8 9.5 V 14");
+      pinBtn.appendChild(pinIcon);
+
+      pinBtn.addEventListener("mousedown", function(ev) { ev.stopPropagation(); });
+      pinBtn.addEventListener("dblclick", function(ev) { ev.stopPropagation(); });
+      pinBtn.addEventListener("click", function(ev) {
+        ev.stopPropagation();
+        togglePinNode(n.id);
+      });
+      pinBtn.addEventListener("keydown", function(ev) {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          togglePinNode(n.id);
+        }
+      });
+      pinBtn.addEventListener("mouseenter", function(ev) {
+        ev.stopPropagation();
+        const isPinned = state.pinnedNodeId === n.id;
+        showTooltip(
+          ev,
+          (isPinned ? "Unpin " : "Pin ") + '"' + n.name + '"',
+          isPinned ? "Restore full dataflow graph contrast" : "Gray out nodes not connected to this dataflow",
+          "Click or press Enter · Esc to unpin"
+        );
+      });
+      pinBtn.addEventListener("mouseleave", function(ev) {
+        ev.stopPropagation();
+        hideTooltip();
+      });
+      g.appendChild(pinBtn);
 
       // Clickable sub-node rows inside card
       if (!state.compact && meta.visSubs.length > 0) {
@@ -1028,7 +1180,7 @@
           });
           sg.addEventListener("mouseenter", function(ev) {
             ev.stopPropagation();
-            traceConnected(n.id);
+            if (!state.pinnedNodeId) traceConnected(n.id);
             let metaLine = "Click to jump";
             if (s.indirectChange) metaLine = "Indirect %let change: " + s.indirectChange + " · Click to jump";
             else if (s.protoType) metaLine = "Click to jump · Shift+Click for Proto Docs";
@@ -1087,15 +1239,17 @@
         renderGraph(true);
       });
       g.addEventListener("mouseenter", function(ev) {
-        traceConnected(n.id);
+        if (!state.pinnedNodeId) traceConnected(n.id);
         const hint = n.anchor
-          ? "Click to jump · Double-click to isolate" + (n.protoType ? " · Shift+Click for Proto Docs" : "")
-          : "External/unmatched · Click to jump to caller";
+          ? "Click to jump · Pin to lock flow · Double-click to isolate" + (n.protoType ? " · Shift+Click for Proto Docs" : "")
+          : "External/unmatched · Click to jump to caller · Pin to lock flow";
         showTooltip(ev, n.kind.replace("_", " ") + ' "' + n.name + '"', n.info || n.subtitle, hint);
       });
       g.addEventListener("mouseleave", clearHighlight);
       nodeLayer.appendChild(g);
     });
+
+    applyPinVisuals();
 
     if (autoFit) fitToView();
   }
@@ -1166,6 +1320,12 @@
   bindToggle(btnSecrets, "showSecrets");
   bindToggle(btnOrphans, "showOrphans");
   bindToggle(btnCompact, "compact");
+  if (btnUnpin) {
+    btnUnpin.addEventListener("click", function() {
+      state.pinnedNodeId = "";
+      applyPinVisuals();
+    });
+  }
   if (btnClearFocus) {
     btnClearFocus.addEventListener("click", function() {
       state.focusNodeId = "";
@@ -1286,6 +1446,9 @@
     if (e.key === "Escape" && state.open) {
       if (refPickerEl && !refPickerEl.classList.contains("hidden")) {
         closeRefPicker();
+      } else if (state.pinnedNodeId) {
+        state.pinnedNodeId = "";
+        applyPinVisuals();
       } else if (state.focusNodeId) {
         state.focusNodeId = "";
         renderGraph(true);

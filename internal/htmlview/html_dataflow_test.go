@@ -153,6 +153,7 @@ func TestDataflowExamplesDiffRedGreenPurpleAndIntegrity(t *testing.T) {
 		`id="df-resizer"`,
 		`id="df-scope-group"`,
 		`id="btn-df-callouts"`,
+		`id="btn-df-unpin"`,
 		`aria-pressed="true"`,
 	} {
 		if !strings.Contains(doc, want) {
@@ -546,6 +547,45 @@ const cycRes = assertValidLayout('cycle', cyc, { scope: 'all', showCallouts: tru
 if (!cycRes.lay.backEdgeSet['e2']) {
   throw new Error('Expected cycle back-edge e2 to be detected');
 }
+
+// 4. computeConnectedSubgraph tests (directed upstream + downstream reachability for pin/trace).
+if (typeof eng.computeConnectedSubgraph !== 'function') {
+  throw new Error('missing computeConnectedSubgraph on __ellDataflowEngine');
+}
+// 4a. Diff graph: pinning internal_auth connects only to its filter chain and auth_service, not https_ingress.
+const dByName = Object.fromEntries(dAll.f.nodes.map(n => [n.kind + ':' + n.name, n]));
+const subAuth = eng.computeConnectedSubgraph(dByName['listener:internal_auth'].id, dAll.f.edges);
+if (!subAuth.nodes[dByName['listener:internal_auth'].id] || !subAuth.nodes[dByName['cluster:auth_service'].id]) {
+  throw new Error('Pinning internal_auth must keep internal_auth and auth_service');
+}
+if (subAuth.nodes[dByName['listener:https_ingress'].id] || subAuth.nodes[dByName['route_config:edge_routes'].id]) {
+  throw new Error('Pinning internal_auth must exclude unrelated https_ingress/edge_routes island');
+}
+// 4b. Egress multi-hop: pinning egress_tls_mitm includes upstream egress -> mitm_internal -> mitm_listener and downstream sds_mint, excluding sibling chains/drop.
+const subMitm = eng.computeConnectedSubgraph(byName['filter_chain:egress_tls_mitm'].id, egRes.f.edges);
+for (const key of ['listener:egress', 'cluster:mitm_internal', 'listener:mitm_listener', 'filter_chain:egress_tls_mitm', 'cluster:sds_mint']) {
+  if (!subMitm.nodes[byName[key].id]) {
+    throw new Error('Pinning egress_tls_mitm missing connected node ' + key);
+  }
+}
+for (const key of ['filter_chain:egress_cleartext', 'filter_chain:egress_passthrough', 'drop:⊘ drop / deny']) {
+  if (subMitm.nodes[byName[key].id]) {
+    throw new Error('Pinning egress_tls_mitm should exclude sibling branch node ' + key);
+  }
+}
+// 4c. Cycle with upstream feeder (x -> b <-> a): pinning a must include x, b, a and all 3 edges.
+const cycFeedEdges = [
+  { id: 'e_xb', fromNode: 'x', toNode: 'b' },
+  { id: 'e_ba', fromNode: 'b', toNode: 'a' },
+  { id: 'e_ab', fromNode: 'a', toNode: 'b' }
+];
+const subCycFeed = eng.computeConnectedSubgraph('a', cycFeedEdges);
+for (const nid of ['x', 'b', 'a']) {
+  if (!subCycFeed.nodes[nid]) throw new Error('Cycle-feeder pin missing node ' + nid);
+}
+for (const eid of ['e_xb', 'e_ba', 'e_ab']) {
+  if (!subCycFeed.edges[eid]) throw new Error('Cycle-feeder pin missing edge ' + eid);
+}
 `
 	tmpDir := t.TempDir()
 	scriptPath := filepath.Join(tmpDir, "test_df.js")
@@ -590,6 +630,7 @@ const svg = doc.getElementById("df-svg");
 const btnBack = doc.getElementById("btn-nav-back");
 const btnCollapseAll = doc.getElementById("btn-collapse-all");
 const btnCallouts = doc.getElementById("btn-df-callouts");
+const btnUnpin = doc.getElementById("btn-df-unpin");
 const btnMax = doc.getElementById("btn-df-max");
 const btnClose = doc.getElementById("btn-df-close");
 
@@ -647,6 +688,95 @@ assert(svg.querySelectorAll(".df-edge.df-kind-callout").length === 0, "turning o
 btnCallouts.click();
 assert(svg.querySelectorAll(".df-edge.df-kind-callout").length === calloutsBefore, "re-enabling Callouts restores edges");
 
+// 4b. Pin button on every node: toggles gray-out (.df-pin-dim) on unconnected nodes/edges.
+assert(btnUnpin && btnUnpin.classList.contains("hidden"), "btn-df-unpin starts hidden");
+const pinBtns = svg.querySelectorAll(".df-pin-btn");
+assert(pinBtns.length === svg.querySelectorAll(".df-node").length, "every rendered node has a pin button");
+pinBtns.forEach(b => assert(b.getAttribute("aria-pressed") === "false", "pin button starts aria-pressed=false"));
+
+const dfPayload = JSON.parse(doc.getElementById("ell-dataflow").textContent);
+const findPayloadNode = (kind, name) => dfPayload.nodes.find(n => n.kind === kind && n.name === name);
+const nInternalAuth = findPayloadNode("listener", "internal_auth");
+const nAuthSvc = findPayloadNode("cluster", "auth_service");
+const nHttps = findPayloadNode("listener", "https_ingress");
+const nEdgeRoutes = findPayloadNode("route_config", "edge_routes");
+const nRateLimit = findPayloadNode("cluster", "ratelimit_service");
+assert(nInternalAuth && nAuthSvc && nHttps && nEdgeRoutes && nRateLimit, "expected fixture nodes in #ell-dataflow");
+
+const getNodeEl = (id) => svg.querySelector('.df-node[data-node-id="' + id + '"]');
+const getPinBtn = (id) => svg.querySelector('.df-pin-btn[data-pin-node="' + id + '"]');
+
+// Clear any prior jump-flash on internal_auth target before clicking its pin button.
+const authAnchorEl = doc.getElementById(nInternalAuth.anchor);
+if (authAnchorEl) authAnchorEl.classList.remove("jump-flash");
+
+// Click pin on internal_auth -> pins without jumping to code, grays out unconnected nodes/edges.
+getPinBtn(nInternalAuth.id).click();
+if (authAnchorEl) {
+  assert(!authAnchorEl.classList.contains("jump-flash"), "clicking pin button must not trigger code jump");
+}
+assert(getNodeEl(nInternalAuth.id).classList.contains("df-pinned"), "pinned node gets .df-pinned");
+assert(getPinBtn(nInternalAuth.id).classList.contains("df-pin-active"), "pinned button gets .df-pin-active");
+assert(getPinBtn(nInternalAuth.id).getAttribute("aria-pressed") === "true", "pinned button aria-pressed=true");
+assert(!btnUnpin.classList.contains("hidden"), "btn-df-unpin becomes visible when pinned");
+assert(btnUnpin.textContent.includes("internal_auth"), "btn-df-unpin shows pinned node name");
+assert(!getNodeEl(nInternalAuth.id).classList.contains("df-pin-dim"), "pinned node is not dimmed");
+assert(!getNodeEl(nAuthSvc.id).classList.contains("df-pin-dim"), "connected downstream cluster auth_service is not dimmed");
+assert(getNodeEl(nHttps.id).classList.contains("df-pin-dim"), "unconnected listener https_ingress is grayed out");
+assert(getNodeEl(nEdgeRoutes.id).classList.contains("df-pin-dim"), "unconnected route_config edge_routes is grayed out");
+assert(svg.querySelectorAll(".df-edge.df-pin-dim").length >= 1, "unconnected edges are grayed out");
+assert(svg.querySelectorAll(".df-edge.df-pin-edge-hi").length >= 1, "connected edges get .df-pin-edge-hi");
+
+// Hovering another node while pinned must NOT clear pin state.
+getNodeEl(nHttps.id).dispatchEvent(makeEvent("mouseenter", { clientX: 120, clientY: 90 }));
+getNodeEl(nHttps.id).dispatchEvent(makeEvent("mouseleave"));
+assert(getNodeEl(nInternalAuth.id).classList.contains("df-pinned"), "hover must not clear .df-pinned");
+assert(getNodeEl(nHttps.id).classList.contains("df-pin-dim"), "hover must not clear .df-pin-dim");
+
+// Switching pin directly to https_ingress updates dimming to the new flow.
+getPinBtn(nHttps.id).click();
+assert(!getNodeEl(nInternalAuth.id).classList.contains("df-pinned"), "old pinned node unpins when switching");
+assert(getNodeEl(nInternalAuth.id).classList.contains("df-pin-dim"), "old node becomes grayed out after switching pin");
+assert(getNodeEl(nHttps.id).classList.contains("df-pinned"), "new node gets .df-pinned");
+assert(!getNodeEl(nEdgeRoutes.id).classList.contains("df-pin-dim"), "connected edge_routes is not grayed out");
+
+// Keyboard Enter on active pin button unpins.
+getPinBtn(nHttps.id).dispatchEvent(makeEvent("keydown", { key: "Enter" }));
+assert(svg.querySelectorAll(".df-pinned").length === 0, "Enter on active pin button clears .df-pinned");
+assert(svg.querySelectorAll(".df-pin-dim").length === 0, "Enter on active pin button clears all .df-pin-dim");
+assert(btnUnpin.classList.contains("hidden"), "btn-df-unpin hides after unpin");
+
+// Re-pin and clear via Escape key.
+getPinBtn(nInternalAuth.id).click();
+assert(svg.querySelectorAll(".df-pin-dim").length >= 1, "re-pin dims unconnected nodes");
+doc.dispatchEvent(makeEvent("keydown", { key: "Escape" }));
+assert(svg.querySelectorAll(".df-pinned").length === 0 && svg.querySelectorAll(".df-pin-dim").length === 0, "Escape unpins pinned node");
+assert(!panel.classList.contains("hidden"), "Escape unpins without closing panel");
+
+// Re-pin and clear via toolbar Unpin chip.
+getPinBtn(nInternalAuth.id).click();
+assert(!btnUnpin.classList.contains("hidden"), "btn-df-unpin visible before toolbar unpin");
+btnUnpin.click();
+assert(svg.querySelectorAll(".df-pinned").length === 0 && svg.querySelectorAll(".df-pin-dim").length === 0, "clicking btn-df-unpin clears pin");
+assert(btnUnpin.classList.contains("hidden"), "btn-df-unpin hides after click");
+
+// Auto-clear pin if the pinned node gets filtered out (e.g. callout-only cluster when Callouts toggled off).
+getPinBtn(nRateLimit.id).click();
+assert(getNodeEl(nRateLimit.id).classList.contains("df-pinned"), "callout cluster ratelimit_service can be pinned");
+btnCallouts.click();
+assert(btnUnpin.classList.contains("hidden"), "hiding callouts auto-clears pin on callout-only cluster");
+assert(svg.querySelectorAll(".df-pin-dim").length === 0, "auto-cleared pin leaves zero stale .df-pin-dim nodes");
+btnCallouts.click();
+
+// Pin survives Compact mode re-render when node remains visible.
+const btnCompact = doc.getElementById("btn-df-compact");
+getPinBtn(nHttps.id).click();
+btnCompact.click();
+assert(getNodeEl(nHttps.id).classList.contains("df-pinned"), "pin persists across Compact mode toggle");
+assert(getNodeEl(nInternalAuth.id).classList.contains("df-pin-dim"), "unconnected nodes remain grayed out in Compact mode");
+btnCompact.click();
+btnUnpin.click();
+
 // 5. Diff-mode specific assertions: red/green/purple classes + Changes-Only sync.
 if (mode === "diff") {
   assert(svg.querySelectorAll(".df-node.df-diff-removed").length >= 1, "diff graph has red removed nodes");
@@ -656,12 +786,15 @@ if (mode === "diff") {
   assert(svg.querySelectorAll(".df-edge.df-diff-added").length >= 1, "diff graph has green added edges");
 
   const totalNodesFull = svg.querySelectorAll(".df-node").length;
+  getPinBtn(nInternalAuth.id).click();
+  assert(getNodeEl(nInternalAuth.id).classList.contains("df-pinned"), "can pin unchanged node before switching diff scope");
   const btnModeChanges = doc.getElementById("btn-mode-changes");
   btnModeChanges.click();
   const pathsBtn = doc.querySelector('#df-scope-group button[data-df-scope="paths"]');
   assert(pathsBtn && pathsBtn.getAttribute("aria-pressed") === "true", "Changes Only syncs graph scope to Changed Paths");
   const totalNodesPaths = svg.querySelectorAll(".df-node").length;
   assert(totalNodesPaths < totalNodesFull, "Changed Paths hides untouched islands (" + totalNodesPaths + " < " + totalNodesFull + ")");
+  assert(btnUnpin.classList.contains("hidden") && svg.querySelectorAll(".df-pin-dim").length === 0, "Changed Paths hiding pinned node auto-clears pin");
 }
 
 // 6. Maximize & Close controls.

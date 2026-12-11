@@ -80,10 +80,10 @@
 .df-pill-btn[aria-pressed="true"] {
   background: var(--flash); border-color: var(--accent); color: var(--accent); font-weight: 600;
 }
-.df-focus-chip {
+.df-focus-chip, .df-pin-chip {
   background: var(--flash); border-color: var(--accent); color: var(--accent); font-weight: 600;
 }
-.df-focus-chip.hidden { display: none; }
+.df-focus-chip.hidden, .df-pin-chip.hidden { display: none; }
 
 .df-right-ctrls {
   margin-left: auto; display: inline-flex; align-items: center; gap: 5px;
@@ -162,10 +162,13 @@
 .df-ref-picker-item:hover { background: var(--bg-elev); color: var(--accent); }
 
 /* SVG Graph Cards, Sub-nodes & Edges */
-.df-node { cursor: pointer; transition: opacity 0.14s ease; }
+.df-node { cursor: pointer; transition: opacity 0.14s ease, filter 0.14s ease; }
 .df-sub { cursor: pointer; transition: opacity 0.14s ease; }
-.df-edge { cursor: pointer; transition: opacity 0.14s ease; }
+.df-edge { cursor: pointer; transition: opacity 0.14s ease, filter 0.14s ease; }
 .df-dim { opacity: 0.16 !important; }
+.df-search-dim { opacity: 0.16; }
+.df-pin-dim { opacity: 0.24 !important; filter: grayscale(1); }
+.df-node.df-pin-dim:hover { opacity: 0.48 !important; }
 .df-ctx-muted { opacity: 0.62; }
 
 .df-card-bg {
@@ -192,8 +195,47 @@
   fill: color-mix(in srgb, var(--diff-mod-border) 14%, var(--bg-panel));
   stroke: var(--diff-mod-border); stroke-width: 1.7;
 }
+.df-node.df-pinned > .df-card-bg {
+  stroke: var(--accent); stroke-width: 2.2;
+  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--accent) 45%, transparent));
+}
+.df-node.df-pinned.df-diff-removed > .df-card-bg {
+  stroke: var(--diff-del-border);
+}
+.df-node.df-pinned.df-diff-added > .df-card-bg {
+  stroke: var(--diff-add-border);
+}
+.df-node.df-pinned.df-diff-modified > .df-card-bg {
+  stroke: var(--diff-mod-border);
+}
 .df-node.df-selected > .df-card-bg {
   stroke: var(--accent); stroke-width: 2.5;
+}
+
+.df-pin-btn { cursor: pointer; outline: none; }
+.df-pin-bg {
+  fill: transparent; stroke: transparent; stroke-width: 1;
+  transition: fill 0.12s ease, stroke 0.12s ease;
+}
+.df-pin-icon {
+  fill: none; stroke: var(--fg-muted); stroke-width: 1.35;
+  stroke-linecap: round; stroke-linejoin: round; opacity: 0.45;
+  transition: opacity 0.12s ease, stroke 0.12s ease, fill 0.12s ease;
+}
+.df-node:hover .df-pin-icon { opacity: 0.85; }
+.df-pin-btn:hover > .df-pin-bg,
+.df-pin-btn:focus-visible > .df-pin-bg {
+  fill: var(--bg-elev); stroke: var(--accent);
+}
+.df-pin-btn:hover > .df-pin-icon,
+.df-pin-btn:focus-visible > .df-pin-icon {
+  stroke: var(--accent); opacity: 1;
+}
+.df-pin-btn.df-pin-active > .df-pin-bg {
+  fill: var(--flash); stroke: var(--accent);
+}
+.df-pin-btn.df-pin-active > .df-pin-icon {
+  fill: var(--accent); stroke: var(--accent); opacity: 1;
 }
 
 .df-sub-bg {
@@ -245,6 +287,9 @@
 .df-edge-path {
   fill: none; stroke: var(--fg-muted); stroke-width: 1.7; opacity: 0.72;
 }
+.df-edge.df-pin-edge-hi .df-edge-path {
+  stroke-width: 2.2; opacity: 0.96;
+}
 .df-edge:hover .df-edge-path, .df-edge.df-edge-hi .df-edge-path {
   stroke-width: 2.7; opacity: 1;
 }
@@ -286,5 +331,5 @@
   .df-search { width: 120px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .df-node, .df-sub, .df-edge, .df-resizer::after { transition: none; }
+  .df-node, .df-sub, .df-edge, .df-pin-bg, .df-pin-icon, .df-resizer::after { transition: none; }
 }

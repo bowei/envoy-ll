@@ -60,6 +60,7 @@ func writeDataflowPanelHTML(b *strings.Builder, mode string) {
         <button id="btn-df-secrets" class="df-pill-btn" type="button" aria-pressed="false" title="Show SDS secret nodes and edges">Secrets</button>
         <button id="btn-df-orphans" class="df-pill-btn" type="button" aria-pressed="true" title="Show unreferenced clusters and route configs">Orphans</button>
         <button id="btn-df-compact" class="df-pill-btn" type="button" aria-pressed="false" title="Toggle compact card view">Compact</button>
+        <button id="btn-df-unpin" class="df-pill-btn df-pin-chip hidden" type="button" title="Clear pinned node highlight (Esc)">Unpin ×</button>
         <button id="btn-df-clear-focus" class="df-pill-btn df-focus-chip hidden" type="button" title="Exit isolated node focus">Clear Focus ×</button>
       </div>
       <div class="df-right-ctrls">
@@ -76,7 +77,7 @@ func writeDataflowPanelHTML(b *strings.Builder, mode string) {
       <div id="df-empty" class="df-empty hidden">No dataflow nodes match the current filters.</div>
       <div id="df-tooltip" class="df-tooltip hidden" role="tooltip"></div>
       <div id="df-ref-picker" class="df-ref-picker hidden" role="dialog" aria-label="Referencing sites"></div>
-      <div class="df-hint">Click node/sub-node/edge to jump · Double-click node to isolate · Hover to trace · Drag to pan, wheel to zoom · Shift+Click for Proto Docs</div>
+      <div class="df-hint">Click node/sub-node/edge to jump · Pin node to highlight flow · Double-click node to isolate · Hover to trace · Drag to pan, wheel to zoom · Shift+Click for Proto Docs</div>
     </div>
   </section>`)
 }
